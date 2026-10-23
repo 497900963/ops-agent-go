@@ -13,6 +13,21 @@
   padding: 14px 16px 12px;
 }
 
+/* 卡片左侧色条：一排卡片扫一眼就能分出「负载偏高 / 离线 / 未采集」，
+   不用逐个读徽标。用 inset box-shadow 而不是 border，避免挪动内边距、
+   也保证「在线」的卡片和骨架卡保持同一几何。 */
+.tileDegraded {
+  box-shadow: var(--shadow), inset 3px 0 0 var(--warn);
+}
+
+.tileOffline {
+  box-shadow: var(--shadow), inset 3px 0 0 var(--danger);
+}
+
+.tileUnknown {
+  box-shadow: var(--shadow), inset 3px 0 0 var(--border-strong);
+}
+
 .tileHead {
   display: flex;
   align-items: flex-start;
