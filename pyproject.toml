@@ -12,6 +12,10 @@ license = { text = "Proprietary" }
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.27",
+    # 知识库（RAG）：向量扩展 + 多语言 embedding（docs/垂直Agent开发方案.md §知识库）
+    "sqlite-vec>=0.1.6",
+    "sentence-transformers>=3.0",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]

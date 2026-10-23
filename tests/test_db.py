@@ -1,11 +1,12 @@
-"""数据层验收：7 张表 + WAL 模式 + `ops-agent init-db` 幂等。
+"""数据层验收：7 张业务表 + kb_chunks 向量表 + WAL 模式 + `ops-agent init-db` 幂等。
 
 依据 docs/垂直Agent数据库-SQLite模式.md：
 - §选型  「SQLite（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志全进一个 db 文件」
-- §表结构 七张表逐字段照抄（含 servers.port DEFAULT 22 与外键）
+- §表结构 七张表逐字段照抄（含 servers.port DEFAULT 22 与外键）+ kb_chunks（vec0 虚拟表）
 - §运维  「连接：Python sqlite3 标准库，WAL 模式（PRAGMA journal_mode=WAL）」
 
-kb_chunks 是 sqlite-vec 虚拟表（需扩展），按卡要求留给知识库卡，本文件断言它**没有**被建。
+kb_chunks 是 sqlite-vec 的 vec0 虚拟表，列名/维度逐字照文档；它由知识库卡（ops_agent/kb.py）
+的 KB_SCHEMA_SQL 建，init-db 一并创建。
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from ops_agent import db
+from ops_agent import db, vector
 from ops_agent.config import db_path as config_db_path
 
 # 文档 §表结构 —— 字段名与顺序，逐字对照
@@ -64,11 +65,13 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def _tables(con: sqlite3.Connection) -> set[str]:
+    """业务表集合：vec0 虚拟表的 kb_chunks_* 影子表不算（它们是 sqlite-vec 的内部实现）。"""
     return {
         row[0]
         for row in con.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
+        if not row[0].startswith("kb_chunks_")
     }
 
 
@@ -77,21 +80,25 @@ def fresh_db(tmp_path: Path) -> Path:
     return db.init_db(tmp_path / "ops-agent.db")
 
 
-def test_init_db_creates_the_seven_doc_tables(fresh_db: Path):
+def test_init_db_creates_the_seven_doc_tables_and_kb_chunks(fresh_db: Path):
     con = _connect(fresh_db)
     try:
-        assert _tables(con) == set(EXPECTED_COLUMNS)
+        assert _tables(con) == set(EXPECTED_COLUMNS) | {"kb_chunks"}
     finally:
         con.close()
 
 
-def test_kb_chunks_left_to_knowledge_base_card(fresh_db: Path):
-    """vec0 虚拟表需要 sqlite-vec 扩展，本卡不建（文档里它是注释）。"""
-    con = _connect(fresh_db)
+def test_kb_chunks_is_a_vec0_virtual_table(fresh_db: Path):
+    """文档 §表结构：kb_chunks 是 vec0 虚拟表，列名与维度逐字照抄。"""
+    con = vector.connect(fresh_db, readonly=True)  # vec0 是扩展模块，连接必须先装载
     try:
-        assert "kb_chunks" not in _tables(con)
+        ddl = con.execute("SELECT sql FROM sqlite_master WHERE name = 'kb_chunks'").fetchone()[0]
+        columns = [row["name"] for row in con.execute("PRAGMA table_info(kb_chunks)")]
     finally:
         con.close()
+    assert ddl.startswith("CREATE VIRTUAL TABLE kb_chunks USING vec0(")
+    assert "FLOAT[768]" in ddl
+    assert columns == ["rowid", "content", "embedding", "tenant_id", "source"]
 
 
 @pytest.mark.parametrize("table,columns", sorted(EXPECTED_COLUMNS.items()))
@@ -168,7 +175,7 @@ def test_init_db_is_idempotent_and_keeps_data(fresh_db: Path):
 
     con = _connect(fresh_db)
     try:
-        assert _tables(con) == set(EXPECTED_COLUMNS)
+        assert _tables(con) == set(EXPECTED_COLUMNS) | {"kb_chunks"}
         rows = con.execute("SELECT id, name FROM tenants").fetchall()
         assert [(r["id"], r["name"]) for r in rows] == [(1, "acme")]
         assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -215,11 +222,11 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "7" in out.stdout  # 表（7）
+    assert "8" in out.stdout  # 表（8）：7 张业务表 + kb_chunks
 
     con = _connect(target)
     try:
-        assert _tables(con) == set(EXPECTED_COLUMNS)
+        assert _tables(con) == set(EXPECTED_COLUMNS) | {"kb_chunks"}
     finally:
         con.close()
 

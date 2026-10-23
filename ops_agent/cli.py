@@ -68,6 +68,55 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="从 stdin 读一行密码（脚本/CI 用）；默认交互式输入两次确认。密码不接受命令行参数，避免进 ps/history",
     )
+
+    kb_ingest = sub.add_parser(
+        "kb-ingest",
+        help="知识库入库：把 SOP/脚本/脱敏案例目录切块、向量化后写 kb_chunks（source 可溯源）",
+    )
+    kb_ingest.add_argument("paths", nargs="+", help="文件或目录（目录递归取 .md/.markdown/.txt/.rst）")
+    kb_ingest.add_argument("--tenant-id", type=int, required=True, help="租户 id（多租户隔离键，必须已存在）")
+    kb_ingest.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    kb_ingest.add_argument(
+        "--root",
+        default=None,
+        help="source 相对路径的基准目录（默认当前目录；source 形如 <相对路径>#L12-L38）",
+    )
+    kb_ingest.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="单块最大字符数（默认 500）",
+    )
+    kb_ingest.add_argument(
+        "--overlap",
+        type=int,
+        default=None,
+        help="块间重叠字符数（默认 80）",
+    )
+    kb_ingest.add_argument(
+        "--model",
+        default=None,
+        help="embedding 模型（默认 paraphrase-multilingual-mpnet-base-v2，必须 768 维）",
+    )
+
+    kb_search = sub.add_parser(
+        "kb-search",
+        help="知识库检索：按 tenant_id 过滤的 top-k，返回 chunk 正文与来源",
+    )
+    kb_search.add_argument("query", help="查询语句（中英文都行）")
+    kb_search.add_argument("--tenant-id", type=int, required=True, help="租户 id（只在该租户内检索）")
+    kb_search.add_argument("-k", "--k", type=int, default=5, help="返回条数（默认 5）")
+    kb_search.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    kb_search.add_argument("--model", default=None, help="embedding 模型（须与入库时一致，768 维）")
+    kb_search.add_argument("--json", action="store_true", help="输出 JSON（脚本/管道用）")
     return parser
 
 
@@ -87,6 +136,8 @@ def init_db_command(db: str | None = None) -> int:
                 "SELECT name FROM sqlite_master WHERE type = 'table' "
                 "AND name NOT LIKE 'sqlite_%' ORDER BY name"
             )
+            # vec0 虚拟表会带一串 kb_chunks_* 影子表（info/rowids/chunks…），不算业务表
+            if not row[0].startswith("kb_chunks_")
         ]
         mode = con.execute("PRAGMA journal_mode").fetchone()[0]
     finally:
@@ -168,6 +219,101 @@ def create_user_command(
     return 0
 
 
+def _apply_model_override(model: str | None) -> None:
+    """``--model`` 只影响本次进程：写进环境变量并丢掉已加载的模型。"""
+    if not model:
+        return
+    import os
+
+    from . import kb
+
+    os.environ["OPS_AGENT_EMBED_MODEL"] = model
+    kb.reset_embedder()
+
+
+def kb_ingest_command(
+    paths: list[str],
+    tenant_id: int,
+    db: str | None = None,
+    root: str | None = None,
+    chunk_size: int | None = None,
+    overlap: int | None = None,
+    model: str | None = None,
+) -> int:
+    """`ops-agent kb-ingest`：目录/文件 → 分块 → 向量化 → kb_chunks（同 source 重导替换）。"""
+    from . import kb
+
+    _apply_model_override(model)
+    kwargs: dict[str, int] = {}
+    if chunk_size is not None:
+        kwargs["max_chars"] = chunk_size
+    if overlap is not None:
+        kwargs["overlap_chars"] = overlap
+
+    target = db_path(db)
+    try:
+        report = kb.ingest(paths, tenant_id=tenant_id, db=target, root=root, **kwargs)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[ops-agent] 入库失败：{exc}", file=sys.stderr)
+        return 2
+    except kb.KnowledgeBaseUnavailable as exc:
+        print(f"[ops-agent] 入库失败：{exc}", file=sys.stderr)
+        return 2
+
+    print(f"[ops-agent] 入库完成：{report.files} 个文件 / {report.chunks} 个 chunk（替换旧块 {report.replaced}）")
+    print(f"[ops-agent] 数据库：{target}  tenant_id={tenant_id}  embedding={kb.model_name()}")
+    print("[ops-agent] source 形如 <相对路径>#L起-L止，可回溯到原文件的具体行")
+    for rel, reason in report.skipped:
+        print(f"  - 跳过 {rel}：{reason}")
+    return 0
+
+
+def kb_search_command(
+    query: str,
+    tenant_id: int,
+    k: int = 5,
+    db: str | None = None,
+    model: str | None = None,
+    as_json: bool = False,
+) -> int:
+    """`ops-agent kb-search`：按 tenant_id 过滤的 top-k 检索（正文 + 来源）。"""
+    import json
+
+    from . import kb
+
+    _apply_model_override(model)
+    target = db_path(db)
+    try:
+        hits = kb.search(query, tenant_id=tenant_id, k=k, db=target)
+    except (FileNotFoundError, ValueError, kb.KnowledgeBaseUnavailable, kb.EmbeddingUnavailable) as exc:
+        print(f"[ops-agent] 检索失败：{exc}", file=sys.stderr)
+        return 2
+
+    if as_json:
+        print(
+            json.dumps(
+                {"query": query, "tenant_id": tenant_id, "k": k, "hits": hits},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not hits:
+        print(f"[ops-agent] tenant_id={tenant_id} 没有命中（知识库为空，或该租户还没有数据）")
+        return 0
+
+    print(f"[ops-agent] 命中 {len(hits)} 条（tenant_id={tenant_id}）")
+    for index, hit in enumerate(hits, start=1):
+        print(
+            f"\n[{index}] similarity={hit['similarity']:.3f}  "
+            f"distance={hit['distance']:.3f}  source={hit['source']}"
+        )
+        for line in hit["content"].splitlines():
+            print(f"    {line}")
+    return 0
+
+
 def serve(host: str, port: int, reload: bool) -> int:
     import uvicorn
 
@@ -199,6 +345,25 @@ def main(argv: list[str] | None = None) -> int:
         return init_db_command(args.db)
     if args.command == "create-user":
         return create_user_command(args.username, args.tenant_id, args.db, args.password_stdin)
+    if args.command == "kb-ingest":
+        return kb_ingest_command(
+            args.paths,
+            args.tenant_id,
+            args.db,
+            args.root,
+            args.chunk_size,
+            args.overlap,
+            args.model,
+        )
+    if args.command == "kb-search":
+        return kb_search_command(
+            args.query,
+            args.tenant_id,
+            args.k,
+            args.db,
+            args.model,
+            args.json,
+        )
     if args.command == "serve":
         return serve(args.host, args.port, args.reload)
 

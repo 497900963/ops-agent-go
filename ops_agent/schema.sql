@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS audit_logs(
 );
 
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
--- CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
+-- 文档 §表结构 原文：CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
+-- vec0 是扩展模块，必须先在连接上装载 sqlite-vec，所以这句不在本文件里执行：
+-- DDL 只有一份，在 ops_agent/kb.py 的 KB_SCHEMA_SQL，由 `ops-agent init-db` 一并创建。
 
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
