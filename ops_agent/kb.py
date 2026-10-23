@@ -397,6 +397,15 @@ def _source_path(file: Path, root: Path) -> str:
         return file.name
 
 
+def _like_escape(text: str) -> str:
+    """转义 LIKE 的通配符：文件名里的 `_` / `%` 必须当普通字符。
+
+    不转义时 ``a_b.md#%`` 会匹配到 ``a.b.md#…`` / ``a-b.md#…``，重导一个文件会把同目录
+    兄弟文件的 chunk 一起删掉（静默丢数据）。
+    """
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _require_tenant(con, tenant_id: int) -> None:
     """租户必须真实存在（vec0 的 tenant_id 是元数据列，没有外键兜底，这里补上）。"""
     if tenant_id <= 0:
@@ -428,7 +437,8 @@ def ingest(
     """文档导入：目录/文件 → 分块 → embedding → 写 kb_chunks。
 
     - ``source`` 写成 ``<相对路径>#L<起>-L<止>``，一条结果能点回原文件的具体行；
-    - 同一 ``source`` 前缀重导时先删旧行再插新行（改文档不会留下过期 chunk）；
+    - 同一 ``source`` 前缀重导时先删旧行再插新行（改文档不会留下过期 chunk）；前缀按
+      **精确字符串**匹配（LIKE 通配符已转义），``a_b.md`` 不会误删 ``a.b.md`` / ``a-b.md``；
     - 全程单库单事务/文件：半途失败不会留下「只导了一半」的文件。
     """
     from .db import init_db  # 延迟导入：db 依赖 kb.ensure_schema，顶层会成环
@@ -464,8 +474,9 @@ def ingest(
             try:
                 deleted = con.execute(
                     "DELETE FROM kb_chunks WHERE rowid IN "
-                    "(SELECT rowid FROM kb_chunks WHERE source LIKE ? AND tenant_id = ?)",
-                    (f"{rel}#%", int(tenant_id)),
+                    "(SELECT rowid FROM kb_chunks WHERE source LIKE ? ESCAPE '\\' "
+                    "AND tenant_id = ?)",
+                    (f"{_like_escape(rel)}#%", int(tenant_id)),
                 ).rowcount
                 for batch_start in range(0, len(chunks), batch_size):
                     con.executemany(

@@ -238,6 +238,40 @@ def test_ingest_replaces_old_chunks_of_the_same_source(kb_db, docs):
     assert len(sources) == second.chunks  # 旧块删干净了，没有重复
 
 
+def test_ingest_rerun_keeps_siblings_when_names_have_like_wildcards(kb_db, tmp_path):
+    """``_``/``%`` 是 LIKE 通配符：重导 ``a_b.md`` 不能把 ``a.b.md`` / ``a-b.md`` 的块删掉。
+
+    source 的「同前缀」必须是精确字符串匹配；否则一次目录重导会静默丢掉同目录
+    兄弟文件的 chunk（``nginx_502.md`` 的删除条件会命中 ``nginx-502.md`` 的行）。
+    """
+    root = tmp_path / "docs"
+    root.mkdir()
+    names = {
+        "nginx_502.md": "# nginx_502\n\n下划线版：upstream 超时，看 error.log。\n",
+        "nginx-502.md": "# nginx-502\n\n连字符版：connection refused，看后端监听。\n",
+        "nginx.502.md": "# nginx.502\n\n点号版：502 消失，回滚配置。\n",
+        "case_001.md": "# case_001\n\n脱敏案例 A：ssh 登录被拒。\n",
+        "case.001.md": "# case.001\n\n脱敏案例 B：docker 磁盘满。\n",
+    }
+    for name, body in names.items():
+        (root / name).write_text(body, encoding="utf-8")
+
+    first = kb.ingest([root], tenant_id=1, db=kb_db, root=root)
+    assert first.replaced == 0  # 空库：不该有「替换旧块」
+
+    second = kb.ingest([root], tenant_id=1, db=kb_db, root=root)
+    assert second.chunks == first.chunks == len(names)
+    assert second.replaced == first.chunks
+
+    con = vector.connect(kb_db, readonly=True)
+    try:
+        sources = sorted(row[0] for row in con.execute("SELECT source FROM kb_chunks"))
+    finally:
+        con.close()
+    assert len(sources) == second.chunks
+    assert {source.partition("#")[0] for source in sources} == set(names)  # 每个文件都在
+
+
 def test_ingest_same_file_for_another_tenant_keeps_both(kb_db, docs):
     kb.ingest([docs / "nginx.md"], tenant_id=1, db=kb_db, root=docs)
     kb.ingest([docs / "nginx.md"], tenant_id=2, db=kb_db, root=docs)
