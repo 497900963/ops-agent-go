@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,9 +23,6 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url="/opsapi/openapi.json",
     )
-
-    # 排查任务运行态（MVP 内存态；落库由数据库卡接管）
-    app.state.triage_runs = {}
 
     app.include_router(api_router)
 
