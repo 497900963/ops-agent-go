@@ -1,0 +1,132 @@
+/*
+ * 审计日志页专用样式（CSS Module：只作用于本页，不动全局 globals.css）。
+ * 通用 token / 组件类（.card .input .btn .table-wrap table.data .empty）来自 globals.css。
+ */
+
+.filters {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.2fr) minmax(150px, 1fr) minmax(150px, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.filterActions {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-bottom: 1px;
+}
+
+.hint {
+  margin-top: 12px;
+  color: var(--text-mute);
+  font-size: 11.5px;
+}
+
+.alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 10px 14px;
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.listHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 22px 0 10px;
+}
+
+.listTitle {
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: 0.2px;
+}
+
+.listMeta {
+  color: var(--text-mute);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.serverName {
+  display: block;
+  white-space: nowrap;
+}
+
+.host {
+  display: block;
+  color: var(--text-mute);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.command {
+  display: block;
+  max-width: 32ch;
+  color: #cbd8e6;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 结果原样展示（表里只有 result TEXT，没有成功/失败状态列）：
+   多行输出限高，避免一条长输出把整页撑开；hover 看 title 里的全文 */
+.result {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 44ch;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.empty {
+  padding: 26px 0;
+  text-align: center;
+}
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.pagerButtons {
+  display: flex;
+  gap: 8px;
+}
+
+@media (max-width: 860px) {
+  .filters {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .filters > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  .filterActions {
+    justify-content: flex-end;
+  }
+
+  .command,
+  .result {
+    max-width: 26ch;
+  }
+}

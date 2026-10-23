@@ -188,14 +188,68 @@ ops-agent init-db                    # 幂等补表（IF NOT EXISTS），不丢�
 | `/opsapi/servers` | 服务器管理：列表 / 新增（需登录，仅本租户） |
 | `/opsapi/servers/{id}` | 服务器详情 / 修改 / 删除（需登录，仅本租户） |
 | `/opsapi/overview` | 总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（需登录，仅本租户） |
+| `/opsapi/audit-logs` | 审计日志列表（只读）：`server_id` / `since` / `until` / `limit` / `offset` 筛选（需登录，仅本租户） |
+| `/opsapi/kb/search` | 知识库检索：`?q=&k=` → top-k chunk + 来源，按会话租户过滤（需登录，仅本租户） |
 | `/opsapi/docs` | OpenAPI 文档 |
 
 端口/地址：`ops-agent serve --host 0.0.0.0 --port 8787`，或环境变量 `OPS_AGENT_HOST` / `OPS_AGENT_PORT`。
-前端产物重新构建：
+
+## 前端（Next.js static export）
+
+页面是 Next.js（App Router），构建成纯静态文件后由**同一个 uvicorn 进程**挂载——
+`/` 出页面、`/opsapi/` 出接口，没有第二个服务、没有 CORS。
+依据 [docs/垂直Agent数据库-SQLite模式.md](docs/垂直Agent数据库-SQLite模式.md) §打包。
 
 ```bash
-./scripts/build_web.sh   # web/ (Next.js) → ops_agent/static/，产物随 wheel 分发
+./scripts/build_web.sh    # npm ci + next build → web/out/ → 复制进 ops_agent/static/
 ```
+
+- `web/next.config.mjs`：`output: 'export'`（纯静态，无 SSR）、`trailingSlash: true`
+  （每个路由导出成 `<route>/index.html`，Starlette `StaticFiles(html=True)` 按目录取页，
+  刷新 `/audit/` 不会 404）、`images.unoptimized`。
+- **Node 只在构建时用一次**；运行期 `uv pip install ops-agent` + `ops-agent serve` 即可，
+  静态产物随 wheel 分发（`ops_agent/static/`）。
+- 页面与接口同源：前端只调 `/opsapi/...`（`web/lib/api.ts`，cookie 同源自动带）。
+  未登录时业务接口 401，页面跳 `/login/`（账号由管理员建，没有注册入口）。
+
+| 路由 | 页面 | 文档依据 |
+|---|---|---|
+| `/` | 总览：服务器卡片 + 待处理告警 | §页面设计 1 |
+| `/diagnose/` | 智能排查：对话框 + 执行时间线 + 审批卡 | §页面设计 2 |
+| `/audit/` | 审计日志：谁、何时、哪台机器、执行了什么、结果 | §页面设计 4 |
+| `/login/` | 登录（HttpOnly session cookie） | §表结构 users |
+
+**设计三原则**（§页面设计）落在 `web/app/globals.css` 一套 token + 组件类里，页面卡直接复用：
+
+- 深色主题：`--bg / --surface / --border / --text / --accent / --ok / --warn / --danger`，
+  `color-scheme: dark`；
+- 移动端自适应：桌面左侧固定导航，`max-width: 860px` 收起侧栏、改底部标签栏（`.tabbar`），
+  表格横向滚动（`.table-wrap`）不挤压；
+- 执行过程用时间线：`.timeline / .tl-item(.is-done|is-running|is-failed|is-waiting) / .cmd / .out`，
+  危险操作审批卡 `.approval`。
+
+```bash
+cd web && npm run dev     # 本地调页面（接口仍需 ops-agent serve 在 8000 上）
+```
+
+### 审计日志页（`/audit/`）
+
+「凭证安全 + 审计」卖点的承载页（§页面设计 4）：一张表按时间倒序列出
+**时间 / 操作人 / 服务器 / 命令 / 结果**，可按**服务器**与**起止日期**筛选，右上角标注
+`只读 · append-only`。
+
+- **数据源只有 `audit_logs`**，走 `GET /opsapi/audit-logs`；接口只做 SELECT，
+  连接用 `mode=ro`（`ops_agent/db.py:connect_readonly`），页面**没有任何修改/删除入口**
+  （`PUT/PATCH/DELETE /opsapi/audit-logs` 一律 405，`tests/test_api_audit_logs.py` 有断言）。
+- **操作人 / 服务器名字**：`audit_logs` 只有 `user_id` / `server_id`，接口 LEFT JOIN
+  `users` / `servers` 取 `username` / `name` + `host`；账号或机器已删时页面回退显示
+  `用户#id` / `服务器#id`，行不隐藏；没有 `user_id` 的记录（系统触发）显示 `—`。
+- **结果**：文档表结构里只有 `result TEXT`，没有 success/failed 列，所以**原样展示**，
+  不做状态推断、不加列（表结构逐字照抄文档）。
+- **时间**：`created_at` 存 UTC；页面按浏览器本地时区显示与筛选（日期选择器换算成
+  UTC 的 `since` / `until` 闭区间再传），列头 `title` 里保留 UTC 原文。
+- 租户隔离：`tenant_id` 只从会话取，接口不接受前端传入；会话未绑定租户直接 400。
+- 服务器下拉的数据随列表返回（`servers` 字段：本租户 `servers` + 审计里出现过但已删的 id）。
 
 ## 登录与会话（账号由管理员建）
 
@@ -390,21 +444,109 @@ python -m ops_agent.audit_cli --db "$DB" verify      # 末行 append-only: OK
 页面侧读的是 `/opsapi/audit-logs`（只读列表，`tenant_id` 取自会话，不接受前端传入）；
 审计日志的**写入口只有 `audit.record`**，HTTP 上没有任何写入/修改/删除接口。
 
+## 知识库（RAG：sqlite-vec + 多语言 embedding）
+
+依据 [docs/垂直Agent开发方案.md](docs/垂直Agent开发方案.md) §知识库（RAG）与
+[docs/垂直Agent数据库-SQLite模式.md](docs/垂直Agent数据库-SQLite模式.md) §选型、§表结构：
+把运维 SOP、脚本库、脱敏案例变成可检索的知识库。
+
+**表结构逐字照文档**（不额外建 documents/chunks 影子表）：
+
+```sql
+CREATE VIRTUAL TABLE kb_chunks USING vec0(
+    content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
+```
+
+- `content`：chunk 正文；`embedding`：768 维向量（float32，3072 字节）；
+- `tenant_id`：多租户隔离键，检索时**必带**，vec0 元数据列过滤在 KNN 里完成；
+- `source`：来源，形如 `sop/nginx-502.md#L12-L38`——文件相对路径 + 行范围，能点回原文。
+
+`vec0` 是 sqlite-vec 的扩展模块（连接级），`ops-agent init-db` 会先装载扩展再建表；
+`kb_chunks_*` 是它自带的影子表，不算业务表（`init-db` 的表清单里已过滤）。
+
+### embedding
+
+`sentence-transformers` 多语言模型 **`paraphrase-multilingual-mpnet-base-v2`**（768 维，中英混检），
+`OPS_AGENT_EMBED_MODEL` 可换（**必须 768 维**，维度不符直接报错，不会静默写入错维度）。
+向量 L2 归一化后入库，检索返回 `distance`（L2）与 `similarity`（= 1 - d²/2，即余弦相似度）。
+模型**懒加载**：`ops-agent serve` 启动不加载，第一次检索/入库时才加载（首次会下载权重到 HF 缓存）。
+
+### 分块
+
+文档原话「分块质量比选哪个向量库更重要」，所以分块策略是显式的：
+
+1. 按空行切段（SOP 的小节 / 脚本注释块天然以空行分隔），行号全程保留；
+2. 超长段落按句末标点（`。！？；!?;…`）拆句，再合并到接近 `--chunk-size`；
+3. 贪心装块，块间保留尾部段落做重叠（`--overlap`），跨块上下文不断；
+4. 相邻块的 `source` 行范围不跳行——正文一行都不会漏。
+
+### 入库（命令）
+
+```bash
+# 一个目录（递归 .md/.markdown/.txt/.rst）或若干文件
+ops-agent kb-ingest docs/sop --tenant-id 1 --root docs
+# 入库完成：12 个文件 / 86 个 chunk（替换旧块 0）
+
+ops-agent kb-ingest docs/sop/nginx-502.md --tenant-id 1 --root docs --chunk-size 500 --overlap 80
+```
+
+- `--root` 决定 `source` 的相对路径基准（默认当前目录），跨机器也能对上原文；
+- **重导自动替换**：同一 `source` 前缀先删旧行再插新行，改文档不会留过期 chunk；
+- 按文件一个事务：半途失败不会留下「只导了一半」的文件；
+- `tenant_id` 必须已存在于 `tenants` 表（vec0 的元数据列没有外键兜底，这里显式校验）。
+
+### 检索
+
+```bash
+ops-agent kb-search "nginx 502 网关错误怎么排查" --tenant-id 1 -k 3
+# [1] similarity=0.767  distance=0.682  source=sop/nginx-502.md#L1-L15
+#     # nginx 502 Bad Gateway 排查 SOP ...
+
+ops-agent kb-search "disk is full, no space left on device" --tenant-id 1 -k 2 --json
+```
+
+```bash
+curl -s -b cookie.txt 'http://127.0.0.1:8000/opsapi/kb/search?q=磁盘满了怎么办&k=2' | jq '.hits[0].source'
+# "sop/disk-full.md#L1-L18"
+```
+
+`GET /opsapi/kb/search?q=&k=`（`k` 1–20，默认 5）返回：
+
+```json
+{"query": "...", "k": 2, "tenant_id": 1,
+ "hits": [{"rowid": 5, "content": "...", "source": "sop/disk-full.md#L1-L18",
+           "tenant_id": 1, "distance": 1.027, "similarity": 0.473}]}
+```
+
+**租户隔离**：`tenant_id` 只从 session cookie 取（`Depends(auth.current_user)`），
+查询参数里传 `tenant_id` 不生效；账号没绑租户时回 **400**——没有隔离边界就不给检索。
+跨语言可检（中文查询命中中文 SOP，英文查询同样命中中文 SOP，实测 similarity 0.66/0.77）。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `OPS_AGENT_EMBED_MODEL` | `sentence-transformers/paraphrase-multilingual-mpnet-base-v2` | embedding 模型（必须 768 维） |
+
 ## 包结构
 
 ```
 ops_agent/
-  cli.py       # 命令行入口：init-db / create-user / serve
+  cli.py       # 命令行入口：init-db / create-user / kb-ingest / kb-search / serve
   app.py       # FastAPI 应用：/opsapi 路由 + / 静态挂载（同一个进程）
-  api/         # /opsapi 路由汇总，后续能力按模块往里加
+  api/         # /opsapi 路由汇总（auth / servers / overview / tasks / audit_logs / kb）
   auth.py      # 登录与会话：PBKDF2 密码校验 + 签名 session cookie + 401 守卫
   config.py    # 运行期配置（db 路径、静态目录、监听地址）
-  db.py        # SQLite 数据层：7 张表 + WAL（init-db 一并装 audit_logs 的 append-only 触发器）
+  db.py        # SQLite 数据层：7 张业务表 + kb_chunks + WAL（init-db 一并装 append-only 触发器）
+  kb.py        # 知识库：kb_chunks(vec0) + 分块 + 多语言 embedding + 按租户检索
+  vector.py    # sqlite-vec 扩展装载 + 带扩展的连接（vec0 是连接级模块）
   audit.py     # 审计日志：只插不改（单条 INSERT + BEFORE UPDATE/DELETE 触发器 + JSON/CSV 导出）
   servers.py   # 服务器数据层：增删改查 + 租户隔离 + 删除时的凭证处理（级联/拒绝）
   audit_cli.py # 审计日志命令行：list / export / record / verify（python -m ops_agent.audit_cli）
   schema.sql   # 表结构 DDL（随包分发）
-  static/      # 前端静态产物（当前为占位页，构建后替换）
+  static/      # 前端静态产物（Next.js static export，由 scripts/build_web.sh 生成）
+web/           # 前端工程（Next.js App Router；Node 只在构建时用）
+  app/         # 路由：(app)/ 是带导航外壳的页面，login/ 独立
+  components/  # 导航（桌面侧栏 + 移动端底部标签栏）
+  lib/api.ts   # /opsapi 调用封装（同源 cookie）
 scripts/
   build_web.sh # 构建前端静态产物（唯一需要 Node 的步骤）
   backup-db.sh # SQLite 库每日备份（WAL 一致性快照 + 轮转）

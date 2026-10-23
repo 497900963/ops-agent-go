@@ -1,0 +1,27 @@
+1:"$Sreact.fragment"
+2:"/_next/static/chunks/0umf92h1sb77c.js"
+3:I[39756,["$2"],"default"]
+4:I[37457,["$2"],"default"]
+5:"/_next/static/chunks/2n5qeheznvl4u.js"
+6:I[22016,["$2","$5"],""]
+8:"/_next/static/chunks/2k5_bk3v4cmpc.js"
+9:I[42724,["$2","$8"],"Brand"]
+a:I[42724,["$2","$8"],"SideNav"]
+b:I[42724,["$2","$8"],"TabBar"]
+d:"/_next/static/chunks/022ytukic04z5.js"
+e:I[5942,["$2","$8","$d"],"default"]
+f:I[97367,["$2"],"OutletBoundary"]
+10:"$Sreact.suspense"
+12:"ViewportBoundary"
+13:I[97367,["$2"],"$12"]
+15:"MetadataBoundary"
+16:I[97367,["$2"],"$15"]
+18:I[68027,["$2"],"default",1]
+:HL["/_next/static/chunks/26lbcwwh2cphp.css","style"]
+:HL["/_next/static/chunks/24-maddf59loq.css","style"]
+c:[["children",{"s":"__PAGE__","h":512,"d":{"r":["$","$1","c",{"children":[["$","$Le",null,{}],[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/24-maddf59loq.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/022ytukic04z5.js","async":true,"nonce":"$undefined"}]],["$","$Lf",null,{"children":["$","$10",null,{"name":"Next.MetadataOutlet","children":"$@11"}]}]]}],"p":false,"v":null}}]]
+7:[["children",{"s":"(app)","h":512,"d":{"r":["$","$1","c",{"children":[[["$","script","script-0",{"src":"/_next/static/chunks/2k5_bk3v4cmpc.js","async":true,"nonce":"$undefined"}]],["$","div",null,{"className":"shell","children":[["$","aside",null,{"className":"sidebar","children":[["$","$L9",null,{}],["$","$La",null,{}],["$","div",null,{"className":"sidebar-foot","children":[["$","span",null,{"children":"页面 Next.js static export"}],["$","span",null,{"children":"接口 /opsapi · 同一进程"}]]}]]}],["$","div",null,{"className":"main","children":[["$","header",null,{"className":"topbar","children":["$","$L9",null,{}]}],["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L6",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}],["$","$Lb",null,{}]]}]]}]]}],"p":false,"v":null},"c":"$Qc"}]]
+0:{"P":null,"c":["",""],"q":"","i":false,"t":{"t":{"s":"","h":528,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/26lbcwwh2cphp.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/0umf92h1sb77c.js","async":true,"nonce":"$undefined"}]],["$","html",null,{"lang":"zh-CN","children":["$","body",null,{"children":["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L6",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}]}]}]]}],"p":false,"v":null},"c":"$Q7"},"h":{"r":["$","$1","h",{"children":[null,["$","$L13",null,{"children":"$L14"}],["$","$L16",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$10",null,{"name":"Next.Metadata","children":"$L17"}]}],null]}],null]}],"p":false,"v":null}},"m":"$undefined","G":["$18",[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/26lbcwwh2cphp.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}]]],"S":true,"r":"$undefined","s":"$undefined","a":"$undefined","l":"$undefined","p":"$undefined","d":"$undefined","b":"H5iQtHQPDGJYRQGd-lit3"}
+14:[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}],["$","meta","2",{"name":"theme-color","content":"#0a0d12"}],["$","meta","3",{"name":"color-scheme","content":"dark"}]]
+11:null
+17:[["$","title","0",{"children":"总览 · ops-agent"}],["$","meta","1",{"name":"description","content":"运维垂直 Agent：总览、智能排查、审计日志。"}],["$","meta","2",{"name":"application-name","content":"ops-agent"}]]

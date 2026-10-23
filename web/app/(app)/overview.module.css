@@ -1,0 +1,307 @@
+/*
+ * 总览页专用样式（CSS Module：只作用于本页，不改全局 globals.css）。
+ * 通用 token 与组件类（.card .badge .btn .grid .stat .empty）来自 globals.css；
+ * 这里只加「服务器卡片 + 指标条 + 告警列表」这三块。
+ */
+
+/* ───────────────── 服务器卡片 ───────────────── */
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px 12px;
+}
+
+.tileHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tileTitleWrap {
+  min-width: 0;
+}
+
+.tileName {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 620;
+  letter-spacing: 0.2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tileHost {
+  display: block;
+  margin-top: 1px;
+  color: var(--text-mute);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meters {
+  display: grid;
+  gap: 9px;
+}
+
+.meter {
+  display: grid;
+  gap: 4px;
+}
+
+.meterTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.meterLabel {
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.meterValue {
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 240ms ease;
+}
+
+.fill_ok {
+  background: linear-gradient(90deg, rgba(63, 185, 80, 0.55), var(--ok));
+}
+
+.fill_warn {
+  background: linear-gradient(90deg, rgba(210, 153, 34, 0.55), var(--warn));
+}
+
+.fill_danger {
+  background: linear-gradient(90deg, rgba(248, 81, 73, 0.55), var(--danger));
+}
+
+.fill_mute {
+  background: var(--border-strong);
+}
+
+.tileNote {
+  margin: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.noteTag {
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--warn);
+}
+
+.tileFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-mute);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tileAlerts {
+  margin-left: auto;
+  color: var(--warn);
+}
+
+.tileClear {
+  margin-left: auto;
+  color: var(--ok);
+}
+
+/* ───────────────── 告警列表 ───────────────── */
+
+.alertList {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.alertRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.alertCritical {
+  border-left-color: var(--danger);
+}
+
+.alertWarning {
+  border-left-color: var(--warn);
+}
+
+.alertBody {
+  min-width: 0;
+}
+
+.alertTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.alertServer {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.alertDetail {
+  margin: 2px 0 0;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.alertTime {
+  color: var(--text-mute);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* ───────────────── 空状态 / 异常提示 ───────────────── */
+
+.emptyCard {
+  padding: 26px 20px;
+  text-align: center;
+}
+
+.emptyCard :global(.empty-title) {
+  margin-top: 8px;
+}
+
+.errorBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 16px;
+  padding: 11px 14px;
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.errorDetail {
+  margin: 2px 0 0;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 16px;
+  padding: 10px 14px;
+  border: 1px solid rgba(210, 153, 34, 0.32);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  font-size: 12px;
+}
+
+.noticeList {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--text-dim);
+}
+
+.statAlert {
+  color: var(--danger);
+}
+
+.footLink {
+  margin-top: 10px;
+  color: var(--text-mute);
+  font-size: 11.5px;
+}
+
+/* ───────────────── 加载骨架（不是白屏） ───────────────── */
+
+.skeletonTile {
+  gap: 10px;
+}
+
+.skeletonLine {
+  display: block;
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2));
+  background-size: 200% 100%;
+  animation: shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 0% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeletonLine {
+    animation: none;
+  }
+  .fill {
+    transition: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .alertRow {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .alertTime {
+    grid-column: 2;
+  }
+}
