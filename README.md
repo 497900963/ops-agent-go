@@ -6,8 +6,15 @@
 
 ```bash
 uv pip install ops-agent        # 或开发态：uv pip install -e ".[dev]"
+ops-agent init-db               # 建库建表（7 张表 + WAL），可重复执行
 ops-agent serve                 # 默认 127.0.0.1:8000
 ```
+
+`ops-agent init-db` 幂等：重复执行不报错、不丢数据；库默认落在 `~/.ops-agent/ops-agent.db`，
+可用 `--db /path/to.db` 或 `OPS_AGENT_DB` 覆盖。建表范围严格对齐
+[docs/垂直Agent数据库-SQLite模式.md](docs/垂直Agent数据库-SQLite模式.md) §表结构：
+`tenants / users / servers / credentials / tasks / task_steps / audit_logs`，
+`journal_mode=wal`（`kb_chunks` 向量表由知识库卡建，需 sqlite-vec 扩展）。
 
 一个 uvicorn 进程同时提供：
 

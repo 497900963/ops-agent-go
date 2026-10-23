@@ -10,9 +10,10 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from pathlib import Path
+
+from . import config
 
 # 文档 §表结构，逐字对应（不含 kb_chunks 虚拟表：sqlite-vec 由知识库卡负责）。
 SCHEMA_SQL = """
@@ -61,16 +62,25 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_time
     ON audit_logs(created_at);
 """
 
-DEFAULT_DB_PATH = Path(os.environ.get("OPS_AGENT_DB", "data/ops-agent.db"))
+#: 默认库位置统一由 config 决定（`OPS_AGENT_DB` > `~/.ops-agent/ops-agent.db`），
+#: 与 `ops-agent serve` / `scripts/backup-db.sh` 同一口径，避免出现两个库文件。
+DEFAULT_DB_PATH = config.db_path()
 
 
-def init_db(path: str | Path = DEFAULT_DB_PATH) -> Path:
-    """建库建表；WAL 模式。可重复执行（IF NOT EXISTS）。"""
-    p = Path(path)
+def _resolve(path: str | Path | None) -> Path:
+    """显式路径优先；否则用 config 的默认库（每次调用重新解析，跟随环境变量）。"""
+    return Path(path).expanduser() if path is not None else config.db_path()
+
+
+def init_db(path: str | Path | None = None) -> Path:
+    """建库建表；WAL 模式。可重复执行（IF NOT EXISTS），重复执行不丢数据。"""
+    p = _resolve(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(p)
     try:
-        con.execute("PRAGMA journal_mode=WAL")
+        mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            raise RuntimeError(f"无法开启 WAL 模式：{p}（journal_mode={mode}）")
         con.executescript(SCHEMA_SQL)
         con.commit()
     finally:
@@ -78,9 +88,9 @@ def init_db(path: str | Path = DEFAULT_DB_PATH) -> Path:
     return p
 
 
-def connect_readonly(path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+def connect_readonly(path: str | Path | None = None) -> sqlite3.Connection:
     """只读连接：URI mode=ro，任何写操作在 SQLite 层就会被拒绝。"""
-    p = Path(path).resolve()
+    p = _resolve(path).resolve()
     if not p.exists():
         raise FileNotFoundError(f"数据库不存在：{p}（先执行 ops-agent init-db）")
     con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
