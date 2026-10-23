@@ -1,0 +1,232 @@
+"""排查引擎验收：危险命令识别、计划生成、审批保护、报告生成。
+
+依据：
+- docs/垂直Agent开发方案.md §页面设计 2（危险操作弹审批卡：客户确认才执行 → 生成排查报告）
+- docs/垂直Agent数据库-SQLite模式.md §表结构（tasks / task_steps，不增列）
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from ops_agent import diagnose
+
+DF_FULL = """Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1        99G   91G  3.0G  91% /
+tmpfs           2.0G     0  2.0G   0% /dev/shm
+[exit 0]"""
+
+FREE_LOW = """              total        used        free      shared  buff/cache   available
+Mem:           7982        7300         120          12         562         400
+Swap:          2047         512        1535
+[exit 0]"""
+
+UPTIME_HIGH = " 14:02:11 up 12 days,  3:21,  1 user,  load average: 9.10, 8.20, 7.90\n[exit 0]"
+
+
+def _step(seq: int, action: str, command: str | None, output: str) -> dict:
+    return {
+        "id": seq,
+        "task_id": 1,
+        "seq": seq,
+        "action": action,
+        "command": command,
+        "output": output,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+# --------------------------------------------------------------- 危险命令识别
+
+
+def test_classify_flags_dangerous_commands():
+    for command in (
+        "rm -rf /var/log/*",
+        "find /var/log -type f -name '*.gz' -mtime +7 -delete",
+        "systemctl restart nginx",
+        "reboot",
+        "kill -9 1234",
+        "chmod -R 777 /var/www",
+        "apt-get remove nginx",
+        "sync && echo 3 > /proc/sys/vm/drop_caches",
+        "mysql -e 'drop database prod'",
+    ):
+        dangerous, reason = diagnose.classify_command(command)
+        assert dangerous is True, command
+        assert reason, command
+
+
+def test_classify_leaves_read_only_commands_alone():
+    for command in ("uptime", "free -m", "df -h", "df -i", "ss -tlnp | head -20", "ps -eo pid,comm,%cpu | head -6"):
+        assert diagnose.classify_command(command) == (False, None), command
+
+
+# ------------------------------------------------------------------- 计划生成
+
+
+def test_build_plan_disk_description_adds_checks_and_approval_proposal():
+    plan = diagnose.build_plan("服务器磁盘快满了，日志写不进去")
+    commands = [check.command for check in plan.checks]
+    assert commands[:3] == ["uptime", "free -m", "df -h"]  # 基础检查始终先跑
+    assert "df -i" in commands
+    assert plan.proposal is not None
+    assert diagnose.classify_command(plan.proposal.command)[0] is True  # 处置必然需要审批
+    text = plan.as_text()
+    assert "需要客户审批" in text
+
+
+def test_build_plan_service_description_proposes_restart_for_known_unit():
+    plan = diagnose.build_plan("nginx 挂了，页面 502")
+    assert plan.proposal is not None
+    assert plan.proposal.command == "systemctl restart nginx"
+    assert any(command.startswith("systemctl --no-pager --failed") for command in [c.command for c in plan.checks])
+
+
+def test_build_plan_without_keywords_has_no_dangerous_action():
+    plan = diagnose.build_plan("帮我看看机器状态")
+    assert plan.proposal is None
+    assert [check.command for check in plan.checks] == ["uptime", "free -m", "df -h"]
+    assert "无需危险处置" in plan.as_text()
+
+
+def test_build_plan_dedupes_checks_and_caps_at_six():
+    plan = diagnose.build_plan("磁盘满了 内存也吃满 服务挂了 nginx 网络超时 日志很大 卡 慢")
+    commands = [check.command for check in plan.checks]
+    assert len(commands) == len(set(commands)) <= 6
+
+
+# --------------------------------------------------------------- 执行器保护
+
+
+def test_local_executor_runs_read_only_command():
+    result = diagnose.LocalExecutor().run("echo ops-agent")
+    assert result.exit_code == 0
+    assert "ops-agent" in result.stdout
+
+
+def test_local_executor_refuses_to_really_run_dangerous_command_by_default():
+    """审批通过也不许在本地真实执行危险命令（只读保护模式），且如实说明。"""
+    executor = diagnose.LocalExecutor(allow_writes=False)
+    result = executor.run_approved("rm -rf /tmp/ops-agent-should-not-exist")
+    assert result.exit_code is None
+    assert result.note and "只读保护模式" in result.note
+    assert "[说明]" in result.as_output()
+
+
+def test_unavailable_executor_reports_it_did_not_run():
+    result = diagnose.resolve_executor({"host": "10.0.1.11"}).run("df -h")
+    assert result.exit_code is None
+    assert "SSH 执行后端尚未接入" in (result.note or "")
+
+
+def test_resolve_executor_uses_local_for_loopback():
+    assert isinstance(diagnose.resolve_executor({"host": "127.0.0.1"}), diagnose.LocalExecutor)
+    assert isinstance(diagnose.resolve_executor({"host": "10.0.1.11"}), diagnose.UnavailableExecutor)
+
+
+# --------------------------------------------------------------------- 报告
+
+
+def test_report_parses_metrics_and_reports_risk():
+    steps = [
+        _step(1, diagnose.STEP_PLAN, None, "排查计划（规则驱动，MVP）："),
+        _step(2, diagnose.STEP_CHECK, "uptime", UPTIME_HIGH),
+        _step(3, diagnose.STEP_CHECK, "free -m", FREE_LOW),
+        _step(4, diagnose.STEP_CHECK, "df -h", DF_FULL),
+        _step(5, diagnose.STEP_APPROVAL, "find /var/log -type f -name '*.gz' -mtime +7 -delete", "处置建议：清理日志\n风险：删除文件不可恢复\n状态：等待客户审批（未批准不执行）"),
+        _step(6, diagnose.STEP_DECISION, "find /var/log -type f -name '*.gz' -mtime +7 -delete", "审批结果：拒绝\n审批人：alice"),
+        _step(7, diagnose.STEP_REPORT, None, "报告已生成"),
+    ]
+    task = {
+        "id": 7,
+        "title": "磁盘满了",
+        "status": diagnose.TASK_REJECTED,
+        "created_at": "2026-10-23T10:00:00+00:00",
+        "finished_at": "2026-10-23T10:01:00+00:00",
+        "server_id": 1,
+        "server_name": "prod-web-01",
+        "server_host": "10.0.1.11",
+    }
+    report = diagnose.build_report(task=task, steps=steps, description="磁盘满了")
+
+    metrics = {metric["key"]: metric for metric in report["metrics"]}
+    assert metrics["disk"]["value"] == "91%"
+    assert metrics["disk"]["state"] == "danger"
+    assert metrics["memory"]["state"] == "danger"
+    assert metrics["load"]["value"] == "9.1"
+
+    sections = {section["key"]: section for section in report["sections"]}
+    assert set(sections) == {"phenomenon", "process", "findings", "actions", "conclusion"}
+    assert "91%" in sections["findings"]["body"]
+    assert "拒绝" in sections["actions"]["body"]
+    assert "未做任何修改" in sections["conclusion"]["body"]
+
+    assert report["markdown"].startswith("# 排查报告 · prod-web-01")
+    assert "## 结论与建议" in report["markdown"]
+    assert report["status_label"] == "已拒绝"
+
+
+def test_report_marks_skipped_checks_when_ssh_backend_missing():
+    steps = [
+        _step(1, diagnose.STEP_CHECK, "df -h", "[说明] 未在 10.0.1.11 上执行：SSH 执行后端尚未接入"),
+        _step(2, diagnose.STEP_REPORT, None, "报告已生成"),
+    ]
+    report = diagnose.build_report(
+        task={"id": 1, "status": diagnose.TASK_DONE, "server_id": 1, "server_name": "prod", "server_host": "10.0.1.11"},
+        steps=steps,
+        description="帮我看看",
+    )
+    findings = next(section for section in report["sections"] if section["key"] == "findings")["body"]
+    assert "SSH 执行后端未接入" in findings
+
+
+def test_step_title_uses_check_catalog():
+    assert diagnose.step_title(diagnose.STEP_CHECK, "df -h") == "只读检查 · 磁盘使用"
+    assert diagnose.step_title(diagnose.STEP_APPROVAL, "systemctl restart nginx") == "危险操作审批 · 重启服务 nginx"
+    assert diagnose.step_title(diagnose.STEP_PLAN, None) == "排查计划"
+
+
+DF_OK = """Filesystem      Size  Used Avail Use% Mounted on
+/dev/sda1        99G   54G   40G  54% /
+[exit 0]"""
+
+
+def test_report_flags_symptom_not_reproduced_by_checks():
+    """客户说磁盘满、检查只有 54%：报告要如实说「对不上」，不能顺着客户编。"""
+    steps = [
+        _step(1, diagnose.STEP_CHECK, "df -h", DF_OK),
+        _step(2, diagnose.STEP_REPORT, None, "报告已生成"),
+    ]
+    report = diagnose.build_report(
+        task={"id": 2, "status": diagnose.TASK_DONE, "server_id": 1, "server_name": "prod", "server_host": "127.0.0.1"},
+        steps=steps,
+        description="磁盘快满了",
+    )
+    findings = next(section for section in report["sections"] if section["key"] == "findings")["body"]
+    assert "54%" in findings
+    assert "不一致" in findings
+
+
+def test_report_says_fix_was_not_really_run_in_protected_mode():
+    """本地执行器保护模式下「批准了但没真跑」：报告必须写清楚，不能谎称已执行。"""
+    steps = [
+        _step(1, diagnose.STEP_APPROVAL, "systemctl restart nginx", "处置建议：重启服务 nginx\n风险：重启服务会中断正在处理的请求"),
+        _step(2, diagnose.STEP_DECISION, "systemctl restart nginx", "审批结果：批准\n审批人：alice"),
+        _step(
+            3,
+            diagnose.STEP_FIX,
+            "systemctl restart nginx",
+            "[说明] 审批已通过，但本地执行器处于只读保护模式，未真实执行（重启服务会中断正在处理的请求）",
+        ),
+        _step(4, diagnose.STEP_REPORT, None, "报告已生成"),
+    ]
+    report = diagnose.build_report(
+        task={"id": 3, "status": diagnose.TASK_DONE, "server_id": 1, "server_name": "prod", "server_host": "127.0.0.1"},
+        steps=steps,
+        description="nginx 挂了",
+    )
+    actions = next(section for section in report["sections"] if section["key"] == "actions")["body"]
+    conclusion = next(section for section in report["sections"] if section["key"] == "conclusion")["body"]
+    assert "未真实执行" in actions
+    assert "未做任何变更" in conclusion
+

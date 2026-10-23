@@ -1,0 +1,1109 @@
+"""智能排查引擎（MVP，无 SSH）：现象 → 计划 → 只读检查 → 危险操作审批 → 报告。
+
+依据：
+- docs/垂直Agent开发方案.md §页面设计 2：**对话框 + 执行时间线**；危险操作弹**审批卡**
+  （客户确认才执行）→ 生成排查报告。审批卡 =「没经我同意不动手」的卖点可视化。
+- docs/垂直Agent开发方案.md §设计三原则：执行过程用**时间线**而非纯聊天。
+- docs/垂直Agent数据库-SQLite模式.md §表结构：一次排查 = 一条 ``tasks``；
+  ``task_steps`` 是前端时间线的数据源（seq / action / command / output / created_at）。
+
+硬边界（本模块的职责与不做什么）：
+1. **不加表、不加列**。任务状态编码在 ``tasks.status``（running / pending_approval /
+   done / failed / rejected），步骤类型编码在 ``task_steps.action``
+   （plan / check / approval / decision / fix / report）——文档的表结构逐字不动。
+2. **危险命令未经审批绝不执行**：命中 :data:`DANGEROUS_RULES` 的命令先落一条
+   ``approval`` 步骤并把任务挂成 ``pending_approval``，等客户在页面上批准/拒绝。
+   批准后走 :meth:`LocalExecutor.run_approved`；本地执行器默认**只读保护**
+   （``OPS_AGENT_EXEC_ALLOW_WRITES=1`` 才允许真实写操作），生产环境由 SSH 执行后端
+   在客户机器上执行（依赖卡：SSH 执行后端）。
+3. **报告在服务端生成**（可读文本 markdown + 结构化 sections / metrics），
+   前端只渲染，不做任何结论推断。
+4. 所有读写都带 ``tenant_id``（多租户隔离），所有真实执行都写审计日志（append-only）。
+
+MVP 的「智能」是规则表（关键词 → 检查项 / 处置建议），不是 LLM：规则显式、可测、可审计；
+接入知识库 RAG / 模型后替换 :func:`build_plan` / :func:`propose_fix` 即可，调用方不用改。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Iterable, Mapping, Sequence
+
+from . import audit, config
+
+__all__ = [
+    "STEP_PLAN",
+    "STEP_CHECK",
+    "STEP_APPROVAL",
+    "STEP_DECISION",
+    "STEP_FIX",
+    "STEP_REPORT",
+    "ACTION_LABELS",
+    "TASK_RUNNING",
+    "TASK_PENDING_APPROVAL",
+    "TASK_DONE",
+    "TASK_FAILED",
+    "TASK_REJECTED",
+    "TERMINAL_STATUSES",
+    "TASK_STATUS_LABELS",
+    "APPROVAL_DECISIONS",
+    "APPROVAL_DECISION_LABELS",
+    "DANGEROUS_RULES",
+    "classify_command",
+    "Check",
+    "Plan",
+    "build_plan",
+    "FixProposal",
+    "propose_fix",
+    "ExecResult",
+    "LocalExecutor",
+    "UnavailableExecutor",
+    "resolve_executor",
+    "connect",
+    "load_task",
+    "load_steps",
+    "start_investigation",
+    "decide_approval",
+    "build_report",
+    "step_title",
+    "EXCEPTION_MARKER",
+    "has_exception_note",
+]
+
+# --------------------------------------------------------------------- 常量
+
+STEP_PLAN = "plan"
+STEP_CHECK = "check"
+STEP_APPROVAL = "approval"
+STEP_DECISION = "decision"
+STEP_FIX = "fix"
+STEP_REPORT = "report"
+
+#: 步骤类型 → 时间线上的中文标签（前端直接渲染，不再自己判断）
+ACTION_LABELS: dict[str, str] = {
+    STEP_PLAN: "排查计划",
+    STEP_CHECK: "只读检查",
+    STEP_APPROVAL: "危险操作审批",
+    STEP_DECISION: "审批结果",
+    STEP_FIX: "执行处置",
+    STEP_REPORT: "排查报告",
+}
+
+TASK_RUNNING = "running"
+TASK_PENDING_APPROVAL = "pending_approval"
+TASK_DONE = "done"
+TASK_FAILED = "failed"
+TASK_REJECTED = "rejected"
+
+TERMINAL_STATUSES = frozenset({TASK_DONE, TASK_FAILED, TASK_REJECTED})
+
+#: 审批结果取值：``approve`` 批准继续执行 / ``reject`` 拒绝并终止该步骤。
+#: 别的取值由 :func:`decide_approval` 直接拒绝，不会落成一条假审计记录。
+APPROVAL_DECISIONS: frozenset[str] = frozenset({"approve", "reject"})
+
+#: 审批结果 → 中文（时间线与审计日志里的文案，审计口径只此一份）
+APPROVAL_DECISION_LABELS: dict[str, str] = {"approve": "批准", "reject": "拒绝"}
+
+TASK_STATUS_LABELS: dict[str, str] = {
+    TASK_RUNNING: "执行中",
+    TASK_PENDING_APPROVAL: "待审批",
+    TASK_DONE: "已完成",
+    TASK_FAILED: "失败",
+    TASK_REJECTED: "已拒绝",
+}
+
+#: 引擎自身抛异常时的留痕标记（写进 ``task_steps.output`` / ``ExecResult.note``）。
+#: 表结构不加列，这个标记是两处共用的唯一口径：
+#: - 时间线（:mod:`ops_agent.api.tasks`）靠它把「这一步没跑成」标成失败；
+#: - :func:`decide_approval` 靠它把任务判成 failed。
+#: 「未接入 SSH / 只读保护模式故意没执行」不带这个标记，那两种不算失败。
+EXCEPTION_MARKER = "出现异常"
+
+#: 单条命令输出入库上限（task_steps.output 是 TEXT，避免一条命令把库撑爆）
+MAX_OUTPUT_CHARS = 4000
+
+#: 单条命令默认超时（秒）
+DEFAULT_TIMEOUT = 10.0
+
+#: 「本机」主机名：MVP 没有 SSH 执行后端时，只有本机能真实执行命令
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"})
+
+# --------------------------------------------------------------- 危险命令规则
+
+#: 危险命令规则：(正则, 风险说明)。命中即暂停等审批，**未审批绝不执行**。
+#:
+#: 维护原则：
+#: 1. 判的是「会不会不可逆地改坏机器」——删除、覆写、格式化、重启、杀进程、清库；
+#: 2. 宁可多弹一次审批，也不要少弹一次（多一次人工确认的代价 << 误删/误重启）；
+#: 3. 只读检查绝不能误报：``2>/dev/null``、``| head``、``crontab -l``、``cat /etc/passwd``
+#:    必须放行——改规则前先跑 tests/test_approval_gate.py 里的 read-only 用例。
+DANGEROUS_RULES: tuple[tuple[str, str], ...] = (
+    (r"\brm\s+(-[A-Za-z]*[rRfF]|--recursive|--force)", "递归/强制删除文件，不可恢复"),
+    (r"\brm\b", "删除文件，不可恢复"),  # 不带 -r/-f 的 rm 同样删数据：宁可多弹一次审批
+    (r"\b(find|fd)\b[^\n]*\s-delete\b", "批量删除文件，不可恢复"),
+    (r"\b(shred|truncate)\b", "销毁或清空文件内容，不可恢复"),
+    (r"\bsed\s+(-i|--in-place)\b", "就地修改文件内容，误改会让服务起不来"),
+    (r"\bmkfs(\.\w+)?\b|\bwipefs\b|\bdd\b[^\n]*\bof=", "格式化磁盘 / 覆写块设备，会丢数据"),
+    (r"\b(reboot|shutdown|halt|poweroff|init\s+[06])\b", "重启或关机，业务会中断"),
+    (r"\bsystemctl\s+(stop|restart|reload|disable|mask|kill)\b", "启停/重载系统服务，业务会中断"),
+    (r"\b(service)\s+\S+\s+(stop|restart)\b", "启停系统服务，业务会中断"),
+    (r"\bkill\s+-9\b|\bpkill\b|\bkillall\b", "强制杀进程，可能丢内存中的数据"),
+    (r"\bchmod\s+(-R\s+)?777\b|\bchown\s+-R\b", "批量改权限/属主，可能造成越权或服务不可读"),
+    (r"\b(apt|apt-get|yum|dnf|zypper)\s+(remove|purge|autoremove|upgrade)\b", "卸载/升级系统软件包，影响面不可控"),
+    (r"\biptables\s+-F\b|\bnft\s+flush\b", "清空防火墙规则，可能直接暴露服务"),
+    (r"drop_caches\b|>\s*/proc/sys/", "修改内核参数/缓存，影响系统全局行为"),
+    (r"\b(mysql|psql|redis-cli|mongo)\b[^\n]*\b(drop|delete|flushall|flushdb)\b", "删除数据库数据，不可恢复"),
+    # ---- 高危写操作：覆盖写 / 写系统路径 / 批量删除（补充） ----
+    # tee 后面跟了路径就是往文件里写（不带参数的 tee 只是管道，不算）
+    (r"\btee\b\s+(?:-[A-Za-z]*[aA][A-Za-z]*\s+)?\S+", "覆盖写入文件内容，原文件内容会被破坏"),
+    # cp / mv / ln 带 force = 覆盖已有文件
+    (r"\b(cp|mv|install|rsync|ln)\b[^\n]*\s(?:-[A-Za-z]*f[A-Za-z]*|--force)\b", "强制覆盖已有文件，原内容不可恢复"),
+    # 重定向写系统路径。注意只放行 /dev/null 一类只读丢弃：/dev 不在下面的白名单前缀里
+    (
+        r"(?:\d?>>?|&>)\s*/(etc|boot|usr|bin|sbin|lib64|lib|proc|sys|var/lib|var/spool)(?:/|\s|$)",
+        "直接写系统路径，会破坏配置或服务",
+    ),
+    # find -exec 可以在整棵树里跑任意命令（通常是 rm）
+    (r"\bfind\b[^\n]*\s-exec\b", "批量删除/批量执行命令，影响面不可控"),
+    # 批量改权限（不带 777 也一样影响整棵目录树）
+    (r"\bchmod\s+-R\b", "批量改权限，影响面可能跨整棵目录树"),
+    # ---- 持久化配置 / 提权入口写入 ----
+    # 改 cron / at 会把一次性操作变成长期自动执行；crontab -l 是查看，放行
+    (r"\bcrontab\b(?!\s+-l\b)|\bat\s+-[A-Za-z]*f\b", "修改定时任务，会持久化自动执行"),
+    # 账号/口令/提权。要求是命令位（行首 / 管道 / 分号 / sudo 之后），
+    # 否则 ``cat /etc/passwd`` 这类只读命令会被误判
+    (
+        r"(?:^|[|;&]\s*|sudo\s+)(?:useradd|adduser|usermod|userdel|deluser|groupadd|groupmod|gpasswd|passwd|chpasswd|visudo|vigr|setfacl)\b",
+        "修改账号/口令/提权配置，可能留下越权入口",
+    ),
+    # 下载完直接喂给 shell / 解释器
+    (r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python3?|perl)\b", "远程代码执行：下载的内容直接交给解释器执行"),
+    # ---- 数据面：数据库写、容器中断、防火墙规则删除 ----
+    (r"\b(?:delete\s+from|update\s+\S+\s+set|alter\s+table[^\n]*\bdrop)\b", "删除/修改数据库数据，不可恢复"),
+    # docker rm / rmi / volume rm 的 rm 部分已经被上面的 rm 规则挡住（同样要审批），
+    # 这里不重复列，只补「不删也会中断服务」的那几类
+    (
+        r"\bdocker\s+(?:stop|kill|pause|restart|system\s+prune)\b",
+        "停止/重启容器或清理镜像卷，会中断服务并可能丢数据",
+    ),
+    (r"\biptables\s+(-X|-D)\b", "删除防火墙规则，可能直接暴露服务"),
+)
+
+
+def classify_command(command: str) -> tuple[bool, str | None]:
+    """判断一条命令是否危险。返回 ``(是否危险, 风险说明)``。
+
+    页面不自己判断：危险标记由服务端算好（``requires_approval`` + ``risk``），
+    前端只负责渲染审批卡。
+    """
+    text = (command or "").strip()
+    if not text:
+        return False, None
+    for pattern, reason in DANGEROUS_RULES:
+        if re.search(pattern, text, flags=re.IGNORECASE):
+            return True, reason
+    return False, None
+
+
+# ------------------------------------------------------------------- 检查项
+
+
+@dataclass(frozen=True)
+class Check:
+    """一条只读检查。``title`` 只用于计划文本与报告（表结构不增列）。"""
+
+    title: str
+    command: str
+
+
+#: 任何现象都先跑的基础检查（系统概况 / 内存 / 磁盘）
+BASE_CHECKS: tuple[Check, ...] = (
+    Check("系统概况", "uptime"),
+    Check("内存使用", "free -m"),
+    Check("磁盘使用", "df -h"),
+)
+
+#: 现象关键词 → 追加检查（规则表；顺序即优先级）
+KEYWORD_CHECKS: tuple[tuple[tuple[str, ...], Check], ...] = (
+    (
+        ("磁盘", "空间", "满", "no space", "inode", "写不进", "disk"),
+        Check("磁盘 inode", "df -i"),
+    ),
+    (
+        ("日志", "log", "日志大", "占空间"),
+        Check("大日志文件", "du -sh /var/log 2>/dev/null | tail -1"),
+    ),
+    (
+        ("内存", "oom", "swap", "吃满", "内存不足"),
+        Check("内存占用 TOP", "ps -eo pid,comm,%mem --sort=-%mem 2>/dev/null | head -6"),
+    ),
+    (
+        ("cpu", "负载", "卡", "慢", "load", "响应慢"),
+        Check("CPU 占用 TOP", "ps -eo pid,comm,%cpu --sort=-%cpu 2>/dev/null | head -6"),
+    ),
+    (
+        ("服务", "nginx", "mysql", "redis", "postgres", "docker", "502", "503", "挂了", "没起来"),
+        Check("失败的服务单元", "systemctl --no-pager --failed 2>/dev/null | head -20"),
+    ),
+    (
+        ("网络", "连不上", "超时", "丢包", "端口", "ping"),
+        Check("监听端口", "ss -tlnp 2>/dev/null | head -20"),
+    ),
+)
+
+#: 命令 → 检查标题（报告回放时用：库里只存 command，标题按命令反查，不加列）
+CHECK_TITLES: dict[str, str] = {
+    check.command: check.title
+    for check in (*(c for _, c in KEYWORD_CHECKS), *BASE_CHECKS)
+}
+
+
+@dataclass(frozen=True)
+class FixProposal:
+    """一条需要审批的处置建议。``command`` 必然命中 :data:`DANGEROUS_RULES`。"""
+
+    title: str
+    command: str
+    risk: str
+
+
+@dataclass(frozen=True)
+class Plan:
+    """一次排查的计划：跑哪些只读检查 + 可能要做的危险处置。"""
+
+    description: str
+    checks: tuple[Check, ...]
+    matched: tuple[str, ...]
+    proposal: FixProposal | None
+
+    def as_text(self) -> str:
+        lines = ["排查计划（规则驱动，MVP）："]
+        for index, check in enumerate(self.checks, start=1):
+            lines.append(f"{index}. {check.title} — {check.command}")
+        if self.matched:
+            lines.append(f"命中关键词：{'、'.join(self.matched)}")
+        if self.proposal is not None:
+            lines.append(f"预计处置：{self.proposal.title} — {self.proposal.command}")
+            lines.append("该处置属于危险操作，执行前需要客户审批。")
+        else:
+            lines.append("无需危险处置，本次只做只读检查。")
+        return "\n".join(lines)
+
+
+#: 处置规则：(关键词, 处置建议)。``systemctl`` 类需要从现象里认出具体服务名。
+FIX_RULES: tuple[tuple[tuple[str, ...], FixProposal], ...] = (
+    (
+        ("磁盘", "空间", "满", "no space", "inode", "写不进"),
+        FixProposal(
+            title="清理 7 天前的压缩日志",
+            command="find /var/log -type f -name '*.gz' -mtime +7 -delete",
+            risk="删除文件不可恢复；误删可能影响审计取证",
+        ),
+    ),
+    (
+        ("内存", "oom", "swap", "吃满", "内存不足"),
+        FixProposal(
+            title="释放页缓存",
+            command="sync && echo 3 > /proc/sys/vm/drop_caches",
+            risk="清空系统缓存，短时 IO 抖动；需要 root",
+        ),
+    ),
+)
+
+#: 现象里能认出来的服务名（命中后 systemctl restart <unit>）
+KNOWN_UNITS: tuple[str, ...] = (
+    "nginx",
+    "mysql",
+    "mariadb",
+    "redis-server",
+    "redis",
+    "postgresql",
+    "docker",
+    "php-fpm",
+    "gunicorn",
+    "uvicorn",
+    "sshd",
+)
+
+#: 服务类现象关键词
+SERVICE_KEYWORDS: tuple[str, ...] = (
+    "服务",
+    "重启",
+    "挂了",
+    "没起来",
+    "502",
+    "503",
+    "down",
+    "起不来",
+)
+
+
+def build_plan(description: str) -> Plan:
+    """现象 → 排查计划（规则表）。同一命令只出现一次，最多 6 项检查。"""
+    text = (description or "").strip()
+    lowered = text.lower()
+
+    checks: list[Check] = list(BASE_CHECKS)
+    matched: list[str] = []
+    seen = {check.command for check in checks}
+
+    for keywords, check in KEYWORD_CHECKS:
+        hit = next((word for word in keywords if word in lowered), None)
+        if hit is None:
+            continue
+        if check.command in seen:
+            matched.append(hit)
+            continue
+        checks.append(check)
+        seen.add(check.command)
+        matched.append(hit)
+        if len(checks) >= 6:
+            break
+
+    return Plan(
+        description=text,
+        checks=tuple(checks[:6]),
+        matched=tuple(dict.fromkeys(matched)),
+        proposal=propose_fix(text),
+    )
+
+
+def propose_fix(description: str) -> FixProposal | None:
+    """现象 → 需要审批的处置建议（没有匹配就返回 None，只做只读检查）。"""
+    text = (description or "").strip()
+    lowered = text.lower()
+    if not lowered:
+        return None
+
+    for keywords, proposal in FIX_RULES:
+        if any(word in lowered for word in keywords):
+            return proposal
+
+    if any(word in lowered for word in SERVICE_KEYWORDS):
+        unit = next((name for name in KNOWN_UNITS if name in lowered), None)
+        if unit is not None:
+            return FixProposal(
+                title=f"重启服务 {unit}",
+                command=f"systemctl restart {unit}",
+                risk="重启服务会中断正在处理的请求",
+            )
+    return None
+
+
+def step_title(action: str, command: str | None) -> str:
+    """时间线标题：动作类型 + （已知检查命令时）检查项名称。前端直接用。"""
+    label = ACTION_LABELS.get(action, action)
+    command = (command or "").strip()
+    if action == STEP_CHECK and command in CHECK_TITLES:
+        return f"{label} · {CHECK_TITLES[command]}"
+    if action in (STEP_APPROVAL, STEP_FIX) and command:
+        proposal = _fix_by_command(command)
+        if proposal is not None:
+            return f"{label} · {proposal.title}"
+    return label
+
+
+def _fix_by_command(command: str) -> FixProposal | None:
+    for _, proposal in FIX_RULES:
+        if proposal.command == command:
+            return proposal
+    if command.startswith("systemctl restart "):
+        unit = command.split(" ", 2)[2]
+        return FixProposal(title=f"重启服务 {unit}", command=command, risk="重启服务会中断正在处理的请求")
+    return None
+
+
+# ------------------------------------------------------------------- 执行器
+
+
+@dataclass
+class ExecResult:
+    """一条命令的执行结果。``note`` 非空表示「没有真实执行」，原因写在这里。"""
+
+    command: str
+    stdout: str = ""
+    stderr: str = ""
+    exit_code: int | None = 0
+    duration_ms: int = 0
+    note: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and self.note is None
+
+    def as_output(self) -> str:
+        """落 ``task_steps.output`` 的文本：说明 + stdout + stderr + 退出码。"""
+        parts: list[str] = []
+        if self.note:
+            parts.append(f"[说明] {self.note}")
+        if self.stdout.strip():
+            parts.append(self.stdout.rstrip())
+        if self.stderr.strip():
+            parts.append("[stderr]\n" + self.stderr.rstrip())
+        if self.exit_code is not None:
+            parts.append(f"[exit {self.exit_code}]")
+        return _truncate("\n".join(parts))
+
+
+def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[: limit - 200]
+    return f"{head}\n…（输出过长，已截断，共 {len(text)} 字符）"
+
+
+def _env_allow_writes() -> bool:
+    return os.environ.get("OPS_AGENT_EXEC_ALLOW_WRITES", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+class LocalExecutor:
+    """在本机执行命令（MVP）。
+
+    - 只读检查命令直接跑；
+    - **危险命令只有审批通过后才走** :meth:`run_approved`，且默认仍不真实执行
+      （只读保护模式），要真实执行必须显式 ``OPS_AGENT_EXEC_ALLOW_WRITES=1``；
+    - 生产环境的真实执行由 SSH 执行后端在客户机器上完成（依赖卡：SSH 执行后端）。
+    """
+
+    def __init__(self, *, allow_writes: bool | None = None, timeout: float = DEFAULT_TIMEOUT) -> None:
+        self.allow_writes = _env_allow_writes() if allow_writes is None else allow_writes
+        self.timeout = timeout
+
+    def run(self, command: str, *, timeout: float | None = None) -> ExecResult:
+        """只读执行入口：**命中危险规则一律拒绝**（未经审批不执行）。
+
+        危险命令的唯一执行入口是 :meth:`run_approved`。工作流之外任何调用方把
+        危险命令递进来，这里也会挡住——不会因为「忘了先弹审批卡」就真的动手。
+        """
+        dangerous, reason = classify_command(command)
+        if dangerous:
+            return ExecResult(
+                command,
+                exit_code=None,
+                note=f"未执行：该命令命中危险规则（{reason}），必须先经客户在审批卡上批准。",
+            )
+        return self._spawn(command, timeout=timeout)
+
+    def _spawn(self, command: str, *, timeout: float | None = None) -> ExecResult:
+        limit = self.timeout if timeout is None else timeout
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", command],
+                capture_output=True,
+                text=True,
+                timeout=limit,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            return ExecResult(
+                command,
+                stderr=f"命令超时（>{limit:g}s）",
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                note="执行超时，未拿到完整输出",
+            )
+        except OSError as exc:  # /bin/sh 不存在等极端情况
+            return ExecResult(
+                command,
+                stderr=str(exc),
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                note="本机执行器无法启动命令",
+            )
+        return ExecResult(
+            command,
+            stdout=proc.stdout or "",
+            stderr=proc.stderr or "",
+            exit_code=proc.returncode,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+
+    def run_approved(self, command: str, *, timeout: float | None = None) -> ExecResult:
+        """审批通过后的执行入口：危险命令在保护模式下不真实执行，并如实说明。
+
+        只有走到这里（审批卡上点了「批准」）危险命令才可能真的执行，且还要
+        ``allow_writes`` 打开；``run()`` 永远不执行危险命令。
+        """
+        dangerous, reason = classify_command(command)
+        if dangerous and not self.allow_writes:
+            return ExecResult(
+                command,
+                exit_code=None,
+                note=(
+                    "审批已通过，但本地执行器处于只读保护模式，未真实执行"
+                    f"（{reason}）；生产环境由 SSH 执行后端在目标机器上执行。"
+                ),
+            )
+        return self._spawn(command, timeout=timeout)
+
+
+class UnavailableExecutor:
+    """非本机目标：SSH 执行后端尚未接入，如实返回「没执行」。"""
+
+    def __init__(self, *, host: str) -> None:
+        self.host = host
+
+    def run(self, command: str, *, timeout: float | None = None) -> ExecResult:
+        return self._unavailable(command)
+
+    def run_approved(self, command: str, *, timeout: float | None = None) -> ExecResult:
+        return self._unavailable(command)
+
+    def _unavailable(self, command: str) -> ExecResult:
+        return ExecResult(
+            command,
+            exit_code=None,
+            note=(
+                f"未在 {self.host} 上执行：SSH 执行后端尚未接入"
+                "（依赖卡：SSH 执行后端），本次排查只在服务端做计划与记录。"
+            ),
+        )
+
+
+def resolve_executor(server: Mapping[str, Any], *, allow_writes: bool | None = None) -> LocalExecutor | UnavailableExecutor:
+    """按目标主机选执行器：本机走 LocalExecutor，其余如实返回「未执行」。"""
+    host = str(server.get("host") or "").strip().lower()
+    if host in LOCAL_HOSTS:
+        return LocalExecutor(allow_writes=allow_writes)
+    return UnavailableExecutor(host=host or "（未填写 host）")
+
+
+# ------------------------------------------------------------------ 数据访问
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def connect() -> sqlite3.Connection:
+    """读写连接：WAL + 外键 + 行按列名取；同时装好审计日志的 append-only 触发器。"""
+    path = config.db_path()
+    if not path.exists():
+        raise FileNotFoundError(f"数据库不存在：{path}（先执行 ops-agent init-db）")
+    con = sqlite3.connect(path, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA foreign_keys=ON")
+    audit.ensure_schema(con)
+    con.commit()
+    return con
+
+
+def load_task(con: sqlite3.Connection, task_id: int, *, tenant_id: int) -> dict[str, Any] | None:
+    """按租户取任务（跨租户与不存在一样返回 None，不泄露存在性）。"""
+    row = con.execute(
+        """
+        SELECT t.id, t.tenant_id, t.server_id, t.user_id, t.title, t.status,
+               t.created_at, t.finished_at,
+               s.name AS server_name, s.host AS server_host, s.port AS server_port,
+               s.ssh_user AS server_ssh_user
+        FROM tasks t
+        LEFT JOIN servers s ON s.id = t.server_id
+        WHERE t.id = ? AND t.tenant_id = ?
+        """,
+        (int(task_id), int(tenant_id)),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def load_steps(con: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
+    """按 seq 顺序取全部执行步骤（时间线的数据源）。"""
+    rows = con.execute(
+        "SELECT id, task_id, seq, action, command, output, created_at "
+        "FROM task_steps WHERE task_id = ? ORDER BY seq, id",
+        (int(task_id),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _insert_step(
+    con: sqlite3.Connection,
+    *,
+    task_id: int,
+    action: str,
+    command: str | None,
+    output: str | None,
+) -> int:
+    """追加一条执行步骤，返回新行的 ``id``。
+
+    ``seq`` 在同一条 INSERT 里用子查询取 MAX+1：取号与写入是一个写事务，
+    并发写不会拿到同一个 seq（时间线的 seq 必须严格递增，撞号会让 SSE 的
+    ``Last-Event-ID`` 续传漏推步骤）。
+    """
+    cur = con.execute(
+        "INSERT INTO task_steps (task_id, seq, action, command, output, created_at) "
+        "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), ?, ?, ?, ?)",
+        (int(task_id), int(task_id), action, command, output, _now()),
+    )
+    return int(cur.lastrowid)
+
+
+def has_exception_note(text: str | None) -> bool:
+    """这段输出/说明里是不是「引擎自身抛了异常」的留痕（区别于故意不执行）。"""
+    return bool(text) and EXCEPTION_MARKER in text
+
+
+def _set_status(con: sqlite3.Connection, task_id: int, status: str, *, finished: bool = False) -> None:
+    if finished:
+        con.execute(
+            "UPDATE tasks SET status = ?, finished_at = ? WHERE id = ?",
+            (status, _now(), int(task_id)),
+        )
+    else:
+        con.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, int(task_id)))
+
+
+def _audit(con: sqlite3.Connection, *, tenant_id: int, user_id: int | None, server_id: int | None, command: str, result: str) -> None:
+    """真实执行过的命令写审计日志；审计失败不阻断排查（日志问题不该让客户等）。
+
+    用 SAVEPOINT 包住这一次 INSERT：审计写失败时只回滚这一行，
+    不会把调用方已经写入的审批结果/状态变更一起回滚掉。
+    """
+    try:
+        con.execute("SAVEPOINT audit_row")
+        audit.record(
+            con,
+            tenant_id=int(tenant_id),
+            user_id=user_id,
+            server_id=server_id,
+            command=command,
+            result=_truncate(result, 1000),
+        )
+        con.execute("RELEASE audit_row")
+    except (sqlite3.Error, ValueError):
+        try:
+            con.execute("ROLLBACK TO audit_row")
+            con.execute("RELEASE audit_row")
+        except sqlite3.Error:
+            pass
+
+
+# ------------------------------------------------------------------ 主流程
+
+
+def start_investigation(
+    *,
+    task_id: int,
+    tenant_id: int,
+    user_id: int | None,
+    description: str,
+    allow_writes: bool | None = None,
+) -> None:
+    """跑一次排查：计划 → 只读检查 →（有危险处置则挂起等审批）→ 报告。
+
+    同步函数，由 API 层丢进后台线程跑；每一步落库后前端通过 SSE 立刻能看到。
+    """
+    con = connect()
+    try:
+        task = load_task(con, task_id, tenant_id=tenant_id)
+        if task is None:
+            return
+        server = {
+            "id": task["server_id"],
+            "host": task["server_host"],
+            "name": task["server_name"],
+        }
+        executor = resolve_executor(server, allow_writes=allow_writes)
+        plan = build_plan(description)
+
+        _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
+        con.commit()
+
+        for check in plan.checks:
+            result = executor.run(check.command)
+            _insert_step(
+                con,
+                task_id=task_id,
+                action=STEP_CHECK,
+                command=check.command,
+                output=result.as_output(),
+            )
+            _audit(
+                con,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                server_id=task["server_id"],
+                command=check.command,
+                result=result.as_output(),
+            )
+            con.commit()
+
+        if plan.proposal is not None:
+            # 危险操作：先挂起，未经审批绝不执行
+            _insert_step(
+                con,
+                task_id=task_id,
+                action=STEP_APPROVAL,
+                command=plan.proposal.command,
+                output=(
+                    f"处置建议：{plan.proposal.title}\n"
+                    f"风险：{plan.proposal.risk}\n"
+                    "状态：等待客户审批（未批准不执行）"
+                ),
+            )
+            _set_status(con, task_id, TASK_PENDING_APPROVAL)
+            con.commit()
+            return
+
+        _finish(con, task_id=task_id, tenant_id=tenant_id, description=description, status=TASK_DONE)
+    except Exception as exc:  # 引擎异常也要在时间线上留痕，不能让任务永远「执行中」
+        try:
+            _insert_step(
+                con,
+                task_id=task_id,
+                action=STEP_CHECK,
+                command=None,
+                output=f"[说明] 排查过程中出现异常：{type(exc).__name__}: {exc}",
+            )
+            _set_status(con, task_id, TASK_FAILED, finished=True)
+            con.commit()
+        except sqlite3.Error:
+            pass
+    finally:
+        con.close()
+
+
+def decide_approval(
+    *,
+    task_id: int,
+    tenant_id: int,
+    user_id: int | None,
+    username: str,
+    decision: str,
+    note: str | None = None,
+    allow_writes: bool | None = None,
+) -> bool:
+    """审批：``approve`` 继续执行该危险命令，``reject`` 终止并记录原因。
+
+    返回是否处理成功（任务不存在/不属于本租户/不在待审批态 → False，由 API 层回 409/404）。
+
+    **同一时刻只有一个审批能生效**：先 ``BEGIN IMMEDIATE`` 拿写锁，再用条件 UPDATE 把
+    任务从 ``pending_approval`` 抢到 ``running``；抢不到（另一个审批人已处理）直接返回
+    False。两个审批人同时点「批准」也只会执行一次危险命令。
+
+    ``decision`` 只接受 ``approve`` / ``reject``，其它取值直接抛 ``ValueError``
+    ——绝不留一条「审批结果：拒绝」的假审计记录（审批人是审计日志的凭证）。
+    """
+    if decision not in APPROVAL_DECISIONS:
+        raise ValueError(f"未知的审批结果：{decision!r}（只接受 approve / reject）")
+
+    con = connect()
+    try:
+        con.execute("BEGIN IMMEDIATE")  # 审批权互斥：串行化同一任务的审批
+        task = load_task(con, task_id, tenant_id=tenant_id)
+        if task is None or task["status"] != TASK_PENDING_APPROVAL:
+            con.rollback()
+            return False
+        claimed = con.execute(
+            "UPDATE tasks SET status = ? WHERE id = ? AND tenant_id = ? AND status = ?",
+            (TASK_RUNNING, int(task_id), int(tenant_id), TASK_PENDING_APPROVAL),
+        ).rowcount
+        if claimed != 1:  # 审批状态已被另一个请求改掉
+            con.rollback()
+            return False
+        steps = load_steps(con, task_id)
+        approval = next((s for s in reversed(steps) if s["action"] == STEP_APPROVAL), None)
+        if approval is None:
+            con.rollback()
+            return False
+        command = approval["command"] or ""
+
+        approve = decision == "approve"
+        note_text = (note or "").strip()
+        lines = [
+            f"审批结果：{APPROVAL_DECISION_LABELS[decision]}",
+            f"审批人：{username}",
+            f"时间：{_now()}",
+        ]
+        if note_text:
+            lines.append(f"备注：{note_text}")
+        _insert_step(con, task_id=task_id, action=STEP_DECISION, command=command, output="\n".join(lines))
+        # 审批人 / 审批结果 / 时间写审计日志（审批本身就是一条要留痕的操作）
+        _audit(
+            con,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            server_id=task["server_id"],
+            command=f"{'审批通过' if approve else '审批拒绝'}：{command}",
+            result="\n".join(lines),
+        )
+        con.commit()
+
+        if not approve:
+            _finish(
+                con,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                description=task["title"],
+                status=TASK_REJECTED,
+            )
+            return True
+
+        executor = resolve_executor(
+            {"host": task["server_host"], "id": task["server_id"], "name": task["server_name"]},
+            allow_writes=allow_writes,
+        )
+        try:
+            result = executor.run_approved(command)
+        except Exception as exc:  # 执行后端炸了也要留痕，不能让任务永远「执行中」
+            result = ExecResult(command, exit_code=None, note=f"执行处置时出现异常：{type(exc).__name__}: {exc}")
+        _insert_step(con, task_id=task_id, action=STEP_FIX, command=command, output=result.as_output())
+        _audit(
+            con,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            server_id=task["server_id"],
+            command=command,
+            result=result.as_output(),
+        )
+        con.commit()
+
+        # 处置命令返回非 0，或执行后端抛了异常 → 任务失败。
+        # 注意「未真实执行」（只读保护 / 未接入 SSH）的 exit_code 是 None，那不算失败。
+        failed = result.exit_code not in (0, None) or has_exception_note(result.note)
+        final = TASK_FAILED if failed else TASK_DONE
+        _finish(con, task_id=task_id, tenant_id=tenant_id, description=task["title"], status=final)
+        return True
+    finally:
+        con.close()
+
+
+def _finish(
+    con: sqlite3.Connection,
+    *,
+    task_id: int,
+    tenant_id: int,
+    description: str,
+    status: str,
+) -> None:
+    """收尾：生成报告摘要落一条 report 步骤，任务置终态并写 finished_at。"""
+    steps = load_steps(con, task_id)
+    task = load_task(con, task_id, tenant_id=tenant_id)
+    if task is not None:
+        # 报告抬头要写「已完成/已拒绝」，而库里这一行此刻还是 running：先按终态构造
+        task = {**task, "status": status, "finished_at": _now()}
+    report = build_report(task=task, steps=steps, description=description)
+    _insert_step(
+        con,
+        task_id=task_id,
+        action=STEP_REPORT,
+        command=None,
+        output=f"{report['headline']}\n（完整报告已生成，见下方「排查报告」）",
+    )
+    _set_status(con, task_id, status, finished=True)
+    con.commit()
+
+
+# -------------------------------------------------------------------- 报告
+
+
+_EXIT_RE = re.compile(r"\[exit (-?\d+)\]")
+_DF_RE = re.compile(r"^\S+\s+[\d.]+\S*\s+[\d.]+\S*\s+[\d.]+\S*\s+(\d+)%", re.MULTILINE)
+_MEM_RE = re.compile(r"^Mem:\s+(\d+)\s+(\d+)", re.MULTILINE)
+_LOAD_RE = re.compile(r"load average[s]?:\s*([\d.]+)", re.IGNORECASE)
+
+
+def _exit_code(output: str | None) -> int | None:
+    match = _EXIT_RE.search(output or "")
+    return int(match.group(1)) if match else None
+
+
+def _disk_usage(output: str | None) -> int | None:
+    values = [int(v) for v in _DF_RE.findall(output or "")]
+    return max(values) if values else None
+
+
+def _mem_usage(output: str | None) -> tuple[int, int] | None:
+    match = _MEM_RE.search(output or "")
+    if not match:
+        return None
+    total, used = int(match.group(1)), int(match.group(2))
+    return used, total
+
+
+def _load1(output: str | None) -> float | None:
+    match = _LOAD_RE.search(output or "")
+    return float(match.group(1)) if match else None
+
+
+def _find_step(steps: Sequence[Mapping[str, Any]], command: str) -> Mapping[str, Any] | None:
+    for step in steps:
+        if (step.get("command") or "").strip() == command:
+            return step
+    return None
+
+
+def build_report(
+    *,
+    task: Mapping[str, Any] | None,
+    steps: Sequence[Mapping[str, Any]],
+    description: str,
+) -> dict[str, Any]:
+    """从任务 + 步骤重建报告（结构化 sections/metrics + 可读 markdown）。
+
+    只读库里的记录，不重新执行任何命令——所以历史任务可以随时回放、导出。
+    """
+    task = task or {}
+    status = str(task.get("status") or TASK_RUNNING)
+    server_name = task.get("server_name") or (f"服务器#{task.get('server_id')}" if task.get("server_id") else "未指定服务器")
+    server_host = task.get("server_host") or "—"
+
+    checks = [s for s in steps if s.get("action") == STEP_CHECK and s.get("command")]
+    approvals = [s for s in steps if s.get("action") == STEP_APPROVAL]
+    decisions = [s for s in steps if s.get("action") == STEP_DECISION]
+    fixes = [s for s in steps if s.get("action") == STEP_FIX]
+
+    # ---- 结构化指标（页面上的「发现」卡片直接用，前端不算）
+    metrics: list[dict[str, Any]] = []
+    findings: list[str] = []
+
+    disk_step = _find_step(steps, "df -h")
+    disk = _disk_usage(disk_step.get("output") if disk_step else None)
+    if disk is not None:
+        metrics.append(
+            {
+                "key": "disk",
+                "label": "磁盘最高使用率",
+                "value": f"{disk}%",
+                "state": "danger" if disk >= 85 else "warn" if disk >= 75 else "ok",
+            }
+        )
+        if disk >= 85:
+            findings.append(f"磁盘使用率已达 {disk}%，接近上限，随时可能写满。")
+        elif disk >= 75:
+            findings.append(f"磁盘使用率 {disk}%，偏高，建议清理旧日志。")
+
+    mem_step = _find_step(steps, "free -m")
+    mem = _mem_usage(mem_step.get("output") if mem_step else None)
+    if mem is not None and mem[1] > 0:
+        used, total = mem
+        pct = round(used * 100 / total)
+        metrics.append(
+            {
+                "key": "memory",
+                "label": "内存使用率",
+                "value": f"{pct}%（{used}/{total} MB）",
+                "state": "danger" if pct >= 85 else "warn" if pct >= 70 else "ok",
+            }
+        )
+        if pct >= 85:
+            findings.append(f"内存使用率 {pct}%，存在 OOM 风险。")
+
+    uptime_step = _find_step(steps, "uptime")
+    load = _load1(uptime_step.get("output") if uptime_step else None)
+    if load is not None:
+        metrics.append(
+            {
+                "key": "load",
+                "label": "1 分钟负载",
+                "value": f"{load:g}",
+                "state": "danger" if load >= 8 else "warn" if load >= 4 else "ok",
+            }
+        )
+
+    failed_checks = [s for s in checks if _exit_code(s.get("output")) not in (0, None)]
+    skipped_checks = [s for s in checks if (s.get("output") or "").startswith("[说明] 未在")]
+    if skipped_checks:
+        findings.append(f"{len(skipped_checks)} 项检查未在目标机器上执行（SSH 执行后端未接入）。")
+    if failed_checks:
+        findings.append(f"{len(failed_checks)} 项检查命令返回非 0 退出码，详见时间线。")
+
+    # 现象与检查结果对不上时如实说：客户说磁盘满、检查却是 54%，说明问题可能已缓解或不在本机
+    lowered = (description or "").lower()
+    if disk is not None and disk < 75 and any(word in lowered for word in ("磁盘", "空间", "满", "no space", "inode")):
+        findings.append(f"检查时磁盘使用率 {disk}%，与描述的现象不一致（可能已清理，或现象不在本机）。")
+    if mem is not None and mem[1] > 0:
+        mem_pct = round(mem[0] * 100 / mem[1])
+        if mem_pct < 70 and any(word in lowered for word in ("内存", "oom", "吃满")):
+            findings.append(f"检查时内存使用率 {mem_pct}%，与描述的现象不一致。")
+
+    if not findings:
+        findings.append("基础检查未发现明显异常。" if checks else "本次没有执行任何检查命令。")
+
+    # ---- 文本段落
+    process_lines = []
+    for step in steps:
+        action = step.get("action")
+        if action not in (STEP_PLAN, STEP_CHECK, STEP_APPROVAL, STEP_DECISION, STEP_FIX):
+            continue
+        title = step_title(action, step.get("command"))
+        command = (step.get("command") or "").strip()
+        code = _exit_code(step.get("output"))
+        suffix = f"（exit {code}）" if code is not None else ""
+        process_lines.append(f"- {title}{'：`' + command + '`' if command else ''}{suffix}")
+
+    action_lines = []
+    for decision in decisions:
+        action_lines.append("- " + " / ".join(line for line in (decision.get("output") or "").splitlines()[:2]))
+    protected = 0
+    for fix in fixes:
+        output = fix.get("output") or ""
+        if "[说明]" in output and "未真实执行" in output:
+            protected += 1
+            action_lines.append(f"- 审批通过，但未真实执行：`{fix.get('command')}`（本地执行器只读保护模式）")
+        else:
+            action_lines.append(f"- 已执行处置：`{fix.get('command')}`")
+    if not action_lines:
+        action_lines.append("- 本次无需处置，或未产生需要审批的危险操作。")
+
+    if status == TASK_REJECTED:
+        conclusion = "客户拒绝了危险处置，本次排查到此结束；系统未做任何修改。建议与客户确认处置窗口后再执行。"
+    elif status == TASK_PENDING_APPROVAL:
+        conclusion = "存在需要审批的危险操作，等待客户确认；在客户批准前不会执行任何变更。"
+    elif fixes and protected == len(fixes):
+        conclusion = (
+            "审批已通过，但本地执行器处于只读保护模式，本次未做任何变更；"
+            "生产环境由 SSH 执行后端在目标机器上执行同一命令。"
+        )
+    elif fixes:
+        conclusion = "处置已按审批执行，建议观察 10 分钟确认指标恢复；如未恢复请重新发起排查。"
+    elif failed_checks or skipped_checks:
+        conclusion = "部分检查未取得结果，结论只基于已成功执行的检查项；建议补齐执行通道后重跑。"
+    else:
+        conclusion = "本次只做只读检查，未修改系统；如现象仍在，可补充更具体的现象描述再排查。"
+
+    sections = [
+        {"key": "phenomenon", "title": "现象", "body": description or task.get("title") or "（未填写现象描述）"},
+        {"key": "process", "title": "排查过程", "body": "\n".join(process_lines) or "- 无"},
+        {"key": "findings", "title": "发现", "body": "\n".join(f"- {item}" for item in findings)},
+        {"key": "actions", "title": "处置", "body": "\n".join(action_lines)},
+        {"key": "conclusion", "title": "结论与建议", "body": conclusion},
+    ]
+
+    headline = f"{server_name} 排查{'完成' if status in TERMINAL_STATUSES else '进行中'}：{findings[0]}"
+
+    markdown = "\n".join(
+        [
+            f"# 排查报告 · {server_name}",
+            "",
+            f"- 任务：#{task.get('id', '—')}",
+            f"- 目标机器：{server_name}（{server_host}）",
+            f"- 状态：{TASK_STATUS_LABELS.get(status, status)}",
+            f"- 开始时间：{task.get('created_at') or '—'}",
+            f"- 结束时间：{task.get('finished_at') or '—'}",
+            "",
+            *[f"## {section['title']}\n\n{section['body']}\n" for section in sections],
+        ]
+    )
+
+    return {
+        "task_id": task.get("id"),
+        "title": f"排查报告 · {server_name}",
+        "headline": headline,
+        "server": {"id": task.get("server_id"), "name": server_name, "host": server_host},
+        "status": status,
+        "status_label": TASK_STATUS_LABELS.get(status, status),
+        "created_at": task.get("created_at"),
+        "finished_at": task.get("finished_at"),
+        "generated_at": _now(),
+        "metrics": metrics,
+        "sections": sections,
+        "markdown": markdown,
+    }

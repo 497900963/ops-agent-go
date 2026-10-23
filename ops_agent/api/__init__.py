@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from .. import __version__
 from .auth import router as auth_router
 from .kb import router as kb_router
+from .tasks import router as tasks_router
 
 router = APIRouter(prefix="/opsapi")
 
@@ -23,6 +24,9 @@ async def health() -> dict[str, str]:
 
 # 登录 / 登出 / 当前用户（账号由管理员建，没有注册/OAuth 接口）
 router.include_router(auth_router)
+
+# 智能排查：任务 + 执行时间线（SSE）+ 危险操作审批 + 排查报告（页面「智能排查」的数据源）
+router.include_router(tasks_router)
 
 # 知识库：向量检索（top-k chunk + 来源，按会话的 tenant_id 过滤）
 router.include_router(kb_router)
