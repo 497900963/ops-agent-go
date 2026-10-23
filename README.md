@@ -2,22 +2,181 @@
 
 运维垂直 Agent：界面 + 知识库 + 排查执行能力。MVP 走 SQLite 模式，前后端合一、单进程部署。
 
-## 安装与启动（一条命令）
+## 三步跑起来（干净环境）
 
 ```bash
-uv pip install ops-agent        # 或开发态：uv pip install -e ".[dev]"
-ops-agent init-db               # 建库建表（7 张表 + WAL），可重复执行
-ops-agent create-user --username admin --tenant-id 1   # 管理员建号（没有注册接口，详见下文）
-ops-agent serve                 # 默认 127.0.0.1:8000
+uv venv .venv && source .venv/bin/activate     # 干净环境先建虚拟环境
+
+# 1) 安装
+uv pip install ops-agent
+
+# 2) 建库建表（7 张业务表 + kb_chunks 向量表 + WAL，幂等，可重复执行）
+ops-agent init-db
+
+# 3) 起服务（一个 uvicorn 进程：/ 出页面，/opsapi/ 出接口）
+ops-agent serve                                # 默认 http://127.0.0.1:8000/
 ```
 
-`ops-agent init-db` 幂等：重复执行不报错、不丢数据；库默认落在 `~/.ops-agent/ops-agent.db`，
-可用 `--db /path/to.db` 或 `OPS_AGENT_DB` 覆盖。建表范围严格对齐
-[docs/垂直Agent数据库-SQLite模式.md](docs/垂直Agent数据库-SQLite模式.md) §表结构：
-`tenants / users / servers / credentials / tasks / task_steps / audit_logs`，
-`journal_mode=wal`（`kb_chunks` 向量表由知识库卡建，需 sqlite-vec 扩展）。
+冒烟检查：
 
-一个 uvicorn 进程同时提供：
+```bash
+curl -s http://127.0.0.1:8000/opsapi/health    # {"status":"ok","service":"ops-agent","version":"0.1.0"}
+curl -sI http://127.0.0.1:8000/ | head -1      # HTTP/1.1 200 OK
+```
+
+> `uv pip install ops-agent` 是发布到包索引后的形态（**当前 PyPI 上还没有这个包，直接跑会 404**）。
+> **在发布之前**，等价的两条安装路径（都装同一个包、同一条 `ops-agent` 命令）：
+>
+> ```bash
+> uv pip install "git+ssh://git@github.com:497900963/ops-agent.git@main"   # 从仓库直装
+> uv build && uv pip install dist/ops_agent-0.1.0-py3-none-any.whl        # 从 wheel 装
+> ```
+>
+> 装完 `ops-agent --version` 应打印 `ops-agent 0.1.0`。
+
+运行期依赖：`fastapi` + `uvicorn`（Web 层）、`sqlite-vec`（向量扩展，知识库用）、
+`sentence-transformers` + `numpy`（embedding；模型在第一次用到知识库时才加载，`serve` 启动不加载）。
+数据库是 Python 标准库 `sqlite3`；**不需要 Postgres / Redis / pgvector，也不需要 Node 常驻进程**。
+
+安装体积注意（实测干净 venv）：默认从 PyPI 装 `torch` 会带上 CUDA 运行时，**5.4 GB / 1 分 14 秒**；
+纯 CPU 机器用 uv 的 CPU 后端装，**978 MB / 18 秒**：
+
+```bash
+uv pip install --torch-backend=cpu ops-agent
+```
+
+首次 `ops-agent kb-ingest` / `kb-search` 会下载 embedding 模型（多语言，数百 MB），之后走本地缓存。
+
+## 部署（SQLite 模式）
+
+依据 [docs/垂直Agent数据库-SQLite模式.md](docs/垂直Agent数据库-SQLite模式.md) §打包、§运维：
+单文件、零安装，`pip install` 即跑。
+
+- **形态**：一台机器、一个 `uvicorn` 进程。`/` 出前端静态产物（Next.js static export，
+  已随 wheel 分发进 `ops_agent/static/`），`/opsapi/` 出接口——同一个进程，没有第二个服务。
+- **数据**：用户、租户、服务器、凭证、任务、执行步骤、审计日志全在一个 SQLite 文件里。
+- **不依赖**：Postgres、Redis、pgvector（那是规模化后的 Postgres 模式，见
+  [docs/垂直Agent数据库-Postgres模式.md](docs/垂直Agent数据库-Postgres模式.md)，不在 MVP 范围）。
+  MVP 也不用 Redis 做队列/推送：排查任务是同步长连接，时间线用 SSE 直推。
+- **Node**：只在构建前端产物时用一次（`./scripts/build_web.sh`），运行期不装 Node。
+
+### db 文件位置
+
+默认 `~/.ops-agent/ops-agent.db`，优先级从高到低：
+
+| 优先级 | 来源 | 示例 |
+|---|---|---|
+| 1 | 命令参数 `--db` | `ops-agent init-db --db /data/ops-agent.db` |
+| 2 | 环境变量 `OPS_AGENT_DB` | `OPS_AGENT_DB=/data/ops-agent.db ops-agent serve` |
+| 3 | 环境变量 `OPS_AGENT_DATA_DIR` + 固定文件名 | `OPS_AGENT_DATA_DIR=/data ops-agent init-db` |
+| 4 | 默认 | `~/.ops-agent/ops-agent.db` |
+
+`init-db`、`serve`、`create-user`、`scripts/backup-db.sh` 用**同一套解析规则**，不会各写一个库。
+目录里除 db 外还有两个 0600 文件（不进库，库表严格按文档 7 张）：
+
+```
+~/.ops-agent/
+  ops-agent.db              # 主库（WAL 模式下还会出现 -wal / -shm）
+  session-secret            # 会话签名密钥，自动生成
+  revoked-sessions.json     # 已登出会话的 jti 撤销名单
+```
+
+备份 db **不包含**后两个：换机恢复后旧 cookie 一律失效，重新登录即可（这也是安全预期）。
+
+### WAL 说明（为什么目录里有三个文件）
+
+`ops-agent init-db` 对库执行 `PRAGMA journal_mode=WAL`，这是**落盘属性**——之后任何连接
+（包括只读连接）读到的都是 `wal`，不需要每次重开：
+
+- `ops-agent.db`：主库文件；
+- `ops-agent.db-wal`：预写日志。提交的写入先追加到这里，读事务直接读它，所以**读写不互相阻塞**
+  （页面轮询 + 审计日志追加这种组合不打架）；达到阈值或最后一个连接关闭时 checkpoint 并回主文件；
+- `ops-agent.db-shm`：WAL 的共享内存索引，进程间协调用。
+
+运维注意：
+
+- **不要手工删 `-wal` / `-shm`**：删 `-wal` 等于丢掉还没 checkpoint 的最新写入；删 `-shm` 会让在跑的连接报错。
+  服务正常停止时会自动 checkpoint，`-wal` 归零属正常。
+- **备份别只 `cp` 主文件**：服务运行中，最新写入可能还在 `-wal` 里。实测（本仓库验证过）：
+  持有连接的进程刚写入一行，只 `cp` 主文件拿到的副本少这一行（主库 202 行，副本 201 行）；
+  把 `-wal` 一起拷才是完整的。正确做法是用 `scripts/backup-db.sh`——它走 SQLite 在线备份 API
+  （`Connection.backup`），在一致性快照上拷，服务运行中也安全，且把副本写成 `journal_mode=DELETE`
+  的单文件，直接 `cp` 回去就能用。
+- **升级触发**：写并发吃紧、审计日志单文件难维护、要多节点/读写分离时，迁 Postgres 模式
+  （见 SQLite 模式文档 §升级触发条件）。
+
+### 每日备份 cron
+
+推荐（一致性快照 + 14 天轮转，不依赖 `sqlite3` CLI）：
+
+```cron
+# 每天 03:30 备份到异目录，日志追加到 /var/log/ops-agent-backup.log
+30 3 * * * /opt/ops-agent/scripts/backup-db.sh >> /var/log/ops-agent-backup.log 2>&1
+```
+
+脚本参数：`scripts/backup-db.sh [db文件] [备份目录] [保留天数]`，默认
+`~/.ops-agent/ops-agent.db` → `/var/backups/ops-agent`、保留 14 天；`OPS_AGENT_DB` 同样生效。
+产物形如 `/var/backups/ops-agent/ops-agent-20261023-033000.db`，每次备份后跑
+`PRAGMA integrity_check`，不 ok 直接非 0 退出（cron 会发邮件）。
+脚本只依赖 `bash` + `python3` 标准库；`scripts/` 不在 wheel 里（只在仓库/sdist），
+纯 `pip install` 部署时把它复制到 `/usr/local/bin/ops-agent-backup` 即可，cron 改指向该路径。
+
+裸 `cp` 版本（**只在服务停机/维护窗口内安全**，卡里"把 db 文件 cp 到异目录"的最小形态）：
+
+```cron
+# 每天 04:00 直接拷主文件；前提：服务已停，或确认 -wal 为空
+0 4 * * * cp "$HOME/.ops-agent/ops-agent.db" "/backup/ops-agent-$(date +\%F).db"
+```
+
+cron 里 `%` 必须写成 `\%`。服务在跑又只想 `cp`，先 checkpoint 再拷：
+
+```bash
+sqlite3 ~/.ops-agent/ops-agent.db "PRAGMA wal_checkpoint(TRUNCATE);"
+cp ~/.ops-agent/ops-agent.db /backup/ops-agent-$(date +%F).db
+```
+
+恢复（**必须先停服务，并清掉旧的 `-wal`/`-shm`**，否则旧日志会套到新主文件上）：
+
+```bash
+systemctl stop ops-agent                       # 或 kill 掉 ops-agent serve
+cp /var/backups/ops-agent/ops-agent-20261023-033000.db ~/.ops-agent/ops-agent.db
+rm -f ~/.ops-agent/ops-agent.db-wal ~/.ops-agent/ops-agent.db-shm
+ops-agent init-db                              # 备份是 journal_mode=DELETE，跑一次把它拉回 WAL 并幂等补表
+ops-agent serve
+```
+
+### 常驻运行（systemd，可选）
+
+```ini
+# /etc/systemd/system/ops-agent.service
+[Unit]
+Description=ops-agent
+After=network.target
+
+[Service]
+User=ops
+ExecStart=/opt/ops-agent/.venv/bin/ops-agent serve --host 127.0.0.1 --port 8000
+Environment=OPS_AGENT_COOKIE_SECURE=1
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+对外暴露时前面挂 Nginx/Caddy 做 TLS，并把 `OPS_AGENT_COOKIE_SECURE=1` 打开（cookie 加 `Secure`）。
+默认只监听 `127.0.0.1:8000`，`--host 0.0.0.0` 才会对外。
+
+### 升级
+
+```bash
+scripts/backup-db.sh                 # 先备份
+uv pip install -U ops-agent          # 或 git+ssh / 新 wheel
+ops-agent init-db                    # 幂等补表（IF NOT EXISTS），不丢数据
+```
+
+`init-db` 只建表不删表：升级不会清数据，历史数据原地保留。
+
+## 一个进程提供的路由
 
 | 路径 | 内容 |
 |---|---|
@@ -26,10 +185,13 @@ ops-agent serve                 # 默认 127.0.0.1:8000
 | `/opsapi/auth/login` | 登录，下发 session cookie（无需登录） |
 | `/opsapi/auth/logout` | 登出，撤销会话，204 |
 | `/opsapi/auth/me` | 当前登录用户（需登录） |
+| `/opsapi/servers` | 服务器管理：列表 / 新增（需登录，仅本租户） |
+| `/opsapi/servers/{id}` | 服务器详情 / 修改 / 删除（需登录，仅本租户） |
+| `/opsapi/overview` | 总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（需登录，仅本租户） |
 | `/opsapi/docs` | OpenAPI 文档 |
 
 端口/地址：`ops-agent serve --host 0.0.0.0 --port 8787`，或环境变量 `OPS_AGENT_HOST` / `OPS_AGENT_PORT`。
-运行期**没有 Node 常驻进程**；Node 只在构建前端静态产物时用一次：
+前端产物重新构建：
 
 ```bash
 ./scripts/build_web.sh   # web/ (Next.js) → ops_agent/static/，产物随 wheel 分发
@@ -74,8 +236,159 @@ cookie 属性：`HttpOnly; SameSite=lax; Path=/; Max-Age=43200`（12 小时）�
 | `OPS_AGENT_SECRET` | 自动生成 `~/.ops-agent/session-secret`（0600） | 会话签名密钥；轮换即让所有会话立即失效 |
 | `OPS_AGENT_SESSION_TTL_SECONDS` | `43200`（12h） | 会话有效期 |
 | `OPS_AGENT_COOKIE_SECURE` | 关 | HTTPS 部署置 `1`，cookie 加 `Secure` |
+| `OPS_AGENT_DB` | `~/.ops-agent/ops-agent.db` | 库文件路径 |
+| `OPS_AGENT_HOST` / `OPS_AGENT_PORT` | `127.0.0.1` / `8000` | 监听地址与端口 |
 
 签名密钥与撤销名单**不进 db**：库表严格按文档 7 张，不额外加 `sessions` 表。
+
+## 服务器管理（servers：增 / 删 / 改 / 查）
+
+字段严格按 [SQLite 模式文档](docs/垂直Agent数据库-SQLite模式.md) §表结构：
+`id / tenant_id / name / host / port（默认 22）/ ssh_user / created_at`。
+先登记机器，SSH 执行才有目标。
+
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| GET | `/opsapi/servers` | 列表（仅本租户），`{"servers":[...],"count":N}` |
+| POST | `/opsapi/servers` | body `{"name","host","ssh_user","port"?}`；`port` 省略即 22；成功 **201**，回 `{"server":{...}}` |
+| GET | `/opsapi/servers/{id}` | 详情；**跨租户与不存在都是 404**（不泄露机器是否存在） |
+| PATCH | `/opsapi/servers/{id}` | 局部更新，只改给出的字段（`name`/`host`/`port`/`ssh_user`）；空 body 400、字段置 `null` 400 |
+| DELETE | `/opsapi/servers/{id}?cascade=false` | 删除；成功 200 `{"deleted":true,"id":N,"deleted_credentials":M}`；有凭证时见下 |
+
+**租户隔离**：`tenant_id` 只从 session cookie 里取（`Depends(ops_agent.auth.current_user)`），
+请求体带 `tenant_id` / `id` / `created_at` 一律 **422**（`extra="forbid"`），查询参数也不认。
+数据层每个 SQL 都带 `WHERE tenant_id = ?`，跨租户的 id 当"不存在"处理。
+账号没绑租户（`users.tenant_id` 为空）时接口回 **403**——宁可拒绝，也不让它看到任何一台机器。
+
+**删除服务器时对 credentials 的处理（明确行为，不是"顺手删"）**：
+
+| 关联数据 | 默认行为 | 说明 |
+|---|---|---|
+| `credentials`（SSH 凭证） | **409 拒绝**，响应 `detail` 给出条数 | 凭证是加密密钥材料，默认不陪着服务器一起消失 |
+| 同上 + `?cascade=true` | 同一事务里先删凭证再删服务器，200 | 显式确认才级联；`deleted_credentials` 回报删了几条 |
+| `tasks`（排查任务） | **409 拒绝，`cascade=true` 也一样** | 任务是历史记录，只保留不级联删除 |
+| `audit_logs`（审计日志） | 不处理 | append-only，`server_id` 作为历史引用原样保留 |
+
+即：**凭证 = 默认拒绝 + 可选级联；任务 = 一律拒绝**。409 的响应体形如
+`{"detail":{"message":"...","credentials":1,"tasks":0,"cascade":false}}`，前端据此提示"先解绑凭证或带 cascade"。
+
+```bash
+# 登记一台机器（端口省略 = 22）
+curl -b cookie.txt -X POST http://127.0.0.1:8000/opsapi/servers \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"生产 web-01","host":"10.0.0.1","ssh_user":"deploy"}'
+# 改端口
+curl -b cookie.txt -X PATCH http://127.0.0.1:8000/opsapi/servers/1 -H 'Content-Type: application/json' -d '{"port":2222}'
+# 有凭证时：先看到 409，再决定是否连凭证一起删
+curl -b cookie.txt -X DELETE http://127.0.0.1:8000/opsapi/servers/1
+curl -b cookie.txt -X DELETE 'http://127.0.0.1:8000/opsapi/servers/1?cascade=true'
+```
+
+## 总览（服务器卡片 + 待处理告警）
+
+依据 [docs/垂直Agent开发方案.md](docs/垂直Agent开发方案.md) §页面设计 1：
+客户打开第一眼看到「机器都好着」。页面数据全部来自 `GET /opsapi/overview`，前端不含业务判断。
+
+**指标不进 db**：SQLite 模式文档的 7 张表里 `servers` 没有指标列，本卡**不改表结构**。
+采集结果落数据目录下的单文件快照 `~/.ops-agent/metrics.json`（0600、原子替换）：
+
+```bash
+ops-agent collect                 # 对 servers 表里每台机器采集一次（只读命令，SSH BatchMode）
+ops-agent collect --timeout 10    # 单台连接超时（默认 6 秒）
+```
+
+采集命令只有一条，全部只读：`/proc/stat`（CPU 两次采样）、`/proc/meminfo`（内存）、
+`df -P /`（磁盘）、`/proc/uptime`（运行时长），用 `servers.ssh_user` 的专用运维账号执行，
+**不写任何东西**。某台采集失败不影响其他机器：该机器记一条带原因的失败样本，页面显示「采集失败」。
+
+状态口径（后端算好，页面只上色）：
+
+| status | 含义 |
+|---|---|
+| `online` | 最近一次采集成功，CPU < 85% 且内存 < 90% 且磁盘 < 90% |
+| `degraded` | 采集成功但越线（负载偏高） |
+| `offline` | 最近一次采集失败（SSH 不通 / 超时 / 输出无法解析） |
+| `unknown` | 还没有采集数据（跑 `ops-agent collect`） |
+
+待处理告警是**派生**的，不新增表：① 主机失联（采集失败，`critical`）；
+② 命令执行失败（`audit_logs.result` 非 ok，窗口内按「服务器 + 命令」聚合，`warning`）。
+机器已失联时不再重复报它的命令失败（同一根因只报一条）。
+
+```bash
+curl -s -b cookie.txt http://127.0.0.1:8000/opsapi/overview | jq '.summary, .alerts'
+```
+
+响应含 `servers[]`（含 `cpu_percent` / `memory_percent` / `disk_percent` / `metrics_status`）、
+`alerts[]`、`summary`、`collector`、`warnings`；`data_status: "empty"` 表示本租户还没有机器。
+没有机器、没有采集数据、采集失败、接口 503（库没建）都有明确文案，**不会白屏**。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `OPS_AGENT_METRICS` | `~/.ops-agent/metrics.json` | 指标快照路径 |
+| `OPS_AGENT_METRICS_STALE_SECONDS` | `300` | 超过这个秒数标「数据已过期」 |
+| `OPS_AGENT_ALERT_WINDOW_HOURS` | `24` | 命令失败告警的回看窗口 |
+
+## 审计日志（append-only：只插不改）
+
+依据 [docs/垂直Agent开发方案.md](docs/垂直Agent开发方案.md) §架构要求（差异化卖点：**全部操作留审计日志**）
+与 [SQLite 模式文档](docs/垂直Agent数据库-SQLite模式.md) §表结构、§运维。表结构按文档**不增列**：
+
+```
+audit_logs(id, tenant_id, user_id, server_id, command, result, created_at)
+```
+
+每条命令一行：谁、何时、哪台机器、执行了什么、结果。`created_at` 由代码写 UTC ISO8601
+（TEXT 列，字典序即时间序），`result` 是执行结果原文，不另立 status 列。
+
+### 写入只有一条路
+
+`ops_agent.audit.record(conn, tenant_id=..., user_id=..., server_id=..., command=..., result=...)`
+——单条 `INSERT`，返回新行 id。`tenant_id` 必填（多租户隔离键），`command` 不能为空。
+模块里**没有** update / delete / remove / purge 之类函数。
+
+### 三层保证「改不动、删不掉」
+
+| 层 | 做法 | 证明（都在 `tests/` 里，跑 pytest 即验） |
+|---|---|---|
+| 代码 | 包内不存在针对 `audit_logs` 的 `UPDATE / DELETE / REPLACE INTO / DROP / ALTER` SQL，也没有修改类 API | `test_audit_append_only.py::test_package_source_has_no_modify_or_delete_sql` 静态扫描全包源码 |
+| 库 | `ops-agent init-db` 建表时一并装 `BEFORE UPDATE` / `BEFORE DELETE` 触发器，命中即 `RAISE(ABORT)` | `test_init_db_database_rejects_update_and_delete`：绕过模块、另开连接裸 SQL 也抛 `sqlite3.IntegrityError` |
+| 自检 | `verify` 在 SAVEPOINT 里真插一条探针再真跑 UPDATE / DELETE，被拦才算过，回滚不留痕迹 | `test_verify_fails_when_triggers_are_removed`：把触发器拿掉，自检必须失败（否则它证明不了任何事） |
+
+两点补充：
+
+- **删服务器不带走审计**：`audit_logs.server_id` 只存 id、不设外键级联，`DELETE FROM servers` 之后
+  历史记录原样保留（`test_audit_rows_survive_server_deletion`）；页面 join 不到就回退显示「服务器#id」。
+- **升级也补触发器**：`ops-agent init-db` 幂等，老库再跑一次就装上 append-only 触发器。
+
+### 读与导出
+
+导出走 `python -m ops_agent.audit_cli`，**不需要服务在跑**（直接读库，适合备份/取证/交付报告）：
+
+```bash
+DB=~/.ops-agent/ops-agent.db
+
+# 按租户列表（时间正序，可加 --since / --until / --limit）
+python -m ops_agent.audit_cli --db "$DB" list --tenant-id 1 --limit 20
+
+# 导出 JSON（带 table / tenant_id / since / until / exported_at / count / logs 元信息）
+python -m ops_agent.audit_cli --db "$DB" export --tenant-id 1 --format json --out audit-2026-10.json
+
+# 导出 CSV（首行即文档字段名，UTF-8；命令里的逗号/换行自动加引号）
+python -m ops_agent.audit_cli --db "$DB" export --tenant-id 1 --format csv --out audit-2026-10.csv
+
+# 追加一条（正常由执行链路自动写；手工补录/演练用）
+python -m ops_agent.audit_cli --db "$DB" record --tenant-id 1 --user-id 2 --server-id 3 \
+  --command "systemctl restart nginx" --result "exit=0"
+
+# 自检 append-only 约束
+python -m ops_agent.audit_cli --db "$DB" verify      # 末行 append-only: OK
+```
+
+`export` 省略 `--out` 就写 stdout，方便接 `jq` / 管道。所有查询都强制带 `tenant_id`，
+不存在「不带租户的全量导出」。
+
+页面侧读的是 `/opsapi/audit-logs`（只读列表，`tenant_id` 取自会话，不接受前端传入）；
+审计日志的**写入口只有 `audit.record`**，HTTP 上没有任何写入/修改/删除接口。
 
 ## 包结构
 
@@ -86,10 +399,15 @@ ops_agent/
   api/         # /opsapi 路由汇总，后续能力按模块往里加
   auth.py      # 登录与会话：PBKDF2 密码校验 + 签名 session cookie + 401 守卫
   config.py    # 运行期配置（db 路径、静态目录、监听地址）
+  db.py        # SQLite 数据层：7 张表 + WAL（init-db 一并装 audit_logs 的 append-only 触发器）
+  audit.py     # 审计日志：只插不改（单条 INSERT + BEFORE UPDATE/DELETE 触发器 + JSON/CSV 导出）
+  servers.py   # 服务器数据层：增删改查 + 租户隔离 + 删除时的凭证处理（级联/拒绝）
+  audit_cli.py # 审计日志命令行：list / export / record / verify（python -m ops_agent.audit_cli）
+  schema.sql   # 表结构 DDL（随包分发）
   static/      # 前端静态产物（当前为占位页，构建后替换）
 scripts/
   build_web.sh # 构建前端静态产物（唯一需要 Node 的步骤）
-  backup-db.sh # SQLite 库每日备份（WAL 一致性快照）
+  backup-db.sh # SQLite 库每日备份（WAL 一致性快照 + 轮转）
 ```
 
 ## 文档
