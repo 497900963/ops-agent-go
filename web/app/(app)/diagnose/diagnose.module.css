@@ -177,6 +177,30 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 指标分级圆点：分级（ok/warn/danger）由后端算好，这里只负责上色 */
+.metricDot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text-mute);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+.metricDotOk {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+}
+
+.metricDotWarn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-soft);
+}
+
+.metricDotDanger {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
 .reportSection + .reportSection {
   margin-top: 14px;
   padding-top: 14px;

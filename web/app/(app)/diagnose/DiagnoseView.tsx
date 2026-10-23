@@ -14,7 +14,9 @@
  *
  * 页面只做三件事：取数、渲染、把用户动作发回后端。**没有任何业务判断**：
  * 危险标记（`requires_approval` / `risk`）、步骤状态（`status` / `status_label`）、
- * 报告结论全部由 `/opsapi` 算好；这里的状态→颜色映射只是样式。
+ * 报告指标分级（`state`）、报告文案与结论全部由 `/opsapi` 算好下发；这里只把
+ * 枚举映射成颜色与位置（与总览页 `status_text` / `metrics_status_text` 的口径一致：
+ * 文案与分级来自接口，前端只上色排版）。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -128,7 +130,12 @@ const TASK_BADGE: Record<string, string> = {
   rejected: "badge-danger",
 };
 
-const METRIC_BADGE: Record<string, string> = { ok: "badge-ok", warn: "badge-warn", danger: "badge-danger" };
+/** 报告指标分级 → 圆点颜色。`state` 由后端按阈值算好，前端只上色，不自己发明分级文案 */
+const METRIC_DOT: Record<string, string> = {
+  ok: "metricDotOk",
+  warn: "metricDotWarn",
+  danger: "metricDotDanger",
+};
 
 /* ───────────────────────────── 展示工具（时间格式化） ───────────────────────────── */
 
@@ -174,8 +181,11 @@ export default function DiagnoseView() {
   const [live, setLive] = useState<"idle" | "live" | "closed" | "reconnecting">("idle");
   const [note, setNote] = useState("");
 
-  /** 已经拉过报告的任务 id：避免 SSE 每次快照都重复请求 */
-  const reportLoaded = useRef<number | null>(null);
+  /**
+   * 上一次看到的任务状态：只在状态真正变化时才刷新右侧历史列表（避免每帧快照都打接口）。
+   * 切换 / 发起新任务时必须重置，否则两个同状态的任务之间会漏掉一次状态刷新。
+   */
+  const lastStatus = useRef<string | null>(null);
 
   const onApiError = useCallback(
     (err: unknown, fallback: string) => {
@@ -197,11 +207,9 @@ export default function DiagnoseView() {
   const loadReport = useCallback(async (taskId: number) => {
     try {
       const body = await apiFetch<{ report: Report }>(`/tasks/${taskId}/report`);
-      reportLoaded.current = taskId;
       setReport(body.report);
     } catch {
-      // 报告可能还没落盘（任务刚进终态）：静默失败，用户可点「生成报告」重试
-      reportLoaded.current = null;
+      // 报告要等任务进终态后端才放行（409）：静默失败，用户可点「重新生成报告」重试
     }
   }, []);
 
@@ -209,10 +217,11 @@ export default function DiagnoseView() {
     async (taskId: number) => {
       setError(null);
       setReport(null);
-      reportLoaded.current = null;
+      lastStatus.current = null;
       try {
         const body = await apiFetch<{ task: Task }>(`/tasks/${taskId}`);
         setTask(body.task);
+        lastStatus.current = body.task.status;
         if (body.task.report_available) void loadReport(taskId);
       } catch (err) {
         onApiError(err, "加载排查记录失败");
@@ -251,11 +260,18 @@ export default function DiagnoseView() {
     }
     const taskId = task.id;
     const source = new EventSource(`/opsapi/tasks/${taskId}/events`);
+    // 首次连接与每次自动重连成功都会触发；没有它「重连中…」会一直挂在那儿
+    source.addEventListener("open", () => setLive("live"));
     setLive("live");
 
     source.addEventListener("task", (event) => {
       const data = JSON.parse((event as MessageEvent<string>).data) as Task;
       setTask(data);
+      // 任务状态变了（执行中 → 待审批 → 已完成）就同步右侧历史列表的状态徽标
+      if (lastStatus.current !== data.status) {
+        lastStatus.current = data.status;
+        void loadHistory().catch(() => undefined);
+      }
     });
     source.addEventListener("end", () => {
       source.close();
@@ -264,6 +280,7 @@ export default function DiagnoseView() {
         try {
           const body = await apiFetch<{ task: Task }>(`/tasks/${taskId}`);
           setTask(body.task);
+          lastStatus.current = body.task.status;
           if (body.task.report_available) await loadReport(taskId);
           await loadHistory();
         } catch (err) {
@@ -282,13 +299,14 @@ export default function DiagnoseView() {
     setBusy(true);
     setError(null);
     setReport(null);
-    reportLoaded.current = null;
+    lastStatus.current = null;
     try {
       const body = await apiFetch<{ task: Task }>("/tasks", {
         method: "POST",
         body: JSON.stringify({ server_id: Number(serverId), description: text }),
       });
       setTask(body.task);
+      lastStatus.current = body.task.status;
       setDescription("");
       await loadHistory();
     } catch (err) {
@@ -308,6 +326,7 @@ export default function DiagnoseView() {
         body: JSON.stringify({ decision, note: note.trim() || null }),
       });
       setTask(body.task);
+      lastStatus.current = body.task.status;
       setNote("");
       if (body.task.is_terminal && body.task.report_available) await loadReport(body.task.id);
       await loadHistory();
@@ -320,6 +339,19 @@ export default function DiagnoseView() {
 
   const hasServers = servers.length > 0;
 
+  // 页头的推送状态徽标：状态文字优先复用接口给的 status_label，前端只补推送通道的可见性
+  const needsApproval = Boolean(task && task.pending_approval);
+  const liveTone = needsApproval || live === "reconnecting" ? "badge-warn" : "badge-accent";
+  const liveText = needsApproval
+    ? `等你确认（${task?.status_label ?? "待审批"}）· 未批准不执行`
+    : live === "reconnecting"
+      ? "连接中断，正在重连…"
+      : live === "live"
+        ? "时间线实时推送中"
+        : task
+          ? `本次排查${task.status_label}`
+          : "直推通道就绪";
+
   return (
     <main className="page">
       <div className="page-head">
@@ -328,9 +360,7 @@ export default function DiagnoseView() {
           <p className="page-sub">说现象，agent 动手排查；危险操作先问你。</p>
         </div>
         <div className="page-actions">
-          <span className={`badge ${task && task.pending_approval ? "badge-warn" : "badge-accent"}`}>
-            {live === "live" ? "时间线实时推送中" : live === "reconnecting" ? "重连中…" : "SSE 直推"}
-          </span>
+          <span className={`badge ${liveTone}`}>{liveText}</span>
         </div>
       </div>
 
@@ -407,10 +437,11 @@ export default function DiagnoseView() {
             {!task ? (
               <div className="card card-pad">
                 <div className={styles.empty}>
-                  <p className="empty-title">还没有排查记录</p>
+                  <p className="empty-title">{booting ? "正在加载排查记录…" : "还没有排查记录"}</p>
                   <p className="empty-desc">
-                    开始一次排查后，这里按时间顺序长出每一步：排查计划、只读检查的命令与输出、审批卡、
-                    处置结果和最后的报告；危险操作会停下来等你确认。
+                    {booting
+                      ? "从 /opsapi/tasks 读取你在这个租户下的历史排查，稍等。"
+                      : "开始一次排查后，这里按时间顺序长出每一步：排查计划、只读检查的命令与输出、审批卡、处置结果和最后的报告；危险操作会停下来等你确认。"}
                   </p>
                 </div>
               </div>
@@ -530,9 +561,11 @@ export default function DiagnoseView() {
                       <div key={metric.key} className={styles.metric}>
                         <span className={styles.metricLabel}>{metric.label}</span>
                         <span className={styles.metricValue}>{metric.value}</span>
-                        <span className={`badge ${METRIC_BADGE[metric.state] ?? "badge"}`}>
-                          {metric.state === "ok" ? "正常" : metric.state === "warn" ? "偏高" : "危险"}
-                        </span>
+                        <span
+                          className={`${styles.metricDot} ${METRIC_DOT[metric.state] ?? ""}`}
+                          aria-label={`指标分级：${metric.state}`}
+                          role="img"
+                        />
                       </div>
                     ))}
                   </div>
