@@ -5,10 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-from ops_agent import audit
+from ops_agent import audit, db
 
 
 def test_wal_mode_enabled(db_path):
@@ -133,3 +137,98 @@ def test_export_csv_quotes_commas_and_newlines(conn):
     rows = list(csv.DictReader(io.StringIO(audit.export_csv(conn, tenant_id=1))))
     assert rows[0]["command"] == tricky
     assert rows[0]["result"] == "line1\nline2"
+
+
+# --------------------------------------------------- 导出：命令行端到端（真实进程）
+
+AUDIT_CLI = [sys.executable, "-m", "ops_agent.audit_cli"]
+
+
+def _seed_db(tmp_path) -> Path:
+    """用交付路径建库（init-db 同款），灌两条审计记录。"""
+    path = db.init_db(tmp_path / "ops-agent.db")
+    con = audit.connect(str(path))
+    try:
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        audit.record(con, tenant_id=1, user_id=2, server_id=3, command="df -h", result="/ 40%")
+        audit.record(
+            con,
+            tenant_id=1,
+            user_id=2,
+            server_id=3,
+            command='echo "a,b"',
+            result="line1\nline2",
+        )
+    finally:
+        con.close()
+    return path
+
+
+def _run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([*AUDIT_CLI, *args], capture_output=True, text=True, timeout=120)
+
+
+def test_cli_export_json_to_file(tmp_path):
+    path = _seed_db(tmp_path)
+    out_file = tmp_path / "audit.json"
+
+    done = _run("--db", str(path), "export", "--tenant-id", "1", "--format", "json", "--out", str(out_file))
+    assert done.returncode == 0, done.stderr
+    assert out_file.is_file()
+
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["count"] == 2
+    assert payload["tenant_id"] == 1
+    assert list(payload["logs"][0]) == list(audit.COLUMNS)
+    assert [row["command"] for row in payload["logs"]] == ["df -h", 'echo "a,b"']
+
+
+def test_cli_export_csv_to_file(tmp_path):
+    path = _seed_db(tmp_path)
+    out_file = tmp_path / "audit.csv"
+
+    done = _run("--db", str(path), "export", "--tenant-id", "1", "--format", "csv", "--out", str(out_file))
+    assert done.returncode == 0, done.stderr
+
+    rows = list(csv.DictReader(io.StringIO(out_file.read_text(encoding="utf-8"))))
+    assert len(rows) == 2
+    assert rows[0]["command"] == "df -h"
+    assert rows[1]["result"] == "line1\nline2"  # 引号包住的换行读回来仍是原样
+
+
+def test_cli_export_csv_to_stdout(tmp_path):
+    path = _seed_db(tmp_path)
+    done = _run("--db", str(path), "export", "--tenant-id", "1", "--format", "csv")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[0] == ",".join(audit.COLUMNS)
+
+
+def test_cli_record_then_list(tmp_path):
+    """写入路径也只有一条：record（追加），列表按时间正序读回。"""
+    path = db.init_db(tmp_path / "ops-agent.db")
+    con = sqlite3.connect(path)
+    con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+    con.commit()
+    con.close()
+
+    done = _run(
+        "--db", str(path), "record",
+        "--tenant-id", "1", "--user-id", "2", "--server-id", "3",
+        "--command", "systemctl restart nginx", "--result", "exit=0",
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip().isdigit()  # 打印新行 id
+
+    listed = _run("--db", str(path), "list", "--tenant-id", "1")
+    assert listed.returncode == 0, listed.stderr
+    assert "systemctl restart nginx" in listed.stdout
+    assert "exit=0" in listed.stdout
+
+
+def test_cli_verify_reports_append_only_ok(tmp_path):
+    path = _seed_db(tmp_path)
+    done = _run("--db", str(path), "verify")
+    assert done.returncode == 0, done.stderr
+    assert "append-only: OK" in done.stdout
+    assert "update: blocked" in done.stdout
+    assert "delete: blocked" in done.stdout

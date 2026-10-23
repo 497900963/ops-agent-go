@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from ops_agent import audit
+from ops_agent import audit, db
 
 PACKAGE_DIR = Path(audit.__file__).resolve().parent
 
@@ -180,3 +182,117 @@ def test_verify_fails_when_triggers_are_removed(db_path):
             audit.verify(plain)
     finally:
         plain.close()
+
+
+# ------------------------------------------ 4. 交付路径：init-db 建出来的库也是只插不改
+
+#: 已安装的 `ops-agent` 可执行文件；没有就退回 `python -m ops_agent.cli`（CI 未安装时）
+EXE = Path(sys.executable).parent / "ops-agent"
+CLI = [str(EXE)] if EXE.exists() else [sys.executable, "-m", "ops_agent.cli"]
+
+
+def _fresh_tenant(con: sqlite3.Connection) -> None:
+    con.execute("INSERT INTO tenants(id, name, created_at) VALUES (1, 'acme', '2026-10-23')")
+    con.commit()
+
+
+def test_init_db_installs_append_only_triggers(tmp_path):
+    """`ops-agent init-db` 建出来的库必须自带触发器，而不是等 audit 模块被调用才补。
+
+    这是交付路径：客户装完包跑的第一条命令就是 init-db，库级保证必须从那一刻起生效。
+    """
+    path = db.init_db(tmp_path / "ops-agent.db")
+
+    con = sqlite3.connect(path)
+    try:
+        names = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_logs'"
+            )
+        }
+        # 自检也要能在这个库上通过（不是只在测试夹具里通过）
+        assert names == {name for name, _ in audit.TRIGGER_DDL}
+        assert audit.verify(con)["append_only"]["update"]
+    finally:
+        con.close()
+
+
+def test_init_db_database_rejects_update_and_delete(tmp_path):
+    """init-db 建的库：裸 SQL（另开连接、不经过 audit 模块）同样改不动、删不掉。"""
+    path = db.init_db(tmp_path / "ops-agent.db")
+
+    writer = audit.connect(str(path))  # isolation_level=None：INSERT 立即落盘
+    try:
+        _fresh_tenant(writer)
+        row_id = audit.record(writer, tenant_id=1, command="systemctl restart nginx", result="ok")
+    finally:
+        writer.close()
+
+    raw = sqlite3.connect(path)
+    try:
+        with pytest.raises(sqlite3.IntegrityError) as update_err:
+            raw.execute("UPDATE audit_logs SET result = 'tampered' WHERE id = ?", (row_id,))
+        assert "append-only" in str(update_err.value)
+        with pytest.raises(sqlite3.IntegrityError) as delete_err:
+            raw.execute("DELETE FROM audit_logs WHERE id = ?", (row_id,))
+        assert "append-only" in str(delete_err.value)
+    finally:
+        raw.close()
+
+    reader = sqlite3.connect(path)
+    reader.row_factory = sqlite3.Row
+    try:
+        rows = reader.execute("SELECT command, result FROM audit_logs").fetchall()
+    finally:
+        reader.close()
+    assert [(r["command"], r["result"]) for r in rows] == [("systemctl restart nginx", "ok")]
+
+
+def test_cli_init_db_produces_append_only_database(tmp_path):
+    """端到端：真的跑 `ops-agent init-db` 子进程，再验证库只插不改。"""
+    target = tmp_path / "cli" / "ops-agent.db"
+    out = subprocess.run(
+        [*CLI, "init-db", "--db", str(target)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert out.returncode == 0, out.stderr
+    assert target.is_file()
+
+    con = sqlite3.connect(target)
+    try:
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        row_id = audit.record(con, tenant_id=1, command="uptime", result="load 0.1")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("UPDATE audit_logs SET command = 'x' WHERE id = ?", (row_id,))
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("DELETE FROM audit_logs WHERE id = ?", (row_id,))
+        assert audit.verify(con)["append_only"]["delete"]
+    finally:
+        con.close()
+
+
+def test_audit_rows_survive_server_deletion(tmp_path):
+    """删服务器不带走审计：历史记录是卖点，机器下线了也得留着（server_id 只存 id，不做外键级联）。"""
+    path = db.init_db(tmp_path / "ops-agent.db")
+
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    try:
+        _fresh_tenant(con)
+        con.execute(
+            "INSERT INTO servers(id, tenant_id, name, host) VALUES (7, 1, 'prod-web-01', '10.0.1.11')"
+        )
+        con.commit()
+        audit.record(con, tenant_id=1, server_id=7, command="df -h", result="/ 40%")
+
+        con.execute("DELETE FROM servers WHERE id = 7")  # 另一张卡（servers API）的正常删除路径
+        con.commit()
+
+        rows = audit.list_logs(con, tenant_id=1)
+        assert [(r["server_id"], r["command"]) for r in rows] == [(7, "df -h")]
+    finally:
+        con.close()

@@ -1,8 +1,9 @@
-"""SQLite 数据层：7 张表 + WAL 模式（依据 docs/垂直Agent数据库-SQLite模式.md）。
+"""SQLite 数据层：7 张业务表 + kb_chunks 向量表 + WAL 模式（依据 docs/垂直Agent数据库-SQLite模式.md）。
 
-本模块只做两件事：
-1. 按文档原样建表（`SCHEMA_SQL`）；
-2. 提供**只读**连接助手 `connect_readonly()` —— 审计日志页的数据源。
+本模块做三件事：
+1. 按文档原样建表（`SCHEMA_SQL`），并带上 kb_chunks（vec0 虚拟表，DDL 在 ops_agent.kb）；
+2. 提供**只读**连接助手 `connect_readonly()` —— 审计日志页的数据源；
+3. 提供读写连接助手 `connect_writable()` —— 业务写入用（WAL + 外键）。
 
 文档口径：audit_logs 是 append-only（只插不改），页面不提供修改入口，
 因此读连接用 SQLite URI `mode=ro` 打开，物理上禁止写入。
@@ -13,9 +14,10 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from . import config
+from . import config, vector
 
-# 文档 §表结构，逐字对应（不含 kb_chunks 虚拟表：sqlite-vec 由知识库卡负责）。
+# 文档 §表结构，逐字对应。kb_chunks 是 vec0 虚拟表（要装载 sqlite-vec），
+# DDL 在 ops_agent/kb.py 的 KB_SCHEMA_SQL，由 init_db 一并创建。
 SCHEMA_SQL = """
 -- 租户（多租户隔离键，MVP 阶段一个租户也建表）
 CREATE TABLE IF NOT EXISTS tenants(
@@ -73,7 +75,10 @@ def _resolve(path: str | Path | None) -> Path:
 
 
 def init_db(path: str | Path | None = None) -> Path:
-    """建库建表；WAL 模式。可重复执行（IF NOT EXISTS），重复执行不丢数据。"""
+    """建库建表；WAL 模式 + audit_logs 的 append-only 触发器。
+
+    可重复执行（IF NOT EXISTS），重复执行不丢数据。
+    """
     p = _resolve(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(p)
@@ -82,6 +87,18 @@ def init_db(path: str | Path | None = None) -> Path:
         if str(mode).lower() != "wal":
             raise RuntimeError(f"无法开启 WAL 模式：{p}（journal_mode={mode}）")
         con.executescript(SCHEMA_SQL)
+        # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
+        # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
+        # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。
+        from .audit import ensure_schema as ensure_audit_schema
+
+        ensure_audit_schema(con)
+        # 知识库向量表（文档 §表结构 kb_chunks）：vec0 虚拟表要装载 sqlite-vec，
+        # DDL 只有一份，在 ops_agent.kb.KB_SCHEMA_SQL。
+        vector.load_extension(con)
+        from .kb import ensure_schema as ensure_kb_schema
+
+        ensure_kb_schema(con)
         con.commit()
     finally:
         con.close()
@@ -95,4 +112,23 @@ def connect_readonly(path: str | Path | None = None) -> sqlite3.Connection:
         raise FileNotFoundError(f"数据库不存在：{p}（先执行 ops-agent init-db）")
     con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    return con
+
+
+def connect_writable(path: str | Path | None = None) -> sqlite3.Connection:
+    """读写连接：WAL（文档 §运维）+ 外键约束 + 行按列名取值。
+
+    自动提交模式（``isolation_level=None``）：单条写立即落盘；需要多条语句
+    原子生效时由调用方显式 ``BEGIN IMMEDIATE`` / ``COMMIT``。
+
+    库文件不存在直接抛 :class:`FileNotFoundError`——不让 sqlite3 顺手建出一个
+    空库，否则后续报的是「no such table」而不是「先跑 init-db」。
+    """
+    p = _resolve(path).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"数据库不存在：{p}（先执行 ops-agent init-db）")
+    con = sqlite3.connect(p, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA foreign_keys=ON")  # 文档 §表结构 的 REFERENCES 真正生效
     return con
