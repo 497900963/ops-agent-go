@@ -14,23 +14,30 @@
 2. **每次执行恰好一条 ``task_steps``**：:func:`run_recorded` 先执行再落库；连接失败、
    认证失败、超时同样落一条（``output`` 里写清原因），不静默吞掉。
    **危险命令必须走 ``SshExecutor.run_approved``**：``SshExecutor.run()`` 只跑只读命令，
-   命中危险规则一律拒绝（审批卡：未批准不执行），与 ``ops_agent.diagnose.LocalExecutor`` 同一道闸门。
+   命中危险规则一律拒绝（审批卡：未批准不执行），与
+   ``ops_agent.diagnose.LocalExecutor`` 同一道闸门。
 3. **凭证明文不出现在 argv / 日志 / 异常栈 / 库里的输出**：
    - 私钥解密后写进 0700 临时目录里的 0600 文件，``ssh -i`` 用它，用完立即删；
-   - 密码走 ``sshpass -e``（环境变量），不写 argv；
+   - 密码（以及带口令的私钥）走 ``sshpass -e``（环境变量），不写 argv；
    - 输出与错误文案统一过 :func:`redact`，把凭证明文替换成 ``***``。
+   - ``servers.host`` / ``servers.ssh_user`` 是客户填的自由文本，拼 argv 前做白名单校验：
+     ssh 的 getopt 会把「以 ``-`` 开头的目标主机」重新当成选项解析，
+     ``-oProxyCommand=...`` 会在 **agent 主机本地**执行，所以选项形的一律拒收
+     （:func:`ssh_argv` 抛 :class:`SshError`，落进时间线而不放行）。
 4. 认证材料只从 ``credentials`` 取（按 ``tenant_id`` + ``server_id`` 查）；没有凭证行时
    退化为「agent 主机自己的 ssh 密钥」（``BatchMode=yes``，不交互、不弹密码）。
 
-凭证解密（两代实现，按顺序探测）：
-- 若 ``ops_agent.credentials`` 模块提供 ``decrypt_blob(blob) -> str``（凭证加密卡
-  t_e63ff53e 的产物），直接用它；
-- 否则用 ``age`` 命令行：``age -d -i <identity>``。身份文件优先级
-  ``OPS_AGENT_AGE_IDENTITY`` > ``~/.ops-agent/age.key``。
-两者都不可用时抛 :class:`CredentialError`，文案直接进时间线（客户能看懂该装什么）。
+凭证解密（三代实现，按顺序探测，见 :func:`load_credential`）：
+- **首选** 凭证卡的结构化接口 ``credentials.decrypt_secret()``（凭证卡 t_e63ff53e 的产物）：
+  拿到 ``{"kind": "ssh_key", "private_key": ...}`` / ``{"kind": "password", "password": ...}``，
+  按 ``kind`` 映射成 :class:`Credential`，``ssh_key`` 可带 ``passphrase``（用 sshpass 接管口令提示）。
+- **次选** 本模块的 ``decrypt_blob()``：凭证模块没给结构化接口时走 age 命令行
+  ``age -d -i <identity>``，把解密结果当整段明文（老式「blob 就是私钥/密码文本」的库）。
+- **都没有** 抛 :class:`CredentialError`，文案直接进时间线（客户能看懂该装什么）。
 
-环境变量：
-- ``OPS_AGENT_AGE_IDENTITY``   age 身份文件路径（默认 ``~/.ops-agent/age.key``）
+环境变量（身份文件路径只由 :func:`ops_agent.config.age_identity_path` 决定，
+本模块不自己拼默认值）：
+- ``OPS_AGENT_AGE_IDENTITY``   age 身份文件路径（默认 ``~/.ops-agent/age-identity.txt``）
 - ``OPS_AGENT_SSH_CONNECT_TIMEOUT``  连接超时秒数（默认 6）
 - ``OPS_AGENT_SSH_TIMEOUT``          单条命令超时秒数（默认 10）
 
@@ -44,24 +51,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import audit, db, servers
-from .diagnose import DEFAULT_TIMEOUT, ExecResult, classify_command
+from . import audit, config, db, servers
+from .diagnose import EXCEPTION_MARKER, DEFAULT_TIMEOUT, ExecResult, MAX_OUTPUT_CHARS, classify_command
 
 __all__ = [
     "TABLE",
     "COLUMNS",
     "DEFAULT_CONNECT_TIMEOUT",
+    "SSH_FAILURE_EXIT",
+    "MAX_HOST_LEN",
+    "MAX_OUTPUT_CHARS",
     "SshError",
     "CredentialError",
     "TaskNotFound",
@@ -86,8 +97,17 @@ DEFAULT_CONNECT_TIMEOUT = 6.0
 #: ssh 自己失败（连不上/认证失败/被拒）时的退出码
 SSH_FAILURE_EXIT = 255
 
-#: 写 task_steps.output 的截断长度（与排查引擎同一上限，避免一条命令撑爆库）
-MAX_OUTPUT_CHARS = 4000
+#: 裸主机名 / IPv4：首尾必须是字母数字，中间允许 ``._-``（不接受通配/带空格/带 shell 元字符）
+_HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+#: 中括号里的 IPv6（``[::1]``）
+_IPV6_RE = re.compile(r"^[0-9A-Fa-f:.]+$")
+
+#: ssh 登录账号：POSIX 账号名的安全子集
+_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._@-]{0,31}$")
+
+#: host 长度上限（RFC 1123 主机名 253 + 中括号）
+MAX_HOST_LEN = 255
 
 Runner = Callable[[Sequence[str], str | None, float, Mapping[str, str] | None], Any]
 
@@ -114,35 +134,114 @@ class Credential:
     - ``kind="key"``      私钥文本（解密后的 PEM/OpenSSH 格式）
     - ``kind="password"`` 登录密码
     - ``kind="agent"``    没有凭证行，用 agent 主机自己的 ssh 密钥/agent
+
+    ``passphrase`` 只有 ``kind="key"`` 会用：私钥本身带口令时 ssh 会弹提示，
+    交给 sshpass 从 ``SSHPASS`` 环境取（同样不进 argv）。
     """
 
     kind: str
     secret: str | None = None
+    passphrase: str | None = None
 
     def __repr__(self) -> str:  # 防止调试器/日志把明文带出来
-        return f"Credential(kind={self.kind!r}, secret={'***' if self.secret else None})"
+        return (
+            f"Credential(kind={self.kind!r}, "
+            f"secret={'***' if self.secret else None}, "
+            f"passphrase={'***' if self.passphrase else None})"
+        )
 
     __str__ = __repr__
 
 
 def age_identity_path() -> Path:
-    """age 身份文件：``OPS_AGENT_AGE_IDENTITY`` > ``~/.ops-agent/age.key``。"""
-    override = os.environ.get("OPS_AGENT_AGE_IDENTITY")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".ops-agent" / "age.key"
+    """age 身份文件路径：只认 :func:`ops_agent.config.age_identity_path` 这一份口径
+    （``OPS_AGENT_AGE_IDENTITY`` > 数据目录下的 ``age-identity.txt``）。
+
+    本模块**不自己拼默认值**——凭证加密与解密的身份文件必须是同一个，
+    两套默认路径会让「凭证解不开」这种错完全查不出来。
+    """
+    return config.age_identity_path()
+
+
+def _credential_error(exc: BaseException) -> CredentialError:
+    """把凭证卡的异常翻译成 :class:`CredentialError`（文案可进时间线，不含密文/明文）。"""
+    if isinstance(exc, LookupError):  # credentials.CredentialNotFound
+        return CredentialError(f"凭证不存在或不属于本租户：{exc}")
+    return CredentialError(f"无法使用凭证：{type(exc).__name__}：{exc}")
+
+
+def _import_credentials():
+    """按需探测凭证模块（可选依赖；老版本安装里没有这个模块）。"""
+    try:
+        from . import credentials  # noqa: PLC0415
+    except ImportError:
+        return None
+    return credentials
 
 
 def _decrypt_with_credentials_module(blob: bytes) -> str | None:
-    """凭证卡（t_e63ff53e）落地后优先走它的解密入口；模块不存在返回 None。"""
-    try:
-        from . import credentials  # noqa: PLC0415 —— 可选依赖，按需探测
-    except ImportError:
-        return None
-    decrypt = getattr(credentials, "decrypt_blob", None)
+    """凭证卡的字符串解密入口（返回可直接登录的材料本身）；不可用返回 None。"""
+    mod = _import_credentials()
+    decrypt = getattr(mod, "decrypt_blob", None) if mod is not None else None
     if not callable(decrypt):
         return None
-    return str(decrypt(blob))
+    try:
+        return str(decrypt(blob))
+    except BaseException as exc:  # noqa: BLE001 —— 边界翻译，不往外漏凭证卡的异常类型
+        if isinstance(exc, Exception):
+            raise _credential_error(exc) from None
+        raise
+
+
+def _credential_from_secret(secret: Mapping[str, Any]) -> Credential:
+    """凭证卡的结构化明文 → :class:`Credential`。
+
+    明文结构是 ``{"kind": "ssh_key", "private_key": ...}`` /
+    ``{"kind": "password", "password": ...}``。按 ``kind`` 取字段而不是把整段
+    JSON 当材料：整段 JSON 喂给 ``ssh -i`` 只会报「Permission denied」，
+    客户看不到真正的原因。
+    """
+    kind = str(secret.get("kind") or "").strip()
+    if kind == "ssh_key":
+        material = str(secret.get("private_key") or "").strip()
+        if not material:
+            raise CredentialError("凭证是 ssh_key，但私钥内容为空（需要重新录入凭证）")
+        return Credential(
+            kind="key",
+            secret=material,
+            passphrase=str(secret["passphrase"]) if secret.get("passphrase") else None,
+        )
+    if kind == "password":
+        material = str(secret.get("password") or "")
+        if not material:
+            raise CredentialError("凭证是 password，但密码为空（需要重新录入凭证）")
+        return Credential(kind="password", secret=material)
+    raise CredentialError(
+        f"凭证类型不受支持：kind={kind!r}（只支持 ssh_key / password，需要重新录入凭证）"
+    )
+
+
+def _credential_from_credentials_module(
+    con: sqlite3.Connection, *, tenant_id: int, server_id: int
+) -> Credential | None:
+    """走凭证卡的结构化接口取明文（优先，能带私钥口令）。
+
+    顺序：``decrypt_secret``（结构化，私钥+口令都能取）→ ``decrypt_blob``（字符串）
+    → 本模块的 age 命令行兜底。模块不可用返回 None。
+    """
+    mod = _import_credentials()
+    if mod is None:
+        return None
+
+    decrypt_secret = getattr(mod, "decrypt_secret", None)
+    if callable(decrypt_secret):
+        try:
+            return _credential_from_secret(decrypt_secret(con, tenant_id=int(tenant_id), server_id=int(server_id)))
+        except BaseException as exc:  # noqa: BLE001
+            if isinstance(exc, Exception):
+                raise _credential_error(exc) from None
+            raise
+    return None
 
 
 def _decrypt_with_age(blob: bytes) -> str:
@@ -156,7 +255,7 @@ def _decrypt_with_age(blob: bytes) -> str:
     if not identity.exists():
         raise CredentialError(
             f"无法解密凭证：age 身份文件不存在（{identity}）；"
-            "用 age-keygen 生成后放到该路径，或用 OPS_AGENT_AGE_IDENTITY 指定"
+            "先跑 ops-agent init-age-key 生成，或用 OPS_AGENT_AGE_IDENTITY 指定"
         )
     try:
         proc = subprocess.run(
@@ -191,10 +290,28 @@ def decrypt_blob(blob: bytes) -> str:
     return _decrypt_with_age(blob)
 
 
+#: 私钥材料的起始行（PEM / OpenSSH 格式）；判定只用这些行，不用子串包含
+_PRIVATE_KEY_MARKERS = frozenset(
+    {
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN DSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+    }
+)
+
+
 def _credential_kind(text: str) -> str:
-    """私钥文本 → ``key``；其余 → ``password``。"""
-    head = text.lstrip()[:80].upper()
-    return "key" if "PRIVATE KEY" in head else "password"
+    """私钥文本 → ``key``；其余 → ``password``。
+
+    按**行**匹配 PEM/OpenSSH 头，而不是在文本里搜子串：凭证卡的 JSON 里有
+    ``"PRIVATE_KEY": "-----BEGIN ...`` 这种键名，子串匹配会把整段 JSON 当成私钥
+    写进 ``ssh -i`` 的文件，最后报的却是「Permission denied」。
+    """
+    lines = {line.strip() for line in (text or "").splitlines()}
+    return "key" if lines.intersection(_PRIVATE_KEY_MARKERS) else "password"
 
 
 def load_credential(
@@ -207,8 +324,12 @@ def load_credential(
     """按 ``tenant_id`` + ``server_id`` 取并解密凭证。
 
     - 没有凭证行 → :class:`Credential` ``kind="agent"``（用 agent 主机自己的 ssh 密钥）；
-    - 有凭证行 → 解密后按内容判定是私钥还是密码；
-    - 解密失败 → :class:`CredentialError`（文案可展示）。
+    - 有凭证行 → 按 :mod:`ops_agent.credentials` 的结构化明文取（私钥 / 密码 / 口令），
+      该模块不可用时退化为 :func:`decrypt_blob`（age 命令行，整段文本）；
+    - 显式传 ``decrypt`` 时它是最高优先级（测试注入 / 兼容老的解密入口）；
+    - 解密失败 → :class:`CredentialError`（文案可展示，不含密文与明文）。
+
+    查询按 ``tenant_id`` + ``server_id`` 过滤：别家的凭证拿不到，只会被当成「没有凭证」。
     """
     row = con.execute(
         "SELECT encrypted_blob FROM credentials WHERE tenant_id = ? AND server_id = ? "
@@ -220,7 +341,17 @@ def load_credential(
     blob = row[0]
     if isinstance(blob, str):  # 兼容把 blob 存成 TEXT 的库
         blob = blob.encode("utf-8")
-    text = (decrypt or decrypt_blob)(bytes(blob or b""))
+    blob = bytes(blob or b"")
+
+    if decrypt is not None:
+        return Credential(kind=_credential_kind(decrypt(blob)), secret=decrypt(blob))
+    return _credential_from_credentials_module(
+        con, tenant_id=int(tenant_id), server_id=int(server_id)
+    ) or _credential_from_text(decrypt_blob(blob))
+
+
+def _credential_from_text(text: str) -> Credential:
+    """整段明文的凭证（age 兜底路径）：按私钥头判定是私钥还是密码。"""
     return Credential(kind=_credential_kind(text), secret=text)
 
 
@@ -255,6 +386,58 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _check_host(host: str) -> str:
+    """校验 host 并拒绝 ssh 选项形（``-oProxyCommand=...``）。
+
+    ssh 的 getopt 会把「放在目标位置的 ``-o...``」重新当成选项解析并在
+    **agent 主机本地**执行（ProxyCommand 已实测跑起来），而 ``servers.host``
+    是客户自己填的自由文本——所以白名单之外的一律拒收，宁可报错也不拼进 argv。
+    """
+    value = (host or "").strip()
+    if not value:
+        raise SshError("服务器没有填写 host，无法建立 SSH 连接")
+    if len(value) > MAX_HOST_LEN:
+        raise SshError(f"服务器 host 过长（{len(value)} 字符），拒绝连接")
+    if value.startswith("-"):
+        raise SshError(f"服务器 host 不合法（不能以 '-' 开头）：{value!r}")
+    if value.startswith("["):  # IPv6 必须写成 [::1]
+        if not (value.endswith("]") and _IPV6_RE.fullmatch(value[1:-1])):
+            raise SshError(f"服务器 host 不合法（IPv6 请写成 [::1]）：{value!r}")
+        return value
+    if _HOST_RE.fullmatch(value):
+        return value
+    raise SshError(f"服务器 host 不合法：{value!r}")
+
+
+def _check_user(user: str) -> str:
+    """校验 ssh_user（可空 = 用 agent 主机当前的账号）。"""
+    value = (user or "").strip()
+    if not value:
+        return ""
+    if value.startswith("-"):
+        raise SshError(f"ssh_user 不合法（不能以 '-' 开头）：{value!r}")
+    if not _USER_RE.fullmatch(value):
+        raise SshError(f"ssh_user 不合法：{value!r}")
+    return value
+
+
+def _check_port(port: Any) -> int:
+    """校验端口（1..65535）；未填写时按表结构 ``port INTEGER DEFAULT 22`` 兜底。
+
+    ``0`` / ``""`` 一律拒收而不是静默当 22：静默改端口可能连到客户机器上
+    完全不是 ssh 的服务。
+    """
+    if port is None or port == "":
+        return 22
+    try:
+        value = int(port)
+    except (TypeError, ValueError):
+        raise SshError(f"服务器 port 不合法：{port!r}") from None
+    if not 1 <= value <= 65535:
+        raise SshError(f"服务器 port 不合法（需在 1..65535）：{value}")
+    return value
+
+
 def ssh_argv(
     server: Mapping[str, Any],
     *,
@@ -266,39 +449,53 @@ def ssh_argv(
 
     ``BatchMode=yes``：不交互、不弹密码（agent 无人值守）；私钥走 ``-i`` 且
     ``IdentitiesOnly=yes``，不误用 agent 主机上的其它密钥。
+
+    命令本身永远走 stdin（``sh -s``），不在 argv 里做任何引号拼接。
     """
-    host = str(server.get("host") or "").strip()
-    if not host:
-        raise SshError("服务器没有填写 host，无法建立 SSH 连接")
-    user = str(server.get("ssh_user") or "").strip()
-    port = int(server.get("port") or 22)
+    host = _check_host(str(server.get("host") or ""))
+    user = _check_user(str(server.get("ssh_user") or ""))
+    port = _check_port(server.get("port"))
     target = f"{user}@{host}" if user else host
 
-    argv = [
-        "ssh",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", f"ConnectTimeout={max(1, int(connect_timeout))}",
-        "-p", str(port),
-    ]
     cred = credential or Credential(kind="agent")
+    connect = f"ConnectTimeout={max(1, int(connect_timeout))}"
+
     if cred.kind == "key" and key_path:
-        # 私钥认证：BatchMode 下不交互；IdentitiesOnly 防止误用 agent 主机上的其它密钥
-        argv[1:1] = ["-o", "BatchMode=yes"]
-        argv += ["-i", key_path, "-o", "IdentitiesOnly=yes"]
+        # 私钥认证：IdentitiesOnly 防止误用 agent 主机上的其它密钥
+        opts = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", connect]
+        identity = ["-i", key_path, "-o", "IdentitiesOnly=yes"]
+        use_sshpass = False
+        if cred.passphrase:
+            # 带口令的私钥：ssh 会弹口令提示，交给 sshpass 从 SSHPASS 取（不进 argv）。
+            # BatchMode=yes 会连口令提示一起禁掉，必须显式改回 no。
+            opts = [
+                "-o", "BatchMode=no",
+                "-o", "PreferredAuthentications=publickey",
+                "-o", "PasswordAuthentication=no",
+                "-o", "StrictHostKeyChecking=accept-new",
+                "-o", connect,
+            ]
+            use_sshpass = True
     elif cred.kind == "password":
         # 密码认证必须关掉 BatchMode，并让 sshpass 接管提示符
-        argv[1:1] = [
+        opts = [
             "-o", "BatchMode=no",
             "-o", "PreferredAuthentications=password",
             "-o", "PubkeyAuthentication=no",
             "-o", "NumberOfPasswordPrompts=1",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", connect,
         ]
-        argv = ["sshpass", "-e"] + argv
+        identity = []
+        use_sshpass = True
     else:
         # 没有凭证行：用 agent 主机自己的 ssh 密钥，同样不交互
-        argv[1:1] = ["-o", "BatchMode=yes"]
-    argv += [target, "sh -s"]
-    return argv
+        opts = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", connect]
+        identity = []
+        use_sshpass = False
+
+    argv = ["ssh", *opts, "-p", str(port), *identity, target, "sh -s"]
+    return (["sshpass", "-e"] if use_sshpass else []) + argv
 
 
 def _default_runner(
@@ -378,11 +575,17 @@ class SshExecutor:
         return self._execute(command, timeout=timeout)
 
     def _execute(self, command: str, *, timeout: float | None = None) -> ExecResult:
-        """真正下发 SSH：不走 :meth:`run` 的危险命令闸门（调用方已确认要执行）。"""
+        """真正下发 SSH：不走 :meth:`run` 的危险命令闸门（调用方已确认要执行）。
+
+        连不上、认证失败、超时、凭证用不了、目标不合法都翻成
+        ``ExecResult(note=...)``，**不抛异常**——原因要能进时间线给客户看。
+        """
         command = (command or "").strip()
         if not command:
             return ExecResult(command, exit_code=None, note="命令为空，未执行")
         limit = self.timeout if timeout is None else timeout
+        secret = self.credential.secret
+        started = time.monotonic()
 
         workdir: str | None = None
         key_path: str | None = None
@@ -390,11 +593,23 @@ class SshExecutor:
         try:
             if self.credential.kind == "key":
                 workdir, key_path = self._write_key(self.credential.secret or "")
+                if self.credential.passphrase:
+                    # 带口令的私钥：BatchMode 下 ssh 没法弹提示，必须让 sshpass 接管
+                    if shutil.which("sshpass") is None:
+                        return ExecResult(
+                            command,
+                            exit_code=None,
+                            duration_ms=int((time.monotonic() - started) * 1000),
+                            note="凭证是带口令的私钥，但本机没有 sshpass 客户端"
+                                 "（apt install sshpass）；建议改用不带口令的私钥",
+                        )
+                    env["SSHPASS"] = self.credential.passphrase
             elif self.credential.kind == "password":
                 if shutil.which("sshpass") is None:
                     return ExecResult(
                         command,
                         exit_code=None,
+                        duration_ms=int((time.monotonic() - started) * 1000),
                         note="凭证是密码，但本机没有 sshpass 客户端（apt install sshpass）；"
                              "建议改用私钥认证",
                     )
@@ -407,6 +622,13 @@ class SshExecutor:
                 key_path=key_path,
             )
             return self._invoke(argv, command, limit, env)
+        except (CredentialError, SshError) as exc:
+            return ExecResult(
+                command,
+                exit_code=None,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                note=redact(str(exc), secret),
+            )
         finally:
             if workdir:
                 shutil.rmtree(workdir, ignore_errors=True)
@@ -528,6 +750,7 @@ def run_recorded(
     decrypt: Callable[[bytes], str] | None = None,
     timeout: float | None = None,
     runner: Runner | None = None,
+    approved: bool = False,
 ) -> tuple[ExecResult, dict[str, Any]]:
     """执行一条命令并把结果落一条 ``task_steps``（+ 一条审计日志）。
 
@@ -536,6 +759,11 @@ def run_recorded(
 
     只对「任务不存在或跨租户」抛 :class:`TaskNotFound`——那是调用方的编程错误，
     不该伪装成一次执行。
+
+    ``approved``：危险命令的执行入口。默认走 :meth:`SshExecutor.run`（命中危险规则
+    一律拒绝）；只有客户在审批卡上点过「批准」（:func:`diagnose.decide_approval`）
+    才传 ``True`` 走 :meth:`SshExecutor.run_approved`。本模块不校验审批状态——
+    审批的事实记录在 ``tasks.status`` / ``task_steps`` 里，由排查引擎负责。
     """
     command = (command or "").strip()
     if not command:
@@ -557,15 +785,26 @@ def run_recorded(
             note=f"服务器不存在或不属于本租户：id={server_id}；命令未执行",
         )
     else:
+        cred = credential
+        secret = ""
         try:
-            cred = credential or load_credential(
-                con, tenant_id=int(tenant_id), server_id=int(server_id), decrypt=decrypt
+            if cred is None:
+                cred = load_credential(
+                    con, tenant_id=int(tenant_id), server_id=int(server_id), decrypt=decrypt
+                )
+            secret = cred.secret or ""
+            executor = SshExecutor(server, credential=cred, timeout=timeout, runner=runner)
+            result = executor.run_approved(command) if approved else executor.run(command)
+        except (CredentialError, SshError) as exc:
+            result = ExecResult(command, exit_code=None, note=str(exc))
+        except Exception as exc:  # noqa: BLE001 —— 执行器自己炸了也要留痕，不能静默吞掉
+            # 带上 diagnose.EXCEPTION_MARKER：时间线靠这个标记把「这一步没跑成」标成失败
+            result = ExecResult(
+                command,
+                exit_code=None,
+                note=f"执行时{EXCEPTION_MARKER}：{type(exc).__name__}："
+                     f"{redact(str(exc), secret) or repr(exc)}",
             )
-            result = SshExecutor(server, credential=cred, timeout=timeout, runner=runner).run(command)
-        except CredentialError as exc:
-            result = ExecResult(command, exit_code=None, note=str(exc))
-        except SshError as exc:
-            result = ExecResult(command, exit_code=None, note=str(exc))
 
     output = result.as_output()
     step = _insert_step(con, task_id=int(task_id), action=action, command=command, output=output)
@@ -590,8 +829,14 @@ def _audit(
     command: str,
     result: str,
 ) -> None:
-    """每条命令一条审计（append-only 唯一写入口）；审计失败不阻断执行结果落库。"""
+    """每条命令一条审计（append-only 唯一写入口）；审计失败不阻断执行结果落库。
+
+    用 SAVEPOINT 包住这一次 INSERT：审计写失败时只放弃这一行。
+    这里**不能** ``con.rollback()``——那会把调用方在同一事务里刚写好的
+    ``task_steps`` 一起回滚掉，命令执行结果就凭空消失了（验收要求「不静默吞掉」）。
+    """
     try:
+        con.execute("SAVEPOINT ssh_audit_row")
         audit.record(
             con,
             tenant_id=int(tenant_id),
@@ -600,8 +845,13 @@ def _audit(
             command=command,
             result=_truncate(result, 1000),
         )
+        con.execute("RELEASE ssh_audit_row")
     except (sqlite3.Error, ValueError):
-        con.rollback()
+        try:
+            con.execute("ROLLBACK TO ssh_audit_row")
+            con.execute("RELEASE ssh_audit_row")
+        except sqlite3.Error:
+            pass
 
 
 # ------------------------------------------------------------------ 命令行
@@ -621,23 +871,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--user", type=int, default=None, help="操作人 id（写审计日志）")
     run.add_argument("--action", default="check", help="步骤类型（task_steps.action，默认 check）")
     run.add_argument("--timeout", type=float, default=None, help="单条命令超时秒数")
+    run.add_argument(
+        "--approved",
+        action="store_true",
+        help="危险命令：只有客户在审批卡上批准后才允许带这个开关",
+    )
     run.add_argument("--db", default=None, help="库文件路径（默认 ~/.ops-agent/ops-agent.db）")
     run.add_argument("--json", action="store_true", help="输出 JSON")
     run.add_argument("cmd", help="要执行的命令原文")
     args = parser.parse_args(argv)
 
+    # 库不存在直接抛 FileNotFoundError，文案里写着「先执行 init-db」
     con = db.connect_writable(args.db)
     try:
-        result, step = run_recorded(
-            con,
-            task_id=args.task,
-            tenant_id=args.tenant,
-            server_id=args.server,
-            command=args.cmd,
-            action=args.action,
-            user_id=args.user,
-            timeout=args.timeout,
-        )
+        try:
+            result, step = run_recorded(
+                con,
+                task_id=args.task,
+                tenant_id=args.tenant,
+                server_id=args.server,
+                command=args.cmd,
+                action=args.action,
+                user_id=args.user,
+                timeout=args.timeout,
+                approved=args.approved,
+            )
+        except ValueError as exc:
+            print(f"参数错误：{exc}", file=sys.stderr)
+            return 2
     finally:
         con.close()
 
