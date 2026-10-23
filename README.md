@@ -35,7 +35,8 @@ curl -sI http://127.0.0.1:8000/ | head -1      # HTTP/1.1 200 OK
 > 装完 `ops-agent --version` 应打印 `ops-agent 0.1.0`。
 
 运行期依赖：`fastapi` + `uvicorn`（Web 层）、`sqlite-vec`（向量扩展，知识库用）、
-`sentence-transformers` + `numpy`（embedding；模型在第一次用到知识库时才加载，`serve` 启动不加载）。
+`sentence-transformers` + `numpy`（embedding；模型在第一次用到知识库时才加载，`serve` 启动不加载）、
+`pyrage`（age 加密；凭证明文只以密文形式进库，见 [凭证加密保管](#凭证加密保管credentialsage-密文库里没有明文)）。
 数据库是 Python 标准库 `sqlite3`；**不需要 Postgres / Redis / pgvector，也不需要 Node 常驻进程**。
 
 安装体积注意（实测干净 venv）：默认从 PyPI 装 `torch` 会带上 CUDA 运行时，**5.4 GB / 1 分 14 秒**；
@@ -338,6 +339,68 @@ curl -b cookie.txt -X DELETE http://127.0.0.1:8000/opsapi/servers/1
 curl -b cookie.txt -X DELETE 'http://127.0.0.1:8000/opsapi/servers/1?cascade=true'
 ```
 
+## 凭证加密保管（credentials：age 密文，库里没有明文）
+
+依据 [开发方案](docs/垂直Agent开发方案.md) §架构要求（差异化卖点：**凭证加密保管**）与
+[SQLite 模式文档](docs/垂直Agent数据库-SQLite模式.md) §表结构
+（`credentials.encrypted_blob BLOB` ——「age 加密后的 blob，不存明文」）。
+
+**库里只有密文**：`encrypted_blob` 存的是 age（X25519 + ChaCha20-Poly1305）v1 二进制密文
+（以 `age-encryption.org/v1` 开头，`age -d`、rage、pyrage 都能解）。明文的私钥/密码只在
+进程内存里活着、用完就丢，接口响应 / 命令行输出 / 日志 / 异常文案里都不会出现。写库前还会
+再校验一次「这是不是 age 密文」，不是密文直接拒写。
+
+### 加密密钥从哪来（不在 db 里）
+
+| 项 | 说明 |
+|---|---|
+| 默认位置 | `~/.ops-agent/age-identity.txt`（文件 0600，目录 0700） |
+| 覆盖 | 环境变量 `OPS_AGENT_AGE_IDENTITY=<path>`（生产建议指向 KMS / 密钥管理挂载点） |
+| 生成 | `ops-agent init-age-key`，屏幕上只打印**公钥**（`age1...`，可安全抄写） |
+| 唯一口径 | 加密与解密都走 `ops_agent.config.age_identity_path()`，执行后端不自己拼路径——两套默认路径等于「解不开」查不出来 |
+
+**密钥刻意和 db 文件分开放**：库被拷走、备份被人拿到，都解不开。备份脚本只管库文件，
+要恢复成「可用的系统」还得连 age 身份一起备份。`init-age-key` 默认**不覆盖**已有身份
+（覆盖等于让库里凭证永久解不开）；确实要换密钥就 `--overwrite`，然后重新录入凭证。
+
+### 命令
+
+```bash
+ops-agent init-age-key                    # 生成加密密钥（已存在则不覆盖）
+ops-agent credential-set --tenant-id 1 --server-id 1 --kind ssh_key \
+  --key-file ~/.ssh/id_ed25519            # 私钥凭证（也可 --key-stdin 从 stdin 读）
+ops-agent credential-set --tenant-id 1 --server-id 2 --kind password \
+  --password-stdin                        # 密码凭证（stdin 读一行）
+ops-agent credential-test --tenant-id 1 --server-id 1   # 解密并用它真连一次 SSH
+```
+
+私钥和密码**都不接受命令行参数**（会进 `ps` 和 shell history），只能走文件或 stdin。
+`credential-set` 是幂等写入 / 轮换：一台服务器只保留最新一条凭证，旧行在同一个事务里删掉。
+`credential-test` 跑一条 `echo ops-agent-ok`，成功即证明「解密链路 + 认证材料」都通。
+
+### 明文契约（加密前 / 解密后的结构）
+
+```json
+{"kind": "ssh_key", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\n...", "passphrase": "可选"}
+{"kind": "password", "password": "..."}
+```
+
+只认这两种 `kind`，别的一律拒收（写库前就拦，不留一条永远解不开的 blob）。
+执行后端拿到的不是 JSON，而是**材料本身**：私钥写进 0700 临时目录里的 0600 文件给
+`ssh -i`（`IdentitiesOnly=yes`，用完即删）；密码与带口令私钥的口令走 `sshpass -e`
+（环境变量，不进 argv）。
+
+### 租户隔离与删除口径
+
+- 所有读写都带 `tenant_id`，SQL 一律 `WHERE tenant_id = ?`；跨租户的 id 与不存在的 id
+  一样当「没有」处理（不泄露别人是否有凭证）。
+- `DELETE /opsapi/servers/{id}` 默认 **409 拒绝**（凭证是密钥材料，不跟着服务器消失），
+  `?cascade=true` 才在同一事务里先删凭证再删服务器。
+- 删凭证只删密文行，age 密钥不动，其它机器的凭证不受影响。
+
+验收与联调见 `tests/test_credentials.py`（加密/解密单测、错误密钥解密失败、db 文件搜不到
+明文与密钥、租户隔离、轮换幂等、解密出的私钥真的被 `ssh -i` 使用、失败文案不带明文）。
+
 ## 总览（服务器卡片 + 待处理告警）
 
 依据 [docs/垂直Agent开发方案.md](docs/垂直Agent开发方案.md) §页面设计 1：
@@ -540,6 +603,8 @@ ops_agent/
   vector.py    # sqlite-vec 扩展装载 + 带扩展的连接（vec0 是连接级模块）
   audit.py     # 审计日志：只插不改（单条 INSERT + BEFORE UPDATE/DELETE 触发器 + JSON/CSV 导出）
   servers.py   # 服务器数据层：增删改查 + 租户隔离 + 删除时的凭证处理（级联/拒绝）
+  crypto.py    # 凭证加密：age 加解密（pyrage）+ 身份文件 0600 原子落盘（不进 db）
+  credentials.py # 凭证数据层：加密后写 encrypted_blob + 解密给执行后端（材料本身）
   audit_cli.py # 审计日志命令行：list / export / record / verify（python -m ops_agent.audit_cli）
   schema.sql   # 表结构 DDL（随包分发）
   static/      # 前端静态产物（Next.js static export，由 scripts/build_web.sh 生成）

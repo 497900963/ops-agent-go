@@ -12,6 +12,8 @@ license = { text = "Proprietary" }
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.27",
+    # 凭证加密（age：X25519 + ChaCha20-Poly1305）——凭证明文只以密文形式进库
+    "pyrage>=1.0",
     # 知识库（RAG）：向量扩展 + 多语言 embedding（docs/垂直Agent开发方案.md §知识库）
     "sqlite-vec>=0.1.6",
     "sentence-transformers>=3.0",

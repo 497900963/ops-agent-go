@@ -13,6 +13,7 @@ from pathlib import Path
 
 APP_NAME = "ops-agent"
 DB_FILENAME = "ops-agent.db"
+AGE_IDENTITY_FILENAME = "age-identity.txt"
 DEFAULT_DATA_DIR = Path.home() / ".ops-agent"
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_STATIC_DIR = PACKAGE_DIR / "static"
@@ -32,6 +33,19 @@ def db_path(db: str | os.PathLike[str] | None = None) -> Path:
     if env_db:
         return Path(env_db).expanduser().resolve()
     return (data_dir() / DB_FILENAME).resolve()
+
+
+def age_identity_path() -> Path:
+    """凭证加密用的 age 身份（私钥）文件：默认 ~/.ops-agent/age-identity.txt。
+
+    **刻意放在库文件之外**（文档口径：加密密钥不出现在 db 内），可用
+    ``OPS_AGENT_AGE_IDENTITY`` 指向别处（生产建议放密钥管理/KMS 挂载点）。
+    首次使用由 ``ops-agent init-age-key`` 生成，0600。
+    """
+    override = os.environ.get("OPS_AGENT_AGE_IDENTITY")
+    if override:
+        return Path(override).expanduser()
+    return data_dir() / AGE_IDENTITY_FILENAME
 
 
 def static_dir() -> Path:

@@ -2,6 +2,9 @@
 
 - ``ops-agent init-db``    建库建表（7 张表 + WAL）
 - ``ops-agent create-user`` 管理员建号（唯一建号途径：没有注册接口、没有 OAuth）
+- ``ops-agent init-age-key`` 生成凭证加密用的 age 密钥（私钥落 0600 文件，不进 db）
+- ``ops-agent credential-set`` 录入/轮换服务器凭证（age 加密后写 encrypted_blob）
+- ``ops-agent credential-test`` 解密凭证并用它真连一次 SSH（联调自检）
 - ``ops-agent serve``      一条命令起页面 + 接口
 
 一个 uvicorn 进程同时做两件事（依据 docs/垂直Agent数据库-SQLite模式.md §打包）：
@@ -17,10 +20,11 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
+from pathlib import Path
 from datetime import datetime, timezone
 
 from . import __version__
-from .config import db_path, default_host, default_port
+from .config import age_identity_path, db_path, default_host, default_port
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -219,6 +223,148 @@ def create_user_command(
     return 0
 
 
+def init_age_key_command(identity: str | None = None, overwrite: bool = False) -> int:
+    """`ops-agent init-age-key`：生成凭证加密用的 age 密钥。
+
+    私钥只落 0600 文件（默认 ``~/.ops-agent/age-identity.txt``，**不在 db 里**）；
+    屏幕上只打印**公钥**（recipient）。已有密钥默认不覆盖——覆盖等于让库里凭证永久解不开。
+    """
+    from . import crypto
+
+    try:
+        info = crypto.ensure_identity(identity, overwrite=overwrite)
+    except crypto.CryptoUnavailable as exc:
+        print(f"[ops-agent] {exc}", file=sys.stderr)
+        return 2
+    if info["created"] == "true":
+        print(f"[ops-agent] 已生成 age 密钥：{info['path']}（权限 0600，只在本机）")
+        print(f"[ops-agent] 公钥（recipient，可安全抄写/存档）：{info['recipient']}")
+        print("[ops-agent] 私钥不进 db、不进日志、不打印；请自己备份该文件，丢了库里的凭证就再也解不开。")
+    else:
+        print(f"[ops-agent] age 密钥已存在：{info['path']}（未覆盖）  公钥 {info['recipient']}")
+    return 0
+
+
+def _read_stdin_secret() -> str:
+    """从 stdin 读一行密码（脚本/CI 用）；空行算没给。"""
+    value = sys.stdin.readline()
+    if not value:
+        return ""
+    return value.rstrip("\r\n")
+
+
+def credential_set_command(
+    *,
+    tenant_id: int,
+    server_id: int,
+    kind: str,
+    key_file: str | None = None,
+    key_stdin: bool = False,
+    password_stdin: bool = False,
+    identity: str | None = None,
+    db: str | None = None,
+) -> int:
+    """`ops-agent credential-set`：录入/轮换一台服务器的凭证。
+
+    私钥和密码都**不接受命令行参数**（会进 ps / shell history），只能走文件或 stdin。
+    写入的是 age 密文；屏幕上只回元信息，不回明文。
+    """
+    from . import credentials, crypto
+    from .db import connect_writable
+
+    private_key: str | None = None
+    password: str | None = None
+    if kind == "ssh_key":
+        if key_stdin:
+            private_key = sys.stdin.read()
+        elif key_file:
+            try:
+                private_key = Path(key_file).expanduser().read_text(encoding="utf-8")
+            except OSError as exc:
+                print(f"[ops-agent] 读不到私钥文件 {key_file}：{exc}", file=sys.stderr)
+                return 2
+        else:
+            print("[ops-agent] ssh_key 需要 --key-file 或 --key-stdin", file=sys.stderr)
+            return 2
+    else:
+        password = _read_stdin_secret() if password_stdin else ""
+        if not password:
+            print("[ops-agent] password 需要 --password-stdin（一行密码）", file=sys.stderr)
+            return 2
+
+    try:
+        secret = credentials.build_secret(kind, private_key=private_key, password=password or None)
+        target = db_path(db)
+        con = connect_writable(target)
+        try:
+            meta = credentials.put_credential(
+                con, tenant_id=tenant_id, server_id=server_id, secret=secret, identity=identity
+            )
+        finally:
+            con.close()
+    except FileNotFoundError:
+        print(f"[ops-agent] 数据库不存在：{db_path(db)}（先执行 ops-agent init-db）", file=sys.stderr)
+        return 2
+    except (credentials.CredentialNotFound, credentials.CredentialFormatError, crypto.IdentityMissing,
+            crypto.CryptoUnavailable) as exc:
+        print(f"[ops-agent] {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"[ops-agent] 凭证已写入（age 加密）：tenant_id={meta['tenant_id']} server_id={meta['server_id']} "
+        f"凭证 id={meta['id']} 密文 {meta['encrypted_bytes']} 字节"
+    )
+    print("[ops-agent] 库里只有密文；明文没有落盘、没有进日志。")
+    return 0
+
+
+def credential_test_command(
+    *,
+    tenant_id: int,
+    server_id: int,
+    timeout: float = 6.0,
+    identity: str | None = None,
+    db: str | None = None,
+) -> int:
+    """`ops-agent credential-test`：解密凭证并真连一次 SSH。
+
+    跑一条 ``echo ops-agent-ok``——成功即证明「解密链路 + 认证材料」都通。
+    全程不落盘、不打印明文。
+    """
+    from . import credentials, crypto, ssh
+    from .db import connect_writable
+
+    try:
+        con = connect_writable(db_path(db))
+        try:
+            target = credentials.ssh_target(
+                con, tenant_id=tenant_id, server_id=server_id, identity=identity
+            )
+        finally:
+            con.close()
+    except FileNotFoundError:
+        print(f"[ops-agent] 数据库不存在：{db_path(db)}（先执行 ops-agent init-db）", file=sys.stderr)
+        return 2
+    except (credentials.CredentialNotFound, credentials.CredentialAuthError,
+            credentials.CredentialFormatError, crypto.DecryptFailed, crypto.IdentityMissing,
+            crypto.CryptoUnavailable) as exc:
+        print(f"[ops-agent] {exc}", file=sys.stderr)
+        return 2
+
+    executor = ssh.SshExecutor(
+        target["server"], credential=target["credential"], timeout=timeout, connect_timeout=timeout
+    )
+    result = executor.run("echo ops-agent-ok")
+    if result.exit_code == 0 and "ops-agent-ok" in (result.stdout or ""):
+        name = target["server"].get("name") or target["server"].get("host")
+        print(f"[ops-agent] ✓ {name}：凭证解密成功，用该凭证 SSH 登录成功")
+        return 0
+    detail = (result.note or (result.stderr or result.stdout or "").strip()
+             or f"退出码 {result.exit_code}")
+    print(f"[ops-agent] ✗ 连不上：{detail}")
+    return 1
+
+
 def _apply_model_override(model: str | None) -> None:
     """``--model`` 只影响本次进程：写进环境变量并丢掉已加载的模型。"""
     if not model:
@@ -363,6 +509,27 @@ def main(argv: list[str] | None = None) -> int:
             args.db,
             args.model,
             args.json,
+        )
+    if args.command == "init-age-key":
+        return init_age_key_command(args.identity, overwrite=args.overwrite)
+    if args.command == "credential-set":
+        return credential_set_command(
+            tenant_id=args.tenant_id,
+            server_id=args.server_id,
+            kind=args.kind,
+            key_file=args.key_file,
+            key_stdin=args.key_stdin,
+            password_stdin=args.password_stdin,
+            identity=args.identity,
+            db=args.db,
+        )
+    if args.command == "credential-test":
+        return credential_test_command(
+            tenant_id=args.tenant_id,
+            server_id=args.server_id,
+            timeout=args.timeout,
+            identity=args.identity,
+            db=args.db,
         )
     if args.command == "serve":
         return serve(args.host, args.port, args.reload)
