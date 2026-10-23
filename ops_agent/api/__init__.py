@@ -1,0 +1,19 @@
+"""/opsapi 路由汇总：所有后端接口都挂在 ``/opsapi`` 前缀下。
+
+后续能力（servers / tasks / audit / kb ...）各自建子路由，在这里 include 一次即可；
+前端只认 ``/opsapi/`` 这一个前缀，页面与接口同源，无需 CORS、无需第二个进程。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter
+
+from .. import __version__
+
+router = APIRouter(prefix="/opsapi")
+
+
+@router.get("/health", summary="健康检查", tags=["meta"])
+async def health() -> dict[str, str]:
+    """返回 200 即表示进程活着、路由已挂载（部署探针用）。"""
+    return {"status": "ok", "service": "ops-agent", "version": __version__}

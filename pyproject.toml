@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ops-agent"
+version = "0.1.0"
+description = "运维垂直 Agent：界面 + 知识库 + 排查执行能力（SQLite 模式 MVP）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+ops-agent = "ops_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+# 包内 ops_agent/static/ 是 Next.js static export 的产物，随 wheel 一起分发：
+# 装完即用，运行期不需要 Node。
+packages = ["ops_agent"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "ops_agent",
+    "scripts",
+    "README.md",
+    "docs",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

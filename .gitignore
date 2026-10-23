@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.db
+*.db-wal
+*.db-shm
+data/
+.pytest_cache/
+
+# 前端工程（Node 只在构建时用；构建产物 ops_agent/static/ 随包提交）
+web/node_modules/
+web/.next/
+web/out/
+node_modules/
