@@ -412,6 +412,7 @@ ops-agent credential-test --tenant-id 1 --server-id 1   # 解密并用它真连�
 ```bash
 ops-agent collect                 # 对 servers 表里每台机器采集一次（只读命令，SSH BatchMode）
 ops-agent collect --timeout 10    # 单台连接超时（默认 6 秒）
+ops-agent collect --tenant-id 1   # 多租户实例：只采集该租户的机器（别家机器的指标不进快照）
 ```
 
 采集命令只有一条，全部只读：`/proc/stat`（CPU 两次采样）、`/proc/meminfo`（内存）、
@@ -438,6 +439,11 @@ curl -s -b cookie.txt http://127.0.0.1:8000/opsapi/overview | jq '.summary, .ale
 响应含 `servers[]`（含 `cpu_percent` / `memory_percent` / `disk_percent` / `metrics_status`）、
 `alerts[]`、`summary`、`collector`、`warnings`；`data_status: "empty"` 表示本租户还没有机器。
 没有机器、没有采集数据、采集失败、接口 503（库没建）都有明确文案，**不会白屏**。
+
+**租户隔离**：服务器卡片来自 `servers`、告警来自 `audit_logs`，两张都是多租户表，
+每条查询都带 `WHERE tenant_id = ?`，`tenant_id` 只从会话取（`?tenant_id=` 不认）。
+账号没绑租户时回 **403**——宁可报错，也不做「不过滤返回全部」的兜底。
+指标快照虽然按 `server_id` 建索引，但只遍历本租户的服务器取样本，别家机器的指标不会出现。
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|

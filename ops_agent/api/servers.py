@@ -1,0 +1,214 @@
+"""服务器管理：/opsapi/servers 增 / 删 / 改 / 查。
+
+依据：
+- docs/垂直Agent数据库-SQLite模式.md §表结构（servers 字段：name / host / port 默认 22 / ssh_user）
+- 任务卡「服务器管理 API」验收标准：租户隔离 + 删除时对 credentials 有明确处理
+
+租户口径：``tenant_id`` **只从 session 取**（``Depends(auth.current_user)``），请求体里
+带 ``tenant_id`` 一律 422（``extra="forbid"``），查询参数也不接受——跨租户的 id 与
+不存在的 id 一样回 404，不泄露「这台机器存在但不属于你」。
+
+删除口径（写进 README「服务器管理」一节）：
+- 有凭证（credentials）→ 默认 **409 拒绝**，响应里给出条数；``?cascade=true`` 才在同一
+  事务里先删凭证再删服务器；
+- 有任务（tasks）→ **一律 409**（任务是历史记录，不级联、不删）；
+- 审计日志（audit_logs）不在此列：append-only，``server_id`` 作为历史引用保留。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from typing import Iterator
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .. import auth, servers
+from ..servers import DEFAULT_PORT
+
+router = APIRouter(prefix="/servers", tags=["servers"])
+
+
+# ----------------------------------------------------------------------- 请求体
+
+
+def _clean_text(value: str, *, label: str, allow_space: bool = False) -> str:
+    text = value.strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    if not allow_space and any(char.isspace() for char in text):
+        raise ValueError(f"{label}不能包含空白字符")
+    return text
+
+
+class ServerCreate(BaseModel):
+    """新增服务器。``port`` 缺省即文档里的 22。"""
+
+    model_config = ConfigDict(extra="forbid")  # 请求体里出现 tenant_id / id 等字段直接 422
+
+    name: str = Field(..., min_length=1, max_length=128, description="显示名，例如「生产 web-01」")
+    host: str = Field(..., min_length=1, max_length=255, description="主机名或 IP")
+    port: int = Field(DEFAULT_PORT, ge=1, le=65535, description="SSH 端口，默认 22")
+    ssh_user: str = Field(..., min_length=1, max_length=64, description="SSH 登录用户")
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str) -> str:
+        return _clean_text(value, label="name", allow_space=True)
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, value: str) -> str:
+        return _clean_text(value, label="host")
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _ssh_user(cls, value: str) -> str:
+        return _clean_text(value, label="ssh_user")
+
+
+class ServerUpdate(BaseModel):
+    """局部更新：只改给出的字段，没给的保持原值。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(None, min_length=1, max_length=128)
+    host: str | None = Field(None, min_length=1, max_length=255)
+    port: int | None = Field(None, ge=1, le=65535)
+    ssh_user: str | None = Field(None, min_length=1, max_length=64)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_text(value, label="name", allow_space=True)
+
+    @field_validator("host")
+    @classmethod
+    def _host(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_text(value, label="host")
+
+    @field_validator("ssh_user")
+    @classmethod
+    def _ssh_user(cls, value: str | None) -> str | None:
+        return None if value is None else _clean_text(value, label="ssh_user")
+
+
+# ------------------------------------------------------------------ 依赖 / 连接
+
+
+def tenant_id(user: auth.SessionUser = Depends(auth.current_user)) -> int:
+    """租户隔离键：只认会话里的 tenant_id。没绑租户的账号一律 403。"""
+    if user.tenant_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="当前账号未绑定租户（tenant_id 为空），不能操作服务器；请管理员用 ops-agent create-user --tenant-id 指定租户",
+        )
+    return int(user.tenant_id)
+
+
+@contextmanager
+def _connection() -> Iterator[sqlite3.Connection]:
+    try:
+        con = servers.connect()
+    except FileNotFoundError as exc:
+        raise auth.DatabaseUnavailable(f"{exc}") from exc
+    try:
+        yield con
+    except sqlite3.IntegrityError as exc:  # 外键/唯一约束：例如会话里的 tenant 在 tenants 表里已不存在
+        raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
+    except sqlite3.OperationalError as exc:  # 没跑 init-db / 表被删
+        raise auth.DatabaseUnavailable(f"servers 表不可用：{exc}") from exc
+    finally:
+        con.close()
+
+
+def _not_found(server_id: int) -> HTTPException:
+    return HTTPException(status_code=404, detail=f"服务器不存在：id={server_id}")
+
+
+# ------------------------------------------------------------------------ 接口
+
+
+@router.get("", summary="服务器列表（仅本租户）")
+def list_servers(tenant: int = Depends(tenant_id)) -> dict[str, object]:
+    with _connection() as con:
+        items = servers.list_servers(con, tenant_id=tenant)
+    return {"servers": items, "count": len(items)}
+
+
+@router.post("", status_code=201, summary="登记服务器（port 默认 22）")
+def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+    with _connection() as con:
+        created = servers.create_server(
+            con,
+            tenant_id=tenant,
+            name=payload.name,
+            host=payload.host,
+            port=payload.port,
+            ssh_user=payload.ssh_user,
+        )
+    return {"server": created}
+
+
+@router.get("/{server_id}", summary="服务器详情（仅本租户，跨租户 404）")
+def get_server(server_id: int, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+    with _connection() as con:
+        server = servers.get_server(con, tenant_id=tenant, server_id=server_id)
+    if server is None:
+        raise _not_found(server_id)
+    return {"server": server}
+
+
+@router.patch("/{server_id}", summary="修改服务器（局部更新，仅本租户）")
+def update_server(
+    server_id: int,
+    payload: ServerUpdate,
+    tenant: int = Depends(tenant_id),
+) -> dict[str, object]:
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        raise HTTPException(status_code=400, detail="请求体为空：至少给出 name / host / port / ssh_user 之一")
+    if any(value is None for value in changes.values()):
+        raise HTTPException(status_code=400, detail="字段不能为 null：不想改就不要传这个字段")
+    with _connection() as con:
+        try:
+            updated = servers.update_server(con, tenant_id=tenant, server_id=server_id, changes=changes)
+        except servers.ServerNotFound:
+            raise _not_found(server_id) from None
+    return {"server": updated}
+
+
+@router.delete(
+    "/{server_id}",
+    summary="删除服务器（有凭证默认 409，cascade=true 才连凭证一起删）",
+)
+def delete_server(
+    server_id: int,
+    cascade: bool = Query(
+        False,
+        description="true = 连关联的 credentials 一起删；false（默认）= 有凭证就 409 拒绝",
+    ),
+    tenant: int = Depends(tenant_id),
+) -> dict[str, object]:
+    with _connection() as con:
+        try:
+            result = servers.delete_server(
+                con,
+                tenant_id=tenant,
+                server_id=server_id,
+                cascade_credentials=cascade,
+            )
+        except servers.ServerNotFound:
+            raise _not_found(server_id) from None
+        except servers.ServerDeleteBlocked as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(exc),
+                    "credentials": exc.credentials,
+                    "tasks": exc.tasks,
+                    "cascade": cascade,
+                },
+            ) from None
+    return {"deleted": True, **result}

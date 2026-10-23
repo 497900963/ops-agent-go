@@ -9,8 +9,11 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from .. import __version__
+from .audit_logs import router as audit_logs_router
 from .auth import router as auth_router
 from .kb import router as kb_router
+from .overview import router as overview_router
+from .servers import router as servers_router
 from .tasks import router as tasks_router
 
 router = APIRouter(prefix="/opsapi")
@@ -25,8 +28,18 @@ async def health() -> dict[str, str]:
 # 登录 / 登出 / 当前用户（账号由管理员建，没有注册/OAuth 接口）
 router.include_router(auth_router)
 
+# 审计日志：只读列表（页面「审计日志」的数据源；append-only 的写入侧不在这里）
+router.include_router(audit_logs_router)
+
+# 服务器管理：增 / 删 / 改 / 查（租户隔离 + 删除时的凭证处理）
+router.include_router(servers_router)
+
+# 总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（页面「总览」的数据源）
+router.include_router(overview_router)
+
 # 智能排查：任务 + 执行时间线（SSE）+ 危险操作审批 + 排查报告（页面「智能排查」的数据源）
 router.include_router(tasks_router)
 
 # 知识库：向量检索（top-k chunk + 来源，按会话的 tenant_id 过滤）
 router.include_router(kb_router)
+

@@ -11,6 +11,7 @@ kb_chunks 是 sqlite-vec 的 vec0 虚拟表，列名/维度逐字照文档；它
 
 from __future__ import annotations
 
+import re
 import sqlite3
 import subprocess
 import sys
@@ -187,6 +188,59 @@ def test_init_db_creates_parent_dirs(tmp_path: Path):
     nested = tmp_path / "a" / "b" / "ops-agent.db"
     assert db.init_db(nested) == nested
     assert nested.is_file()
+
+
+# ---------- 租户索引（隔离靠应用层 WHERE，索引让 WHERE 走得到）----------
+
+#: 文档 §表结构 里带 ``tenant_id`` 的表都必须有租户索引：
+#: 所有业务查询按 tenant_id 过滤，缺了索引就是每个请求一次全表扫（SQLite 单文件，扛不住）。
+EXPECTED_TENANT_INDEXES: dict[str, tuple[str, ...]] = {
+    "idx_servers_tenant": ("tenant_id",),
+    "idx_credentials_tenant_server": ("tenant_id", "server_id"),
+    "idx_tasks_tenant": ("tenant_id",),
+    "idx_tasks_server": ("server_id",),
+    "idx_task_steps_task": ("task_id", "seq"),
+    "idx_audit_logs_tenant_created": ("tenant_id", "created_at"),
+}
+
+#: 随包分发的参考 DDL；init_db 实际执行的是 db.SCHEMA_SQL，两份不能漂移。
+SCHEMA_SQL_REF = Path(__file__).resolve().parent.parent / "ops_agent" / "schema.sql"
+
+
+@pytest.mark.parametrize("index_name,columns", sorted(EXPECTED_TENANT_INDEXES.items()))
+def test_tenant_indexes_exist(fresh_db: Path, index_name: str, columns: tuple[str, ...]):
+    """每张多租户表的租户索引都真建出来了（按列名核对，避免只建名不建列）。"""
+    con = _connect(fresh_db)
+    try:
+        row = con.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?", (index_name,)
+        ).fetchone()
+        assert row is not None, f"init-db 没建索引 {index_name}"
+        actual = tuple(
+            r["name"]
+            for r in con.execute(f"PRAGMA index_info({index_name!r})")
+            if r["name"]
+        )
+    finally:
+        con.close()
+    assert actual == columns, f"{index_name} 的列是 {actual}，期望 {columns}"
+
+
+def test_reference_schema_keeps_the_same_index_set(fresh_db: Path):
+    """参考 DDL（schema.sql）里声明的索引，init-db 必须都建出来——两份不能漂移。"""
+    declared = set(re.findall(r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)", SCHEMA_SQL_REF.read_text(encoding="utf-8")))
+    assert declared, "schema.sql 里没有索引定义，漂移检查形同虚设"
+    con = _connect(fresh_db)
+    try:
+        actual = {
+            row["name"]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+            )
+        }
+    finally:
+        con.close()
+    assert declared <= actual, f"schema.sql 声明了但 init-db 没建：{sorted(declared - actual)}"
 
 
 def test_default_path_agrees_with_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

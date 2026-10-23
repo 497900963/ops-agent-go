@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS audit_logs(
     user_id INTEGER, server_id INTEGER,
     command TEXT, result TEXT, created_at TEXT);
 
+-- 租户隔离在应用层 WHERE（docs/垂直Agent数据库-SQLite模式.md），每条业务查询都带
+-- tenant_id，所以每张多租户表都要有租户索引，否则每个请求都是全表扫：
+-- servers / tasks 按租户过滤，tasks / credentials 再叠 server_id，
+-- 索引定义与 schema.sql 参考文件保持一份口径（tests/test_db.py 有漂移检查）。
+CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
+CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created
+    ON audit_logs(tenant_id, created_at);
+
 -- 筛选走 (server_id, created_at)，不加列、只加索引。
 CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time
     ON audit_logs(server_id, created_at);

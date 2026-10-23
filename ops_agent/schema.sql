@@ -77,7 +77,10 @@ CREATE TABLE IF NOT EXISTS audit_logs(
 -- DDL 只有一份，在 ops_agent/kb.py 的 KB_SCHEMA_SQL，由 `ops-agent init-db` 一并创建。
 
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
 CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, seq);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created ON audit_logs(tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time ON audit_logs(server_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at);

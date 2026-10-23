@@ -614,7 +614,12 @@ def load_task(con: sqlite3.Connection, task_id: int, *, tenant_id: int) -> dict[
 
 
 def load_steps(con: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
-    """按 seq 顺序取全部执行步骤（时间线的数据源）。"""
+    """按 seq 顺序取全部执行步骤（时间线的数据源）。
+
+    ``task_steps`` 按文档没有 ``tenant_id`` 列（只有 ``task_id``），所以隔离靠 ``task_id``
+    间接成立：本模块里每一处调用都发生在 :func:`load_task` 用 ``tenant_id`` 校验过之后
+    （任务本身带租户），跨租户的 ``task_id`` 在这里到不了。
+    """
     rows = con.execute(
         "SELECT id, task_id, seq, action, command, output, created_at "
         "FROM task_steps WHERE task_id = ? ORDER BY seq, id",
@@ -650,14 +655,18 @@ def has_exception_note(text: str | None) -> bool:
     return bool(text) and EXCEPTION_MARKER in text
 
 
-def _set_status(con: sqlite3.Connection, task_id: int, status: str, *, finished: bool = False) -> None:
+def _set_status(con: sqlite3.Connection, task_id: int, status: str, *, tenant_id: int, finished: bool = False) -> None:
+    """改任务状态；``WHERE`` 带租户条件，跨租户的 task_id 一行都改不动。"""
     if finished:
         con.execute(
-            "UPDATE tasks SET status = ?, finished_at = ? WHERE id = ?",
-            (status, _now(), int(task_id)),
+            "UPDATE tasks SET status = ?, finished_at = ? WHERE id = ? AND tenant_id = ?",
+            (status, _now(), int(task_id), int(tenant_id)),
         )
     else:
-        con.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, int(task_id)))
+        con.execute(
+            "UPDATE tasks SET status = ? WHERE id = ? AND tenant_id = ?",
+            (status, int(task_id), int(tenant_id)),
+        )
 
 
 def _audit(con: sqlite3.Connection, *, tenant_id: int, user_id: int | None, server_id: int | None, command: str, result: str) -> None:
@@ -748,7 +757,7 @@ def start_investigation(
                     "状态：等待客户审批（未批准不执行）"
                 ),
             )
-            _set_status(con, task_id, TASK_PENDING_APPROVAL)
+            _set_status(con, task_id, TASK_PENDING_APPROVAL, tenant_id=tenant_id)
             con.commit()
             return
 
@@ -762,7 +771,7 @@ def start_investigation(
                 command=None,
                 output=f"[说明] 排查过程中出现异常：{type(exc).__name__}: {exc}",
             )
-            _set_status(con, task_id, TASK_FAILED, finished=True)
+            _set_status(con, task_id, TASK_FAILED, tenant_id=tenant_id, finished=True)
             con.commit()
         except sqlite3.Error:
             pass
@@ -897,7 +906,7 @@ def _finish(
         command=None,
         output=f"{report['headline']}\n（完整报告已生成，见下方「排查报告」）",
     )
-    _set_status(con, task_id, status, finished=True)
+    _set_status(con, task_id, status, tenant_id=tenant_id, finished=True)
     con.commit()
 
 

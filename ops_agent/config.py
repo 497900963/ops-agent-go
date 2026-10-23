@@ -53,6 +53,25 @@ def static_dir() -> Path:
     return Path(override).expanduser() if override else DEFAULT_STATIC_DIR
 
 
+def metrics_path() -> Path:
+    """采集快照文件：默认 ~/.ops-agent/metrics.json，可用 OPS_AGENT_METRICS 覆盖。
+
+    指标不进 db（文档只有 7 张表、servers 无指标列），采集结果落这个单文件。
+    """
+    override = os.environ.get("OPS_AGENT_METRICS")
+    if override:
+        return Path(override).expanduser()
+    return data_dir() / "metrics.json"
+
+
+def metrics_stale_seconds() -> int:
+    """指标多久算过期（页面打「数据已过期」标记）：默认 300 秒。"""
+    try:
+        return max(30, int(os.environ.get("OPS_AGENT_METRICS_STALE_SECONDS", "300")))
+    except ValueError:
+        return 300
+
+
 def default_host() -> str:
     return os.environ.get("OPS_AGENT_HOST", "127.0.0.1")
 

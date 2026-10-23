@@ -73,6 +73,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="从 stdin 读一行密码（脚本/CI 用）；默认交互式输入两次确认。密码不接受命令行参数，避免进 ps/history",
     )
 
+    collect_cmd = sub.add_parser(
+        "collect",
+        help="采集一次服务器指标（CPU/内存/磁盘 + 在线状态），刷新总览页数据",
+    )
+    collect_cmd.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    collect_cmd.add_argument(
+        "--tenant-id",
+        type=int,
+        default=None,
+        help="只采集该租户的服务器（默认全租户；多租户实例上建议带上，避免把别家机器的指标写进快照）",
+    )
+    collect_cmd.add_argument(
+        "--timeout",
+        type=float,
+        default=6.0,
+        help="单台 SSH 连接超时秒数（默认 6）",
+    )
+
     kb_ingest = sub.add_parser(
         "kb-ingest",
         help="知识库入库：把 SOP/脚本/脱敏案例目录切块、向量化后写 kb_chunks（source 可溯源）",
@@ -121,6 +143,69 @@ def build_parser() -> argparse.ArgumentParser:
     )
     kb_search.add_argument("--model", default=None, help="embedding 模型（须与入库时一致，768 维）")
     kb_search.add_argument("--json", action="store_true", help="输出 JSON（脚本/管道用）")
+
+    init_age = sub.add_parser(
+        "init-age-key",
+        help="生成凭证加密用的 age 密钥（私钥落 0600 文件，不进 db；已存在则不覆盖）",
+    )
+    init_age.add_argument(
+        "--identity",
+        default=None,
+        help=f"身份文件路径（默认 {age_identity_path()}，也可用 OPS_AGENT_AGE_IDENTITY 覆盖）",
+    )
+    init_age.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="覆盖已有密钥（危险：库里用旧密钥加密的凭证将永久解不开）",
+    )
+
+    credential_set = sub.add_parser(
+        "credential-set",
+        help="录入/轮换服务器凭证：age 加密后写 credentials.encrypted_blob，库里只有密文",
+    )
+    credential_set.add_argument("--tenant-id", type=int, required=True, help="租户 id（多租户隔离键）")
+    credential_set.add_argument("--server-id", type=int, required=True, help="服务器 id（servers 表）")
+    credential_set.add_argument(
+        "--kind",
+        choices=("ssh_key", "password"),
+        default="ssh_key",
+        help="凭证类型：ssh_key（默认，私钥）/ password",
+    )
+    credential_set.add_argument("--key-file", default=None, help="ssh_key：私钥文件路径（如 ~/.ssh/id_ed25519）")
+    credential_set.add_argument(
+        "--key-stdin",
+        action="store_true",
+        help="ssh_key：从 stdin 读私钥（不落 shell history）",
+    )
+    credential_set.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="password：从 stdin 读一行密码（不接受命令行参数，避免进 ps/history）",
+    )
+    credential_set.add_argument(
+        "--identity",
+        default=None,
+        help=f"age 身份文件（默认 {age_identity_path()}）",
+    )
+    credential_set.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+
+    credential_test = sub.add_parser(
+        "credential-test",
+        help="联调：解密凭证并用它真连一次 SSH（不落盘、不打印明文）",
+    )
+    credential_test.add_argument("--tenant-id", type=int, required=True, help="租户 id")
+    credential_test.add_argument("--server-id", type=int, required=True, help="服务器 id")
+    credential_test.add_argument("--timeout", type=float, default=6.0, help="SSH 连接超时秒数（默认 6）")
+    credential_test.add_argument("--identity", default=None, help=f"age 身份文件（默认 {age_identity_path()}）")
+    credential_test.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
     return parser
 
 
@@ -221,6 +306,58 @@ def create_user_command(
     print(f"[ops-agent] 数据库：{target}")
     print("[ops-agent] 密码只以 PBKDF2-HMAC-SHA256 哈希落 users.password_hash，明文不落盘")
     return 0
+
+
+def collect_command(db: str | None = None, timeout: float = 6.0, tenant_id: int | None = None) -> int:
+    """`ops-agent collect`：采集一次指标并刷新快照（总览页的数据源）。
+
+    指标不进 db（文档 7 张表里没有指标列），落 ``~/.ops-agent/metrics.json``；
+    采集失败不中断：每台服务器都会写一条带错误原因的样本，页面据此显示「采集失败」。
+
+    ``--tenant-id`` 可选：多租户实例上只采集指定租户的服务器，不把别家机器的
+    host / 指标写进本机的快照文件（默认全租户，兼容单租户部署）。
+    """
+    from . import metrics
+    from .db import connect_readonly
+
+    target = db_path(db)
+    try:
+        con = connect_readonly(target)
+    except FileNotFoundError:
+        print(f"[ops-agent] 数据库不存在：{target}（先执行 ops-agent init-db）", file=sys.stderr)
+        return 2
+    try:
+        if tenant_id is None:
+            rows = con.execute("SELECT id, name, host, port, ssh_user FROM servers ORDER BY id")
+        else:
+            rows = con.execute(
+                "SELECT id, name, host, port, ssh_user FROM servers WHERE tenant_id = ? ORDER BY id",
+                (int(tenant_id),),
+            )
+        servers = [dict(row) for row in rows]
+    finally:
+        con.close()
+
+    if not servers:
+        scope = f"tenant_id={tenant_id}" if tenant_id is not None else "servers 表"
+        print(f"[ops-agent] {scope} 里还没有服务器，无需采集（先在 /opsapi/servers 登记机器）")
+        return 0
+
+    snapshot = metrics.collect(servers, timeout=timeout)
+    path = metrics.write_snapshot(snapshot)
+    ok = sum(1 for s in snapshot["samples"].values() if s.get("ok"))
+    print(f"[ops-agent] 采集完成：{ok}/{len(servers)} 台成功  快照：{path}")
+    for server in servers:
+        sample = snapshot["samples"].get(str(server["id"]), {})
+        name = server.get("name") or server.get("host")
+        if sample.get("ok"):
+            print(
+                f"  ✓ {name:<20} CPU {sample['cpu_percent']:>5.1f}%  "
+                f"内存 {sample['memory_percent']:>5.1f}%  磁盘 {sample['disk_percent']:>5.1f}%"
+            )
+        else:
+            print(f"  ✗ {name:<20} 采集失败：{sample.get('error')}")
+    return 0 if ok else 1
 
 
 def init_age_key_command(identity: str | None = None, overwrite: bool = False) -> int:
@@ -491,6 +628,8 @@ def main(argv: list[str] | None = None) -> int:
         return init_db_command(args.db)
     if args.command == "create-user":
         return create_user_command(args.username, args.tenant_id, args.db, args.password_stdin)
+    if args.command == "collect":
+        return collect_command(args.db, args.timeout, tenant_id=args.tenant_id)
     if args.command == "kb-ingest":
         return kb_ingest_command(
             args.paths,
