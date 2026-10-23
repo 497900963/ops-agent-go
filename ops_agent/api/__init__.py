@@ -9,11 +9,16 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from .. import __version__
+from .auth import router as auth_router
 
 router = APIRouter(prefix="/opsapi")
 
 
 @router.get("/health", summary="健康检查", tags=["meta"])
 async def health() -> dict[str, str]:
-    """返回 200 即表示进程活着、路由已挂载（部署探针用）。"""
+    """返回 200 即表示进程活着、路由已挂载（部署探针用）；不要求登录。"""
     return {"status": "ok", "service": "ops-agent", "version": __version__}
+
+
+# 登录 / 登出 / 当前用户（账号由管理员建，没有注册/OAuth 接口）
+router.include_router(auth_router)

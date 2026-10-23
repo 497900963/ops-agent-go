@@ -37,10 +37,17 @@ def test_root_serves_static_index():
 
 
 def test_api_prefix_not_shadowed_by_static_mount():
-    """静态挂载在最后：/opsapi/* 仍由路由处理，未知接口是 404 JSON 而非静态页。"""
+    """静态挂载在最后：/opsapi/* 仍由路由/守卫处理，未知接口不会被静态页接管。
+
+    登录卡之后，未登录的 /opsapi/* 统一由守卫返回 401 JSON（连接口是否存在都不透露），
+    关键断言仍是：响应是 JSON 而不是前端 HTML。
+    """
     with TestClient(create_app()) as client:
         assert client.get("/opsapi/openapi.json").status_code == 200
-        assert client.get("/opsapi/does-not-exist").status_code == 404
+        resp = client.get("/opsapi/does-not-exist")
+        assert resp.status_code == 401
+        assert resp.json()["detail"]
+        assert "text/html" not in resp.headers["content-type"]
 
 
 def test_static_files_ship_inside_package():

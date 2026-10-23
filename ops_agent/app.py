@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .api import router as api_router
+from .auth import install_auth
 from .config import static_dir
 
 # Next.js static export 的产物目录（随包分发，装完即用，无需 Node 常驻）
@@ -23,6 +24,9 @@ def create_app() -> FastAPI:
         redoc_url=None,
         openapi_url="/opsapi/openapi.json",
     )
+
+    # 全局登录守卫：/opsapi/* 除 health / login / 接口文档外，没有有效 session cookie 一律 401
+    install_auth(app)
 
     app.include_router(api_router)
 
