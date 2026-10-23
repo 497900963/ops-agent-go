@@ -232,3 +232,38 @@ def test_cli_verify_reports_append_only_ok(tmp_path):
     assert "append-only: OK" in done.stdout
     assert "update: blocked" in done.stdout
     assert "delete: blocked" in done.stdout
+
+
+def test_cli_export_refuses_missing_db_and_creates_no_file(tmp_path):
+    """打错库路径时必须报错：sqlite3.connect 会顺手建空库，静默导出空文件比报错更糟。"""
+    missing = tmp_path / "typo" / "ops-agent.db"
+    out_file = tmp_path / "audit.csv"
+
+    done = _run("--db", str(missing), "export", "--tenant-id", "1", "--format", "csv", "--out", str(out_file))
+
+    assert done.returncode == 2
+    assert "数据库不存在" in done.stderr
+    assert not missing.exists()
+    assert not out_file.exists()
+
+
+def test_cli_list_refuses_missing_db(tmp_path):
+    missing = tmp_path / "nope.db"
+    done = _run("--db", str(missing), "list", "--tenant-id", "1")
+    assert done.returncode == 2
+    assert "数据库不存在" in done.stderr
+    assert not missing.exists()
+
+
+def test_cli_record_unknown_tenant_reports_hint(tmp_path):
+    """外键拦住"给不存在的租户记账"，报错要能看懂。"""
+    path = db.init_db(tmp_path / "ops-agent.db")  # tenants 表是空的
+    done = _run(
+        "--db", str(path), "record",
+        "--tenant-id", "999", "--command", "uptime", "--result", "ok",
+    )
+    assert done.returncode == 2
+    assert "FOREIGN KEY" in done.stderr
+    assert "999" in done.stderr
+
+    assert audit.list_logs(audit.connect(str(path)), tenant_id=999) == []

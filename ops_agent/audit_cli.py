@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -53,19 +54,34 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+
+    # 读/自检命令必须先有库：sqlite3.connect 会顺手建空库，否则打错路径的 export
+    # 会"成功"导出一个空文件（verify 也会在一个刚建的空库上通过）——这比报错更糟。
+    if args.cmd in ("list", "export", "verify") and not Path(args.db).exists():
+        print(f"[audit] 数据库不存在：{args.db}（先执行 ops-agent init-db）", file=sys.stderr)
+        return 2
+
     conn = audit.connect(args.db)
     try:
         audit.ensure_schema(conn)
 
         if args.cmd == "record":
-            row_id = audit.record(
-                conn,
-                tenant_id=args.tenant_id,
-                user_id=args.user_id,
-                server_id=args.server_id,
-                command=args.command,
-                result=args.result,
-            )
+            try:
+                row_id = audit.record(
+                    conn,
+                    tenant_id=args.tenant_id,
+                    user_id=args.user_id,
+                    server_id=args.server_id,
+                    command=args.command,
+                    result=args.result,
+                )
+            except sqlite3.IntegrityError as exc:
+                detail = str(exc)
+                hint = ""
+                if "FOREIGN KEY" in detail:
+                    hint = f"（tenant_id={args.tenant_id} 在 tenants 表里不存在，先建租户）"
+                print(f"[audit] 追加失败：{detail}{hint}", file=sys.stderr)
+                return 2
             print(row_id)
             return 0
 
