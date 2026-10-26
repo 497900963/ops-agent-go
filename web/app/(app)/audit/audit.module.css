@@ -1,6 +1,7 @@
 /*
- * 审计日志页专用样式（CSS Module：只作用于本页，不动全局 globals.css）。
- * 通用 token / 组件类（.card .input .btn .table-wrap table.data .empty）来自 globals.css。
+ * 审计日志页专用样式（CSS Module：只作用于本页，通用 token 与组件类来自 globals.css）。
+ * 这里只加「筛选网格 + 表格内的服务器/命令/结果列 + 错误条 + 分页」。
+ * 表格本体（.table-wrap / table.audit-table）在 globals.css。
  */
 
 .filters {
@@ -17,56 +18,49 @@
   padding-bottom: 1px;
 }
 
-.hint {
-  margin-top: 12px;
-  color: var(--text-mute);
-  font-size: 11.5px;
-}
-
 .alert {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   margin-top: 16px;
-  padding: 10px 14px;
-  border: 1px solid rgba(248, 81, 73, 0.4);
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 12.5px;
+  padding: 10px 13px;
+  border: 1px solid rgba(251, 113, 133, 0.24);
+  border-radius: 11px;
+  background: var(--red-soft);
+  color: #ffb8c2;
+  font-size: 12px;
 }
 
-.listHead {
+.alert > span {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 22px 0 10px;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
 }
 
-.listTitle {
-  font-size: 14px;
-  font-weight: 620;
-  letter-spacing: 0.2px;
+.alert > span > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--red);
 }
 
-.listMeta {
-  color: var(--text-mute);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
+.alertText {
+  min-width: 0;
+  word-break: break-word;
 }
 
 .serverName {
   display: block;
   white-space: nowrap;
+  color: var(--text-soft);
 }
 
 .host {
   display: block;
-  color: var(--text-mute);
+  color: var(--faint);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 10.5px;
 }
 
 .command {
@@ -74,7 +68,8 @@
   max-width: 32ch;
   color: #cbd8e6;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 11.5px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -87,16 +82,12 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   max-width: 44ch;
-  color: var(--text-dim);
+  color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 11.5px;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.empty {
-  padding: 26px 0;
-  text-align: center;
 }
 
 .pager {
@@ -104,12 +95,17 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 12px;
+  margin-top: 13px;
+  flex-wrap: wrap;
 }
 
 .pagerButtons {
   display: flex;
   gap: 8px;
+}
+
+.prevIcon {
+  transform: rotate(180deg);
 }
 
 @media (max-width: 860px) {

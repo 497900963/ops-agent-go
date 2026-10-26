@@ -23,6 +23,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch } from "@/lib/api";
+import { Icon } from "@/components/Icon";
 
 import styles from "./diagnose.module.css";
 
@@ -354,12 +355,9 @@ export default function DiagnoseView() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">智能排查</h1>
-          <p className="page-sub">说现象，agent 动手排查；危险操作先问你。</p>
-        </div>
-        <div className="page-actions">
+      <div className="page-intro">
+        <p>说现象，agent 动手排查；危险操作先问你。时间线按 seq 回放，审批只回传你的决定。</p>
+        <div className="intro-actions">
           <span className={`badge ${liveTone}`}>{liveText}</span>
         </div>
       </div>
@@ -477,7 +475,8 @@ export default function DiagnoseView() {
                         {step.status === "pending_approval" && task.pending_approval ? (
                           <div className="approval">
                             <div className="approval-head">
-                              <span aria-hidden="true">⚠</span> 需要你确认才会执行
+                              <Icon name="alert" size={16} />
+                              <span>需要你确认才会执行</span>
                             </div>
                             <pre className="cmd">{task.pending_approval.command}</pre>
                             <p className="approval-why">风险：{task.pending_approval.risk || step.risk || "—"}</p>

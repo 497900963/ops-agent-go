@@ -7,14 +7,16 @@
  * audit_logs 里的失败记录）。页面**不做业务判断**——状态文案（在线/负载偏高/离线/
  * 未采集）、告警标题与级别、空状态提示全部来自接口，前端只负责上色和排版。
  *
- * 「不是白屏」的四种状态（本卡验收标准第 3 条）：
+ * 「不是白屏」的四种状态（看板卡验收标准第 3 条）：
  * 1. 加载中 → 骨架卡片；
  * 2. 接口失败 → 红色横幅 + 重试按钮 + 原因文案，各区块给占位说明
- *    （不显示「还没有纳管任何机器」这种与错误矛盾的文案；401 则跳登录页）；
+ *   （不显示「还没有纳管任何机器」这种与错误矛盾的文案；401 则跳登录页）；
  * 3. 没有机器 → 空状态 + 下一步操作（登记服务器 / 采集指标）；
  * 4. 采集失败 → 顶部提示 + 每台机器卡片上的失败原因。
  *
  * 自动刷新 60 秒一次：客户开着页面就能看到机器状态变化，不用手点。
+ * 视觉沿用上游 7442c5a 控制台：stat 卡（icon + 数字 + 标签）、panel + panel-head、
+ * 左侧色条扫一眼分状态。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -22,6 +24,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch } from "@/lib/api";
+import { Icon } from "@/components/Icon";
 
 import styles from "./overview.module.css";
 
@@ -167,6 +170,38 @@ function Meter({ label, value }: { label: string; value: number | null }) {
   );
 }
 
+function StatCard({
+  icon,
+  tone,
+  label,
+  value,
+  muted,
+  note,
+  hint,
+}: {
+  icon: "server" | "check" | "alert" | "clock";
+  tone: "cyan" | "green" | "amber" | "violet";
+  label: string;
+  value: string;
+  muted: boolean;
+  note: string;
+  hint: string;
+}) {
+  return (
+    <article className={`stat tone-${tone}`}>
+      <div className="stat-top">
+        <span className="stat-icon">
+          <Icon name={icon} size={18} />
+        </span>
+        <span className="stat-note">{note}</span>
+      </div>
+      <strong className={`stat-value ${muted ? "is-muted" : ""}`}>{value}</strong>
+      <span className="stat-label">{label}</span>
+      <span className="stat-hint">{hint}</span>
+    </article>
+  );
+}
+
 function ServerTile({ server }: { server: ServerCard }) {
   const tone = STATUS_STYLE[server.status] ?? { badge: "badge", tile: "" };
   return (
@@ -217,10 +252,11 @@ function ServerTile({ server }: { server: ServerCard }) {
 }
 
 function AlertRow({ alert }: { alert: Alert }) {
+  const critical = alert.level === "critical";
   return (
-    <li className={`${styles.alertRow} ${alert.level === "critical" ? styles.alertCritical : styles.alertWarning}`}>
-      <span className={alert.level === "critical" ? "badge badge-danger" : "badge badge-warn"}>
-        {alert.level === "critical" ? "严重" : "警告"}
+    <li className={`${styles.alertRow} ${critical ? styles.alertCritical : styles.alertWarning}`}>
+      <span className={critical ? "badge badge-danger" : "badge badge-warn"}>
+        {critical ? "严重" : "警告"}
       </span>
       <div className={styles.alertBody}>
         <p className={styles.alertTitle}>
@@ -252,8 +288,11 @@ function Skeleton() {
 
 function ReadFailed({ section }: { section: string }) {
   return (
-    <div className={`card ${styles.emptyCard}`}>
-      <p className="empty-title">「{section}」暂时读不到</p>
+    <div className="empty">
+      <span className="empty-icon">
+        <Icon name="alert" size={22} />
+      </span>
+      <h4 className="empty-title">「{section}」暂时读不到</h4>
       <p className="empty-desc">原因见上方提示；点「重试」再拉一次，不会白屏。</p>
     </div>
   );
@@ -309,28 +348,32 @@ export default function OverviewView() {
   const empty = data?.data_status === "empty";
   const firstLoad = loading && !hasData;
 
+  const collectorBadge = data
+    ? data.collector.status === "corrupt" ? (
+        <span className="badge badge-danger" title={data.collector.path ?? undefined}>
+          指标快照读取失败
+        </span>
+      ) : data.collector.updated_at ? (
+        <span className="badge badge-ok" title={data.collector.path ?? undefined}>
+          <span className="mini-dot is-good" aria-hidden="true" />
+          指标采集于 {formatRelative(data.collector.updated_at)}
+        </span>
+      ) : (
+        <span className="badge badge-warn">尚未采集指标</span>
+      )
+    : null;
+
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">总览</h1>
-          <p className="page-sub">机器都好着，一眼看完。</p>
-        </div>
-        <div className="page-actions">
-          {data ? (
-            data.collector.status === "corrupt" ? (
-              <span className="badge badge-danger" title={data.collector.path ?? undefined}>
-                指标快照读取失败
-              </span>
-            ) : data.collector.updated_at ? (
-              <span className="badge" title={data.collector.path ?? undefined}>
-                指标采集于 {formatRelative(data.collector.updated_at)}
-              </span>
-            ) : (
-              <span className="badge badge-warn">尚未采集指标</span>
-            )
-          ) : null}
-          <button className="btn btn-sm" type="button" onClick={() => void load()} disabled={loading}>
+      <div className="page-intro">
+        <p>
+          机器都好着，一眼看完。数据来自 <code>GET /opsapi/overview</code>，每 60 秒自动刷新；
+          状态文案与告警全部由后端给出。
+        </p>
+        <div className="intro-actions">
+          {collectorBadge}
+          <button className="ghost-button compact" type="button" onClick={() => void load()} disabled={loading}>
+            <Icon name="refresh" size={14} />
             {loading ? "刷新中…" : "刷新"}
           </button>
         </div>
@@ -342,65 +385,67 @@ export default function OverviewView() {
             <strong>读取总览失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className={styles.errorDetail}>{error.message}</p>
           </div>
-          <button className="btn btn-sm" type="button" onClick={() => void load()} disabled={loading}>
+          <button className="ghost-button compact" type="button" onClick={() => void load()} disabled={loading}>
             重试
           </button>
         </div>
       ) : null}
 
       <div className="grid grid-stats">
-        <div className="card stat">
-          <div className="stat-label">服务器</div>
-          <div className={`stat-value ${hasData ? "" : "is-muted"}`}>
-            {hasData ? summary?.servers_total ?? 0 : "—"}
-          </div>
-          <div className="stat-hint">
-            {failed
+        <StatCard
+          icon="server"
+          tone="cyan"
+          label="服务器"
+          value={hasData ? String(summary?.servers_total ?? 0) : "—"}
+          muted={!hasData}
+          note="纳管中"
+          hint={
+            failed
               ? "读取失败"
               : summary && summary.degraded > 0
                 ? `${summary.degraded} 台负载偏高`
-                : "纳管中的机器"}
-          </div>
-        </div>
-        <div className="card stat">
-          <div className="stat-label">在线</div>
-          <div className={`stat-value ${hasData ? "" : "is-muted"}`}>
-            {hasData ? summary?.online ?? 0 : "—"}
-          </div>
-          <div className="stat-hint">
-            {failed
+                : "纳管中的机器"
+          }
+        />
+        <StatCard
+          icon="check"
+          tone="green"
+          label="在线"
+          value={hasData ? String(summary?.online ?? 0) : "—"}
+          muted={!hasData}
+          note="最近采集"
+          hint={
+            failed
               ? "读取失败"
               : summary && summary.offline > 0
                 ? `${summary.offline} 台离线`
-                : "最近一次采集结果"}
-          </div>
-        </div>
-        <div className="card stat">
-          <div className="stat-label">待处理告警</div>
-          <div
-            className={`stat-value ${hasData ? "" : "is-muted"} ${
-              hasData && summary && summary.alerts > 0 ? styles.statAlert : ""
-            }`}
-          >
-            {hasData ? summary?.alerts ?? 0 : "—"}
-          </div>
-          <div className="stat-hint">
-            {failed
+                : "最近一次采集结果"
+          }
+        />
+        <StatCard
+          icon="alert"
+          tone="amber"
+          label="待处理告警"
+          value={hasData ? String(summary?.alerts ?? 0) : "—"}
+          muted={!hasData}
+          note="需要处理"
+          hint={
+            failed
               ? "读取失败"
               : summary && summary.critical > 0
                 ? `${summary.critical} 条严重 · ${summary.warning} 条警告`
-                : "需要人看一眼的事"}
-          </div>
-        </div>
-        <div className="card stat">
-          <div className="stat-label">未采集</div>
-          <div className={`stat-value ${hasData ? "" : "is-muted"}`}>
-            {hasData ? summary?.unknown ?? 0 : "—"}
-          </div>
-          <div className="stat-hint">
-            {failed ? "读取失败" : "执行 ops-agent collect"}
-          </div>
-        </div>
+                : "主机失联与命令失败"
+          }
+        />
+        <StatCard
+          icon="clock"
+          tone="violet"
+          label="未采集"
+          value={hasData ? String(summary?.unknown ?? 0) : "—"}
+          muted={!hasData}
+          note="待采集"
+          hint={failed ? "读取失败" : "执行 ops-agent collect"}
+        />
       </div>
 
       {data && data.warnings.length > 0 ? (
@@ -414,77 +459,95 @@ export default function OverviewView() {
         </div>
       ) : null}
 
-      <section className="section" aria-label="服务器">
-        <div className="section-head">
-          <h2 className="section-title">服务器</h2>
-          <span className="section-note">
-            在线状态 · CPU / 内存 / 磁盘
-            {data?.generated_at ? ` · 更新于 ${formatRelative(data.generated_at)}` : ""}
-          </span>
-        </div>
+      <div className="page-stack" style={{ marginTop: 16 }}>
+        <section className="panel" aria-label="服务器">
+          <div className="panel-head">
+            <div>
+              <h3>服务器</h3>
+              <p>
+                在线状态 · CPU / 内存 / 磁盘
+                {data?.generated_at ? ` · 更新于 ${formatRelative(data.generated_at)}` : ""}
+              </p>
+            </div>
+            <span className="mini-tag">{servers.length} 台</span>
+          </div>
 
-        {firstLoad ? (
-          <Skeleton />
-        ) : failed ? (
-          <ReadFailed section="服务器" />
-        ) : servers.length === 0 ? (
-          <div className={`card ${styles.emptyCard}`}>
-            <span className="badge">尚未接入服务器</span>
-            <p className="empty-title">还没有纳管任何机器</p>
-            <p className="empty-desc">
-              用 <code>POST /opsapi/servers</code> 登记机器（name / host / port / ssh_user），
-              再执行 <code>ops-agent collect</code> 采集一次指标，卡片就会出现在这里。
+          {firstLoad ? (
+            <Skeleton />
+          ) : failed ? (
+            <ReadFailed section="服务器" />
+          ) : servers.length === 0 ? (
+            <div className="empty">
+              <span className="empty-icon">
+                <Icon name="server" size={22} />
+              </span>
+              <h4 className="empty-title">还没有纳管任何机器</h4>
+              <p className="empty-desc">
+                用 <code>POST /opsapi/servers</code> 登记机器（name / host / port / ssh_user），
+                再执行 <code>ops-agent collect</code> 采集一次指标，卡片就会出现在这里。
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cards">
+              {servers.map((server) => (
+                <ServerTile key={server.id} server={server} />
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel" aria-label="待处理告警">
+          <div className="panel-head">
+            <div>
+              <h3>待处理告警</h3>
+              <p>
+                {summary && summary.alerts > 0
+                  ? `严重 ${summary.critical} · 警告 ${summary.warning}`
+                  : "主机失联与命令失败都会出现在这里"}
+              </p>
+            </div>
+            <span className="mini-tag">
+              {empty ? "尚无机器" : failed ? "读取失败" : `${alerts.length} 条`}
+            </span>
+          </div>
+
+          {firstLoad ? (
+            <div className="empty" aria-busy="true">
+              <span className="empty-icon">
+                <Icon name="clock" size={22} />
+              </span>
+              <h4 className="empty-title">正在读取告警…</h4>
+            </div>
+          ) : failed ? (
+            <ReadFailed section="待处理告警" />
+          ) : alerts.length === 0 ? (
+            <div className="empty">
+              <span className="empty-icon">
+                <Icon name="check" size={22} />
+              </span>
+              <h4 className="empty-title">{empty ? "还没有机器，自然没有告警" : "暂无待处理告警"}</h4>
+              <p className="empty-desc">
+                {empty
+                  ? "登记服务器并采集一次指标后，失联与命令失败会在这里列出来。"
+                  : "所有机器最近一次采集都正常；命令执行失败也会在这里出现。"}
+                {summary && summary.unknown > 0 ? "（部分机器还没有采集数据，状态未知。）" : ""}
+              </p>
+            </div>
+          ) : (
+            <ul className={styles.alertList}>
+              {alerts.map((alert) => (
+                <AlertRow key={alert.id} alert={alert} />
+              ))}
+            </ul>
+          )}
+
+          {alerts.length > 0 ? (
+            <p className={styles.footLink}>
+              命令类告警来自 <Link href="/audit/">审计日志</Link>（只读，append-only）。
             </p>
-          </div>
-        ) : (
-          <div className="grid grid-cards">
-            {servers.map((server) => (
-              <ServerTile key={server.id} server={server} />
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="section" aria-label="待处理告警">
-        <div className="section-head">
-          <h2 className="section-title">待处理告警</h2>
-          <span className="section-note">
-            {summary && summary.alerts > 0
-              ? `严重 ${summary.critical} · 警告 ${summary.warning}`
-              : "主机失联与命令失败都会出现在这里"}
-          </span>
-        </div>
-
-        {firstLoad ? (
-          <div className={`card ${styles.emptyCard}`} aria-busy="true">
-            <p className="empty-title">正在读取告警…</p>
-          </div>
-        ) : failed ? (
-          <ReadFailed section="待处理告警" />
-        ) : alerts.length === 0 ? (
-          <div className={`card ${styles.emptyCard}`}>
-            <p className="empty-title">{empty ? "还没有机器，自然没有告警" : "暂无待处理告警"}</p>
-            <p className="empty-desc">
-              {empty
-                ? "登记服务器并采集一次指标后，失联与命令失败会在这里列出来。"
-                : "所有机器最近一次采集都正常；命令执行失败也会在这里出现。"}
-              {summary && summary.unknown > 0 ? "（部分机器还没有采集数据，状态未知。）" : ""}
-            </p>
-          </div>
-        ) : (
-          <ul className={styles.alertList}>
-            {alerts.map((alert) => (
-              <AlertRow key={alert.id} alert={alert} />
-            ))}
-          </ul>
-        )}
-
-        {alerts.length > 0 ? (
-          <p className={styles.footLink}>
-            命令类告警来自 <Link href="/audit/">审计日志</Link>（只读，append-only）。
-          </p>
-        ) : null}
-      </section>
+          ) : null}
+        </section>
+      </div>
     </main>
   );
 }

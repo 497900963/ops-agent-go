@@ -1,29 +1,28 @@
 /*
- * 智能排查页专用样式（CSS Module：只作用于本页，不动全局 globals.css）。
- * 通用 token / 组件类（.card .badge .btn .timeline .tl-item .cmd .out .approval .empty）来自 globals.css；
- * 这里只加「两栏布局 + 对话框气泡 + 报告块 + 历史列表」。
+ * 智能排查页专用样式（CSS Module：只作用于本页，通用 token / 组件类来自 globals.css）。
+ * 这里只加「两栏布局 + 对话框气泡 + 时间线头 + 报告块 + 历史列表」。
+ * 时间线本体（.timeline / .tl-item / .cmd / .out / .approval）在 globals.css。
  */
 
 .layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 20px;
+  gap: 16px;
   align-items: start;
 }
 
 .main {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  gap: 16px;
 }
 
 .side {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  gap: 12px;
   position: sticky;
-  top: 20px;
+  top: calc(var(--topbar-h) + 16px);
 }
 
 /* ───────────────── 对话框（描述现象） ───────────────── */
@@ -33,19 +32,20 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   flex-wrap: wrap;
 }
 
 .composerLabel {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
 .hint {
   margin: 0;
-  color: var(--text-mute);
-  font-size: 11.5px;
+  color: var(--faint);
+  font-size: 10.5px;
   line-height: 1.6;
 }
 
@@ -54,55 +54,58 @@
   align-items: flex-end;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 10px;
+  margin-top: 12px;
   flex-wrap: wrap;
 }
 
 .serverPick {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   min-width: 220px;
   flex: 1 1 220px;
 }
 
 .composerActions {
   display: flex;
-  gap: 8px;
+  gap: 9px;
   padding-bottom: 1px;
 }
 
-/* ───────────────── 时间线顶部的对话气泡 ───────────────── */
+/* ───────────────── 时间线顶部：客户说的那句话 + agent 状态 ───────────────── */
 
 .bubbleRow {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-bottom: 16px;
+  gap: 9px;
+  margin-bottom: 18px;
 }
 
 .bubble {
   display: flex;
   gap: 10px;
   align-items: baseline;
-  padding: 10px 12px;
+  padding: 10px 13px;
   border: 1px solid var(--border);
-  border-left: 2px solid var(--accent);
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+  border-left: 2px solid var(--cyan);
+  border-radius: 11px;
+  background: var(--cyan-soft);
 }
 
 .bubbleRole {
   flex: none;
-  color: var(--accent-strong);
-  font-size: 11.5px;
-  font-weight: 600;
+  color: #8de3ff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
 }
 
 .bubbleText {
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   line-height: 1.6;
+  color: var(--text);
   word-break: break-word;
 }
 
@@ -114,38 +117,40 @@
 }
 
 .agentName {
-  color: var(--text-dim);
+  color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
 }
 
 .empty {
   border: none;
   background: transparent;
-  padding: 26px 0;
+  padding: 30px 0;
 }
 
 /* ───────────────── 报告 ───────────────── */
 
 .reportBar {
   display: flex;
-  gap: 8px;
+  gap: 9px;
   flex-wrap: wrap;
-  margin-top: 14px;
+  margin-top: 16px;
   padding-top: 14px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--hairline);
 }
 
 .reportTitle {
   margin: 0 0 4px;
-  font-size: 15px;
-  font-weight: 620;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
 }
 
 .reportMeta {
-  margin: 0 0 14px;
-  color: var(--text-mute);
-  font-size: 11.5px;
+  margin: 0 0 15px;
+  color: var(--faint);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -157,69 +162,72 @@
 }
 
 .metric {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  align-items: center;
   gap: 4px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  border-radius: 11px;
+  background: rgba(10, 16, 26, 0.6);
 }
 
 .metricLabel {
-  color: var(--text-mute);
-  font-size: 11.5px;
+  color: var(--muted);
+  font-size: 10.5px;
 }
 
 .metricValue {
-  font-size: 16px;
-  font-weight: 620;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
 }
 
-/* 指标分级圆点：分级（ok/warn/danger）由后端算好，这里只负责上色 */
+/* 指标分级圆点：分级（ok/warn/danger）由后端按阈值算好，这里只负责上色 */
 .metricDot {
   width: 9px;
   height: 9px;
+  margin-left: auto;
   border-radius: 50%;
-  background: var(--text-mute);
+  background: var(--faint);
   box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
 }
 
 .metricDotOk {
-  background: var(--ok);
-  box-shadow: 0 0 0 3px var(--ok-soft);
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
 }
 
 .metricDotWarn {
-  background: var(--warn);
-  box-shadow: 0 0 0 3px var(--warn-soft);
+  background: var(--amber);
+  box-shadow: 0 0 0 3px var(--amber-soft);
 }
 
 .metricDotDanger {
-  background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-soft);
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
 }
 
 .reportSection + .reportSection {
   margin-top: 14px;
   padding-top: 14px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--hairline);
 }
 
 .reportSectionTitle {
   margin: 0 0 6px;
-  color: var(--text-dim);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.3px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
 }
 
 .reportBody {
   margin: 0;
-  color: var(--text);
+  color: var(--text-soft);
   font-family: var(--font-sans);
-  font-size: 12.8px;
+  font-size: 12.5px;
   line-height: 1.75;
   white-space: pre-wrap;
   word-break: break-word;
@@ -233,8 +241,8 @@
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 52vh;
+  gap: 7px;
+  max-height: 56vh;
   overflow-y: auto;
 }
 
@@ -245,26 +253,29 @@
   gap: 5px;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--text);
+  border-radius: 11px;
+  background: rgba(13, 20, 32, 0.5);
+  color: var(--text-soft);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: border-color 160ms ease, background 160ms ease, color 160ms ease;
 }
 
 .historyItem:hover {
   border-color: var(--border-strong);
-  background: var(--surface-2);
+  background: rgba(20, 31, 47, 0.86);
+  color: var(--text);
 }
 
 .historyActive {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: rgba(56, 189, 248, 0.2);
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.11), rgba(56, 189, 248, 0.03));
+  color: #bdefff;
 }
 
 .historyTitle {
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.5;
   overflow: hidden;
   display: -webkit-box;
@@ -277,8 +288,8 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  color: var(--text-mute);
-  font-size: 11px;
+  color: var(--faint);
+  font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -292,12 +303,12 @@
 
 .promiseTitle {
   margin: 0;
-  color: var(--warn);
-  font-size: 12.5px;
-  font-weight: 600;
+  color: var(--amber);
+  font-size: 12px;
+  font-weight: 650;
 }
 
-/* ───────────────── 移动端：单列，历史挪到最后 ───────────────── */
+/* ───────────────── 窄屏：单列，历史挪到最后 ───────────────── */
 
 @media (max-width: 1080px) {
   .layout {

@@ -1,7 +1,6 @@
 /*
- * 总览页专用样式（CSS Module：只作用于本页，不改全局 globals.css）。
- * 通用 token 与组件类（.card .badge .btn .grid .stat .empty）来自 globals.css；
- * 这里只加「服务器卡片 + 指标条 + 告警列表」这三块。
+ * 总览页专用样式（CSS Module：只作用于本页，通用 token 与组件类来自 globals.css）。
+ * 这里只加「服务器卡片 + 指标条 + 告警列表 + 骨架」这四块。
  */
 
 /* ───────────────── 服务器卡片 ───────────────── */
@@ -9,23 +8,23 @@
 .tile {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 14px 16px 12px;
+  gap: 13px;
+  padding: 16px 17px 15px;
 }
 
 /* 卡片左侧色条：一排卡片扫一眼就能分出「负载偏高 / 离线 / 未采集」，
    不用逐个读徽标。用 inset box-shadow 而不是 border，避免挪动内边距、
    也保证「在线」的卡片和骨架卡保持同一几何。 */
 .tileDegraded {
-  box-shadow: var(--shadow), inset 3px 0 0 var(--warn);
+  box-shadow: var(--shadow-soft), inset 3px 0 0 var(--amber);
 }
 
 .tileOffline {
-  box-shadow: var(--shadow), inset 3px 0 0 var(--danger);
+  box-shadow: var(--shadow-soft), inset 3px 0 0 var(--red);
 }
 
 .tileUnknown {
-  box-shadow: var(--shadow), inset 3px 0 0 var(--border-strong);
+  box-shadow: var(--shadow-soft), inset 3px 0 0 var(--border-strong);
 }
 
 .tileHead {
@@ -41,9 +40,9 @@
 
 .tileName {
   margin: 0;
-  font-size: 14.5px;
-  font-weight: 620;
-  letter-spacing: 0.2px;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -51,10 +50,10 @@
 
 .tileHost {
   display: block;
-  margin-top: 1px;
-  color: var(--text-mute);
+  margin-top: 2px;
+  color: var(--faint);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 10.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -67,7 +66,7 @@
 
 .meter {
   display: grid;
-  gap: 4px;
+  gap: 5px;
 }
 
 .meterTop {
@@ -78,20 +77,22 @@
 }
 
 .meterLabel {
-  color: var(--text-dim);
-  font-size: 11.5px;
+  color: var(--muted);
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
 }
 
 .meterValue {
-  color: var(--text);
-  font-size: 12px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .bar {
   height: 6px;
   border-radius: 999px;
-  background: var(--surface-3);
+  background: rgba(124, 151, 184, 0.1);
   overflow: hidden;
 }
 
@@ -103,37 +104,38 @@
 }
 
 .fill_ok {
-  background: linear-gradient(90deg, rgba(63, 185, 80, 0.55), var(--ok));
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.5), var(--green));
 }
 
 .fill_warn {
-  background: linear-gradient(90deg, rgba(210, 153, 34, 0.55), var(--warn));
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.5), var(--amber));
 }
 
 .fill_danger {
-  background: linear-gradient(90deg, rgba(248, 81, 73, 0.55), var(--danger));
+  background: linear-gradient(90deg, rgba(251, 113, 133, 0.5), var(--red));
 }
 
 .fill_mute {
-  background: var(--border-strong);
+  background: rgba(124, 151, 184, 0.28);
 }
 
 .tileNote {
   margin: 0;
-  padding: 7px 9px;
+  padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  color: var(--text-dim);
-  font-size: 11.5px;
-  line-height: 1.55;
+  border-radius: 9px;
+  background: rgba(9, 15, 24, 0.6);
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.6;
   word-break: break-word;
 }
 
 .noteTag {
   display: inline-block;
   margin-right: 6px;
-  color: var(--warn);
+  color: var(--amber);
+  font-weight: 650;
 }
 
 .tileFoot {
@@ -142,28 +144,29 @@
   align-items: center;
   gap: 4px 10px;
   margin-top: auto;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
-  color: var(--text-mute);
-  font-size: 11px;
+  padding-top: 9px;
+  border-top: 1px solid var(--hairline);
+  color: var(--faint);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
 }
 
 .tileAlerts {
   margin-left: auto;
-  color: var(--warn);
+  color: var(--amber);
+  font-weight: 600;
 }
 
 .tileClear {
   margin-left: auto;
-  color: var(--ok);
+  color: var(--green);
 }
 
 /* ───────────────── 告警列表 ───────────────── */
 
 .alertList {
   display: grid;
-  gap: 8px;
+  gap: 9px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -174,19 +177,19 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 10px;
-  padding: 11px 14px;
+  padding: 11px 13px;
   border: 1px solid var(--border);
   border-left-width: 3px;
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+  border-radius: 11px;
+  background: rgba(10, 16, 26, 0.6);
 }
 
 .alertCritical {
-  border-left-color: var(--danger);
+  border-left-color: var(--red);
 }
 
 .alertWarning {
-  border-left-color: var(--warn);
+  border-left-color: var(--amber);
 }
 
 .alertBody {
@@ -194,41 +197,39 @@
 }
 
 .alertTitle {
-  margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--text);
 }
 
 .alertServer {
-  color: var(--text-dim);
+  color: var(--muted);
   font-weight: 500;
 }
 
 .alertDetail {
-  margin: 2px 0 0;
-  color: var(--text-dim);
+  margin-top: 2px;
+  color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 11px;
+  line-height: 1.6;
   word-break: break-word;
 }
 
 .alertTime {
-  color: var(--text-mute);
-  font-size: 11.5px;
+  color: var(--faint);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-/* ───────────────── 空状态 / 异常提示 ───────────────── */
-
-.emptyCard {
-  padding: 26px 20px;
-  text-align: center;
+.footLink {
+  margin-top: 11px;
+  color: var(--faint);
+  font-size: 11px;
 }
 
-.emptyCard :global(.empty-title) {
-  margin-top: 8px;
-}
+/* ───────────────── 异常提示 / 提示条 ───────────────── */
 
 .errorBanner {
   display: flex;
@@ -237,17 +238,22 @@
   gap: 14px;
   margin-top: 16px;
   padding: 11px 14px;
-  border: 1px solid rgba(248, 81, 73, 0.4);
-  border-radius: var(--radius-sm);
-  background: var(--danger-soft);
-  color: var(--danger);
-  font-size: 12.5px;
+  border: 1px solid rgba(251, 113, 133, 0.24);
+  border-radius: 11px;
+  background: var(--red-soft);
+  color: #ffb8c2;
+  font-size: 12px;
+}
+
+.errorBanner strong {
+  color: #ffb3bf;
+  font-weight: 650;
 }
 
 .errorDetail {
-  margin: 2px 0 0;
-  color: var(--text-dim);
-  font-size: 11.5px;
+  margin-top: 2px;
+  color: var(--text-soft);
+  font-size: 11px;
   word-break: break-word;
 }
 
@@ -256,27 +262,18 @@
   align-items: flex-start;
   gap: 10px;
   margin-top: 16px;
-  padding: 10px 14px;
-  border: 1px solid rgba(210, 153, 34, 0.32);
-  border-radius: var(--radius-sm);
-  background: var(--warn-soft);
-  font-size: 12px;
+  padding: 10px 13px;
+  border: 1px solid rgba(251, 191, 36, 0.22);
+  border-radius: 11px;
+  background: var(--amber-soft);
+  font-size: 11.5px;
 }
 
 .noticeList {
   margin: 0;
   padding-left: 16px;
-  color: var(--text-dim);
-}
-
-.statAlert {
-  color: var(--danger);
-}
-
-.footLink {
-  margin-top: 10px;
-  color: var(--text-mute);
-  font-size: 11.5px;
+  color: var(--text-soft);
+  line-height: 1.7;
 }
 
 /* ───────────────── 加载骨架（不是白屏） ───────────────── */
@@ -289,7 +286,7 @@
   display: block;
   height: 9px;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--surface-2), var(--surface-3), var(--surface-2));
+  background: linear-gradient(90deg, rgba(124, 151, 184, 0.08), rgba(124, 151, 184, 0.18), rgba(124, 151, 184, 0.08));
   background-size: 200% 100%;
   animation: shimmer 1.4s ease-in-out infinite;
 }

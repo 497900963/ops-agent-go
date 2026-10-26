@@ -9,12 +9,14 @@
  *
  * 筛选：服务器下拉（后端随列表返回本租户的服务器）+ 起止日期（按浏览器本地时区
  * 换算成 UTC 传给后端，因为 audit_logs.created_at 存的是 UTC）。
+ * 视觉沿用上游 7442c5a 控制台：panel + panel-head 包住 audit-table，筛选走 field 网格。
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch } from "@/lib/api";
+import { Icon } from "@/components/Icon";
 
 import styles from "./audit.module.css";
 
@@ -166,25 +168,31 @@ export default function AuditLogView() {
 
   return (
     <main className="page">
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">审计日志</h1>
-          <p className="page-sub">每条命令谁、何时、哪台机器、执行了什么、结果。只增不改。</p>
-        </div>
-        <div className="page-actions">
-          <span className="badge badge-accent">只读 · append-only</span>
-          <button className="btn btn-sm" type="button" onClick={() => void load()} disabled={loading}>
+      <div className="page-intro">
+        <p>每条命令谁、何时、哪台机器、执行了什么、结果。只增不改，数据来自 <code>audit_logs</code>。</p>
+        <div className="intro-actions">
+          <span className="badge badge-accent">
+            <span className="mini-dot is-good" aria-hidden="true" />
+            只读 · append-only
+          </span>
+          <button className="ghost-button compact" type="button" onClick={() => void load()} disabled={loading}>
+            <Icon name="refresh" size={14} />
             {loading ? "刷新中…" : "刷新"}
           </button>
         </div>
       </div>
 
-      <section className="card card-pad" aria-label="筛选条件">
+      <section className="panel" aria-label="筛选条件">
+        <div className="panel-head">
+          <div>
+            <h3>筛选条件</h3>
+            <p>时间按浏览器本地时区筛选与显示，库里的 created_at 存的是 UTC。</p>
+          </div>
+          {filtersActive ? <span className="mini-tag">筛选生效</span> : null}
+        </div>
         <div className={styles.filters}>
           <label className="field">
-            <span className="field-label">
-              服务器
-            </span>
+            <span className="field-label">服务器</span>
             <select
               id="audit-server"
               className="input"
@@ -204,9 +212,7 @@ export default function AuditLogView() {
           </label>
 
           <label className="field">
-            <span className="field-label">
-              起始日期
-            </span>
+            <span className="field-label">起始日期</span>
             <input
               id="audit-since"
               className="input"
@@ -221,9 +227,7 @@ export default function AuditLogView() {
           </label>
 
           <label className="field">
-            <span className="field-label">
-              结束日期
-            </span>
+            <span className="field-label">结束日期</span>
             <input
               id="audit-until"
               className="input"
@@ -238,102 +242,116 @@ export default function AuditLogView() {
           </label>
 
           <div className={styles.filterActions}>
-            <button className="btn btn-sm btn-ghost" type="button" onClick={resetFilters} disabled={!filtersActive}>
+            <button className="ghost-button compact" type="button" onClick={resetFilters} disabled={!filtersActive}>
               重置
             </button>
           </div>
         </div>
-        <p className={styles.hint}>
-          时间按浏览器本地时区筛选与显示（库里的 created_at 是 UTC）。数据来自 <code>audit_logs</code>，页面只读。
-        </p>
       </section>
 
       {error ? (
         <div className={styles.alert} role="alert">
-          {error}
-          <button className="btn btn-sm" type="button" onClick={() => void load()}>
+          <span>
+            <Icon name="alert" size={15} />
+            <span className={styles.alertText}>{error}</span>
+          </span>
+          <button className="ghost-button compact" type="button" onClick={() => void load()}>
             重试
           </button>
         </div>
       ) : null}
 
-      <div className={styles.listHead}>
-        <span className={styles.listTitle}>命令记录</span>
-        <span className={styles.listMeta}>{loading && !data ? "加载中…" : rangeText}</span>
-      </div>
+      <section className="panel" aria-label="命令记录">
+        <div className="panel-head">
+          <div>
+            <h3>命令记录</h3>
+            <p>每条记录对应一次命令执行，不可修改、不可删除。</p>
+          </div>
+          <span className="mini-tag">
+            {loading && !data ? "加载中" : rangeText}
+          </span>
+        </div>
 
-      <div className="table-wrap">
-        <table className="data">
-          <thead>
-            <tr>
-              <th className="num">时间</th>
-              <th>操作人</th>
-              <th>服务器</th>
-              <th>命令</th>
-              <th>结果</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.length === 0 ? (
+        <div className="table-wrap">
+          <table className="audit-table">
+            <thead>
               <tr>
-                <td colSpan={5}>
-                  <div className={styles.empty}>
-                    <p className="empty-title">{loading ? "加载中…" : filtersActive ? "该筛选条件下没有记录" : "暂无审计记录"}</p>
-                    <p className="empty-desc">
-                      {filtersActive
-                        ? "换一个服务器或时间范围试试。"
-                        : "每次执行都会写一条不可修改的记录（audit_logs，append-only）；接入执行后端后出现在这里。"}
-                    </p>
-                  </div>
-                </td>
+                <th className="num">时间</th>
+                <th>操作人</th>
+                <th>服务器</th>
+                <th>命令 / 操作</th>
+                <th>结果</th>
               </tr>
-            ) : (
-              rows.map((row) => (
-                <tr key={row.id}>
-                  <td className="num" title={`${row.created_at}（UTC）`}>
-                    {formatLocal(row.created_at)}
-                  </td>
-                  <td>{operatorLabel(row)}</td>
-                  <td>
-                    <span className={styles.serverName}>{serverLabel(row)}</span>
-                    {row.server_host ? <span className={styles.host}>{row.server_host}</span> : null}
-                  </td>
-                  <td>
-                    <code className={styles.command}>{row.command}</code>
-                  </td>
-                  <td>
-                    <span className={styles.result} title={row.result ?? undefined}>
-                      {row.result ?? "—"}
-                    </span>
+            </thead>
+            <tbody>
+              {rows.length === 0 ? (
+                <tr>
+                  <td colSpan={5}>
+                    <div className="empty">
+                      <span className="empty-icon">
+                        <Icon name="shield" size={22} />
+                      </span>
+                      <h4 className="empty-title">
+                        {loading ? "加载中…" : filtersActive ? "该筛选条件下没有记录" : "暂无审计记录"}
+                      </h4>
+                      <p className="empty-desc">
+                        {filtersActive
+                          ? "换一个服务器或时间范围试试。"
+                          : "每次执行都会写一条不可修改的记录（audit_logs，append-only）。"}
+                      </p>
+                    </div>
                   </td>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div className={styles.pager}>
-        <span className={styles.listMeta}>{rangeText}</span>
-        <div className={styles.pagerButtons}>
-          <button
-            className="btn btn-sm"
-            type="button"
-            onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
-            disabled={!hasPrev || loading}
-          >
-            上一页
-          </button>
-          <button
-            className="btn btn-sm"
-            type="button"
-            onClick={() => setOffset(offset + PAGE_SIZE)}
-            disabled={!hasNext || loading}
-          >
-            下一页
-          </button>
+              ) : (
+                rows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="num" title={`${row.created_at}（UTC）`}>
+                      {formatLocal(row.created_at)}
+                    </td>
+                    <td>{operatorLabel(row)}</td>
+                    <td>
+                      <span className={styles.serverName}>{serverLabel(row)}</span>
+                      {row.server_host ? <span className={styles.host}>{row.server_host}</span> : null}
+                    </td>
+                    <td>
+                      <code className={styles.command}>{row.command}</code>
+                    </td>
+                    <td>
+                      <span className={styles.result} title={row.result ?? undefined}>
+                        {row.result ?? "—"}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
-      </div>
+
+        <div className={styles.pager}>
+          <span className="mini-tag">{rangeText}</span>
+          <div className={styles.pagerButtons}>
+            <button
+              className="ghost-button compact"
+              type="button"
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+              disabled={!hasPrev || loading}
+            >
+              <Icon name="chevron" size={14} className={styles.prevIcon} />
+              上一页
+            </button>
+            <button
+              className="ghost-button compact"
+              type="button"
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+              disabled={!hasNext || loading}
+            >
+              下一页
+              <Icon name="arrow" size={14} />
+            </button>
+          </div>
+        </div>
+      </section>
     </main>
   );
 }
