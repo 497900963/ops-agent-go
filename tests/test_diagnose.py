@@ -51,14 +51,28 @@ def test_classify_flags_dangerous_commands():
         "sync && echo 3 > /proc/sys/vm/drop_caches",
         "mysql -e 'drop database prod'",
     ):
-        dangerous, reason = diagnose.classify_command(command)
-        assert dangerous is True, command
+        needs_approval, reason = diagnose.classify_command(command)
+        assert needs_approval is True, command
         assert reason, command
+
+
+def test_classify_requires_approval_for_non_allowlisted_commands():
+    """闸门是白名单：黑名单没命中、但不在只读白名单里的命令一样要走审批卡。"""
+    for command in ("mv a b", "cp a b", "kill 1234", "iptables -A INPUT -j DROP", "docker run -d nginx"):
+        needs_approval, reason = diagnose.classify_command(command)
+        assert needs_approval is True, command
+        assert reason == diagnose.APPROVAL_GENERIC_REASON, (command, reason)
 
 
 def test_classify_leaves_read_only_commands_alone():
     for command in ("uptime", "free -m", "df -h", "df -i", "ss -tlnp | head -20", "ps -eo pid,comm,%cpu | head -6"):
         assert diagnose.classify_command(command) == (False, None), command
+
+
+def test_engine_check_commands_are_all_in_the_allowlist():
+    """引擎自己生成的检查命令必须全部免审批，否则白名单闸门会把排查自己挡住。"""
+    for check in (*diagnose.BASE_CHECKS, *(item for _, item in diagnose.KEYWORD_CHECKS)):
+        assert diagnose.classify_command(check.command) == (False, None), check.command
 
 
 # ------------------------------------------------------------------- 计划生成

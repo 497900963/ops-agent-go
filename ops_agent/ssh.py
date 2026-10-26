@@ -13,8 +13,9 @@
    ``ops_agent.audit.record()``（唯一写入口，append-only）。
 2. **每次执行恰好一条 ``task_steps``**：:func:`run_recorded` 先执行再落库；连接失败、
    认证失败、超时同样落一条（``output`` 里写清原因），不静默吞掉。
-   **危险命令必须走 ``SshExecutor.run_approved``**：``SshExecutor.run()`` 只跑只读命令，
-   命中危险规则一律拒绝（审批卡：未批准不执行），与
+   **只读白名单外的命令必须走 ``SshExecutor.run_approved``**：``SshExecutor.run()`` 只跑
+   ``diagnose.classify_command`` 判为免审批（``needs_approval=False``，即整条命令按 shell
+   分段后每段都在只读白名单内）的命令，其余一律拒绝（审批卡：未批准不执行），与
    ``ops_agent.diagnose.LocalExecutor`` 同一道闸门。
 3. **凭证明文不出现在 argv / 日志 / 异常栈 / 库里的输出**：
    - 私钥解密后写进 0700 临时目录里的 0600 文件，``ssh -i`` 用它，用完立即删；
@@ -548,21 +549,22 @@ class SshExecutor:
     # -- 公共接口 ------------------------------------------------------
 
     def run(self, command: str, *, timeout: float | None = None) -> ExecResult:
-        """执行一条**只读**命令，返回 stdout / stderr / 退出码。
+        """执行一条**只读白名单内**的命令，返回 stdout / stderr / 退出码。
 
-        命中危险规则的命令在这里直接拒绝：危险命令的唯一执行入口是
-        :meth:`run_approved`（审批卡上点过「批准」才会走到那里），和
-        :class:`ops_agent.diagnose.LocalExecutor` 同一道闸门。
+        闸门是白名单：只有 ``diagnose.classify_command`` 判为 ``needs_approval=False``
+        （按 shell 语法分段后每段命令位都在只读白名单里）的命令才下发；其余一律在这里
+        拒绝，唯一执行入口是 :meth:`run_approved`（审批卡上点过「批准」才会走到那里），
+        和 :class:`ops_agent.diagnose.LocalExecutor` 同一道闸门。
 
         「未批准不执行」不能只靠调用方自觉——客户机器上的删除/重启比本机更狠，
         少拦一次就是客户的机器。
         """
-        dangerous, reason = classify_command(command)
-        if dangerous:
+        needs_approval, reason = classify_command(command)
+        if needs_approval:
             return ExecResult(
                 command,
                 exit_code=None,
-                note=f"未执行：该命令命中危险规则（{reason}），必须先经客户在审批卡上批准。",
+                note=f"未执行：{reason}，必须先经客户在审批卡上批准。",
             )
         return self._execute(command, timeout=timeout)
 
@@ -575,7 +577,7 @@ class SshExecutor:
         return self._execute(command, timeout=timeout)
 
     def _execute(self, command: str, *, timeout: float | None = None) -> ExecResult:
-        """真正下发 SSH：不走 :meth:`run` 的危险命令闸门（调用方已确认要执行）。
+        """真正下发 SSH：不走 :meth:`run` 的只读白名单闸门（调用方已确认要执行）。
 
         连不上、认证失败、超时、凭证用不了、目标不合法都翻成
         ``ExecResult(note=...)``，**不抛异常**——原因要能进时间线给客户看。
@@ -760,8 +762,8 @@ def run_recorded(
     只对「任务不存在或跨租户」抛 :class:`TaskNotFound`——那是调用方的编程错误，
     不该伪装成一次执行。
 
-    ``approved``：危险命令的执行入口。默认走 :meth:`SshExecutor.run`（命中危险规则
-    一律拒绝）；只有客户在审批卡上点过「批准」（:func:`diagnose.decide_approval`）
+    ``approved``：白名单外命令的执行入口。默认走 :meth:`SshExecutor.run`（只读白名单
+    外一律拒绝）；只有客户在审批卡上点过「批准」（:func:`diagnose.decide_approval`）
     才传 ``True`` 走 :meth:`SshExecutor.run_approved`。本模块不校验审批状态——
     审批的事实记录在 ``tasks.status`` / ``task_steps`` 里，由排查引擎负责。
     """
@@ -863,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command_name", required=True)
     run = sub.add_parser(
         "run",
-        help="在目标服务器上执行一条只读命令，并把结果写进 task_steps（危险命令要先走审批卡）",
+        help="在目标服务器上执行一条只读白名单内的命令，并把结果写进 task_steps（白名单外的命令要先走审批卡）",
     )
     run.add_argument("--task", type=int, required=True, help="任务 id（tasks.id）")
     run.add_argument("--server", type=int, required=True, help="服务器 id（servers.id）")

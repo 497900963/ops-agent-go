@@ -11,11 +11,14 @@
 1. **不加表、不加列**。任务状态编码在 ``tasks.status``（running / pending_approval /
    done / failed / rejected），步骤类型编码在 ``task_steps.action``
    （plan / check / approval / decision / fix / report）——文档的表结构逐字不动。
-2. **危险命令未经审批绝不执行**：命中 :data:`DANGEROUS_RULES` 的命令先落一条
-   ``approval`` 步骤并把任务挂成 ``pending_approval``，等客户在页面上批准/拒绝。
-   批准后走 :meth:`LocalExecutor.run_approved`；本地执行器默认**只读保护**
-   （``OPS_AGENT_EXEC_ALLOW_WRITES=1`` 才允许真实写操作），生产环境由 SSH 执行后端
-   在客户机器上执行（依赖卡：SSH 执行后端）。
+2. **不在只读白名单里的命令未经审批绝不执行**：安全闸门是**白名单**
+   （:data:`READONLY_COMMANDS`）而不是黑名单——:func:`classify_command` 返回
+   ``needs_approval=True`` 的命令（含全部黑名单命中）先落一条 ``approval`` 步骤并把任务
+   挂成 ``pending_approval``，等客户在页面上批准/拒绝；批准后走
+   :meth:`LocalExecutor.run_approved`。黑名单 :data:`DANGEROUS_RULES` **保留但不再作为放行
+   依据**，只用来给审批卡写更具体的风险文案（「这是删除，不可恢复」）。
+   本地执行器默认**只读保护**（``OPS_AGENT_EXEC_ALLOW_WRITES=1`` 才允许真实写操作），
+   生产环境由 SSH 执行后端在客户机器上执行（依赖卡：SSH 执行后端）。
 3. **报告在服务端生成**（可读文本 markdown + 结构化 sections / metrics），
    前端只渲染，不做任何结论推断。
 4. 所有读写都带 ``tenant_id``（多租户隔离），所有真实执行都写审计日志（append-only）。
@@ -28,12 +31,13 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import audit, config
 
@@ -55,6 +59,9 @@ __all__ = [
     "APPROVAL_DECISIONS",
     "APPROVAL_DECISION_LABELS",
     "DANGEROUS_RULES",
+    "READONLY_COMMANDS",
+    "APPROVAL_GENERIC_REASON",
+    "BLACKLIST_REASON_PREFIX",
     "classify_command",
     "Check",
     "Plan",
@@ -134,15 +141,20 @@ DEFAULT_TIMEOUT = 10.0
 #: 「本机」主机名：MVP 没有 SSH 执行后端时，只有本机能真实执行命令
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0", "host.docker.internal"})
 
-# --------------------------------------------------------------- 危险命令规则
+# ------------------------------------------------------ 危险命令规则（黑名单）
 
-#: 危险命令规则：(正则, 风险说明)。命中即暂停等审批，**未审批绝不执行**。
+#: 危险命令规则：(正则, 风险说明)。
+#:
+#: **黑名单不再决定「放不放行」**（2026-10-26 用户定：上生产服务器越安全越好）。放行一律
+#: 由 :data:`READONLY_COMMANDS` 白名单决定；这张表只给审批卡/拒绝说明写更具体的风险文案
+#: ——命中时写这条理由，未命中时写 :data:`APPROVAL_GENERIC_REASON` 的通用文案。
 #:
 #: 维护原则：
 #: 1. 判的是「会不会不可逆地改坏机器」——删除、覆写、格式化、重启、杀进程、清库；
-#: 2. 宁可多弹一次审批，也不要少弹一次（多一次人工确认的代价 << 误删/误重启）；
+#: 2. 补规则只为让审批卡文案更具体，**不是放行开关**——想放行就去白名单加一条命令
+#:    （加一条命令位要配一条测试），黑名单永远拦不住一条本来就不该自动跑的命令；
 #: 3. 只读检查绝不能误报：``2>/dev/null``、``| head``、``crontab -l``、``cat /etc/passwd``
-#:    必须放行——改规则前先跑 tests/test_approval_gate.py 里的 read-only 用例。
+#:    必须在白名单里——改规则前先跑 tests/test_approval_gate.py 的白名单用例。
 DANGEROUS_RULES: tuple[tuple[str, str], ...] = (
     (r"\brm\s+(-[A-Za-z]*[rRfF]|--recursive|--force)", "递归/强制删除文件，不可恢复"),
     (r"\brm\b", "删除文件，不可恢复"),  # 不带 -r/-f 的 rm 同样删数据：宁可多弹一次审批
@@ -196,19 +208,289 @@ DANGEROUS_RULES: tuple[tuple[str, str], ...] = (
 )
 
 
-def classify_command(command: str) -> tuple[bool, str | None]:
-    """判断一条命令是否危险。返回 ``(是否危险, 风险说明)``。
+# ------------------------------------------------------------- 只读白名单（闸门）
 
-    页面不自己判断：危险标记由服务端算好（``requires_approval`` + ``risk``），
+#: 黑名单命中时审批卡/拒绝说明上的理由前缀（黑名单只管文案，不管放行）
+BLACKLIST_REASON_PREFIX = "命中危险规则："
+
+#: 未命中黑名单、也不在只读白名单时的通用审批文案
+APPROVAL_GENERIC_REASON = "非只读白名单命令"
+
+
+def _blacklist_reason(command: str) -> str | None:
+    """命中 :data:`DANGEROUS_RULES` 的具体理由；未命中返回 None。"""
+    for pattern, reason in DANGEROUS_RULES:
+        if re.search(pattern, command, flags=re.IGNORECASE):
+            return reason
+    return None
+
+
+#: 只读白名单：命令位（argv[0]）**精确匹配**才算命中，不认子串
+#: （``catman`` 不会因为是 ``cat`` 的超集就放行，``lsblk`` 也不放行）。
+#:
+#: 加一条命令位必须先写一条测试（tests/test_approval_gate.py 的白名单用例），
+#: 并确认它没有任何写入形式；有写入形式的（``find -delete``、``ip link set``、
+#: ``date -s`` …）不要加在这里，要加在下面 :data:`_READONLY_SUBCOMMANDS` 里做二次判定。
+_READONLY_PLAIN_COMMANDS: frozenset[str] = frozenset(
+    {
+        "df",
+        "free",
+        "ps",
+        "top",
+        "uptime",
+        "ss",
+        "netstat",
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "grep",
+        "wc",
+        "du",
+        "uname",
+        "nproc",
+        "lsof",
+        "vmstat",
+        "iostat",
+        "mpstat",
+        "sar",
+        "id",
+        "whoami",
+        "sort",
+        "uniq",
+        # 这三个没有文件系统副作用（输出受命令超时截断），只读排查与凭证自检探活依赖它们
+        # （ops_agent/cli.py 的 ssh 连通性自检用 echo，超时/截断测试用 sleep / yes）；
+        # 带重定向的写法由 _segment_is_readonly 里的重定向检查拦住
+        "echo",
+        "sleep",
+        "yes",
+    }
+)
+
+#: 有「只读/写入两种形式」的命令：命令位匹配后还要看参数才算放行
+_FIND_WRITE_ACTIONS = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir"})
+_SYSTEMCTL_READONLY_SUBCOMMANDS = frozenset(
+    {"status", "is-active", "is-enabled", "list-units", "list-dependencies", "list-sockets",
+     "list-timers", "list-jobs", "cat", "show"}
+)
+_DOCKER_READONLY_SUBCOMMANDS = frozenset({"ps", "logs", "inspect", "stats", "images", "info", "version", "top"})
+_DOCKER_NAMESPACE_COMMANDS = frozenset({"container", "volume", "network", "service", "secret", "config"})
+_DOCKER_NAMESPACE_READONLY_VERBS = frozenset({"ls", "list"})
+_IP_READONLY_SUBCOMMANDS = frozenset(
+    {"a", "addr", "address", "r", "route", "s", "stats", "link", "neigh", "neighbour",
+     "m", "maddr", "maddress", "rule"}
+)
+_IP_WRITE_VERBS = frozenset({"add", "del", "delete", "set", "change", "replace", "append", "flush", "restore", "exec"})
+_CRONTAB_READONLY_FLAGS = frozenset({"-l", "-L", "--list"})
+_ULIMIT_READONLY_FLAGS = frozenset({"-a", "-h", "-s", "-H", "-S", "--all", "--hard", "--soft", "--help"})
+_NGINX_READONLY_FLAGS = frozenset({"-t", "-tq", "-qt", "-q", "-T", "-Qt", "--test"})
+_MYSQL_READONLY_STATEMENTS = frozenset({"show", "describe", "desc", "explain"})
+_DATE_WRITE_FLAGS = frozenset({"-s"})
+_DMESSG_WRITE_FLAGS = frozenset({"-C"})
+_JOURNALCTL_WRITE_FLAGS = frozenset({"--rotate", "--flush"})
+
+#: --vacuum-size / --vacuum-time 都是删日志，前缀匹配一次覆盖两种
+_JOURNALCTL_WRITE_PREFIXES = ("--vacuum",)
+_HOSTNAME_READONLY_FLAGS = frozenset(
+    {"-f", "-F", "-d", "-i", "-I", "-s", "-y", "--fqdn", "--domain", "--ip-address", "--short", "--all"}
+)
+
+
+def _only_flags(args: tuple[str, ...], allowed: frozenset[str], *, allow_empty: bool = True) -> bool:
+    """参数全是白名单里的只读 flag（``allow_empty=False`` 时要求至少一个参数）。"""
+    if not args and not allow_empty:
+        return False
+    return all(arg in allowed for arg in args)
+
+
+def _no_write_flag(args: tuple[str, ...], write_flags: frozenset[str], prefixes: tuple[str, ...] = ()) -> bool:
+    """没有写入形式的 flag（``date -s`` 既是查询也是设置，一律按设置处理）。"""
+    return not any(arg in write_flags or arg.startswith(prefixes) for arg in args)
+
+
+def _find_is_readonly(args: tuple[str, ...]) -> bool:
+    return not any(arg in _FIND_WRITE_ACTIONS for arg in args)
+
+
+def _systemctl_is_readonly(args: tuple[str, ...]) -> bool:
+    subcommands = [arg for arg in args if not arg.startswith("-")]
+    # 没有子命令 = ``systemctl`` 默认的 list-units（只读）
+    return not subcommands or subcommands[0] in _SYSTEMCTL_READONLY_SUBCOMMANDS
+
+
+def _docker_is_readonly(args: tuple[str, ...]) -> bool:
+    subcommands = [arg for arg in args if not arg.startswith("-")]
+    if not subcommands:
+        return False  # 裸 docker 无子命令：不放行
+    if subcommands[0] in _DOCKER_NAMESPACE_COMMANDS:
+        return len(subcommands) < 2 or subcommands[1] in _DOCKER_NAMESPACE_READONLY_VERBS
+    return subcommands[0] in _DOCKER_READONLY_SUBCOMMANDS
+
+
+def _ip_is_readonly(args: tuple[str, ...]) -> bool:
+    subcommands = [arg for arg in args if not arg.startswith("-")]
+    if not subcommands or subcommands[0] not in _IP_READONLY_SUBCOMMANDS:
+        return False  # 裸 ip 无子命令：不放行
+    return not any(arg in _IP_WRITE_VERBS for arg in subcommands)
+
+
+def _mysql_statement_is_readonly(statement: str) -> bool:
+    parts = [part.strip() for part in statement.split(";") if part.strip()]
+    if len(parts) != 1:  # 多条语句一起跑：不放行
+        return False
+    head = parts[0].split(None, 1)[0].lower()
+    return head in _MYSQL_READONLY_STATEMENTS
+
+
+def _mysql_is_readonly(args: tuple[str, ...]) -> bool:
+    statements: list[str] = []
+    for index, arg in enumerate(args):
+        if arg == "-e":
+            if index + 1 >= len(args):
+                return False
+            statements.append(args[index + 1])
+        elif arg.startswith("--execute="):
+            statements.append(arg.split("=", 1)[1])
+    return bool(statements) and all(_mysql_statement_is_readonly(sql) for sql in statements)
+
+
+#: 命令位 → 只读判定（不在表里的命令位一律需要审批）
+_READONLY_SUBCOMMANDS: dict[str, Callable[[tuple[str, ...]], bool]] = {
+    "find": _find_is_readonly,
+    "systemctl": _systemctl_is_readonly,
+    "docker": _docker_is_readonly,
+    "ip": _ip_is_readonly,
+    "crontab": lambda args: _only_flags(args, _CRONTAB_READONLY_FLAGS, allow_empty=False),
+    "ulimit": lambda args: _only_flags(args, _ULIMIT_READONLY_FLAGS),
+    "nginx": lambda args: _only_flags(args, _NGINX_READONLY_FLAGS, allow_empty=False),
+    "mysql": _mysql_is_readonly,
+    "date": lambda args: _no_write_flag(args, _DATE_WRITE_FLAGS, prefixes=("--set",)),
+    "dmesg": lambda args: _no_write_flag(args, _DMESSG_WRITE_FLAGS, prefixes=("--clear",)),
+    "journalctl": lambda args: _no_write_flag(args, _JOURNALCTL_WRITE_FLAGS, prefixes=_JOURNALCTL_WRITE_PREFIXES),
+    "hostname": lambda args: _only_flags(args, _HOSTNAME_READONLY_FLAGS),  # 带位置参数 = 设置主机名
+}
+
+#: 免审批的只读命令全集（= 纯只读命令位 ∪ 有子命令判定的命令位）
+READONLY_COMMANDS: frozenset[str] = _READONLY_PLAIN_COMMANDS | frozenset(_READONLY_SUBCOMMANDS)
+
+#: shell 分节符：一条命令按这些符号切段后**逐段判定**，任一段不在白名单即整条需审批
+#: （管道与重定向不能绕过白名单：``df -h | bash``、``df -h; rm -rf /tmp`` 都要审批）
+_SHELL_SEPARATORS: frozenset[str] = frozenset({";", "&&", "||", "|", "|&", "&", "(", ")", "\n"})
+
+#: 所有重定向运算符（shlex 的 punctuation 模式会把它们单独成 token）
+_REDIRECT_OPERATORS: frozenset[str] = frozenset(
+    {"<", ">", ">>", "<<", "<<-", "<<<", "<>", "&>", ">&", "<(", ">("}
+)
+
+#: 进程替换（``>(cmd)`` / ``<(cmd)`` 会真的执行命令）与读写同开
+_PROCESS_SUBSTITUTIONS: frozenset[str] = frozenset({"<(", ">("})
+
+#: 唯一算「无副作用」的重定向目标
+_DISCARD_TARGET = "/dev/null"
+
+_FD_NUMBER_RE = re.compile(r"\d+")
+
+
+def _split_segments(text: str) -> list[list[str]]:
+    """按 shell 语法把一条命令切成若干段（每段 = 一个简单命令的词序列）。
+
+    用 ``shlex`` 而不是字符串切分：引号里的 ``;`` / ``|`` / ``>`` 是字面量
+    （``grep -e 'a|b' /etc/hosts`` 不会被当成管道）。引号没闭合时抛 ValueError，
+    由 :func:`classify_command` 按「需审批」处理——宁可多弹一次。
+    """
+    lexer = shlex.shlex(text, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace_split = True
+    segments: list[list[str]] = [[]]
+    for token in lexer:
+        if token in _SHELL_SEPARATORS:
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    return segments
+
+
+def _split_redirects(words: Sequence[str]) -> tuple[bool, tuple[str, ...]]:
+    """把一段词拆成「重定向是否只读」+「命令本身的词」（剥掉重定向、fd 号与目标）。
+
+    只放行两种重定向：输入重定向（``<`` / heredoc，只读）和丢弃输出到 ``/dev/null``
+    （``2>/dev/null``、``1>/dev/null``、``&>/dev/null``）以及 fd 复制（``2>&1``、``&>1``）。
+    其余任何重定向都是写操作——写文件就是改动，必须走审批卡。
+
+    命令本身的词必须剥掉重定向再判：否则 ``2>`` 的 fd 号会被当成子命令
+    （``systemctl --failed 2>/dev/null`` 会被误判成子命令 ``2``）。
+    """
+    redirects_are_readonly = True
+    command_words: list[str] = []
+    index = 0
+    while index < len(words):
+        token = words[index]
+        if token in _REDIRECT_OPERATORS:
+            target = words[index + 1] if index + 1 < len(words) else None
+            if token in _PROCESS_SUBSTITUTIONS or token == "<>":
+                redirects_are_readonly = False  # 进程替换会执行命令；<> 读写同开
+            elif token in {">", ">>"}:
+                redirects_are_readonly = redirects_are_readonly and target == _DISCARD_TARGET
+            elif token in {"&>", ">&"}:
+                redirects_are_readonly = redirects_are_readonly and (
+                    target == _DISCARD_TARGET or _FD_NUMBER_RE.fullmatch(target or "") is not None
+                )
+            index += 1 if token in _PROCESS_SUBSTITUTIONS or token == "<>" else 2
+            continue
+        if _FD_NUMBER_RE.fullmatch(token) and index + 1 < len(words) and words[index + 1] in _REDIRECT_OPERATORS:
+            index += 1  # fd 号属于后面的重定向运算符，不是命令参数
+            continue
+        command_words.append(token)
+        index += 1
+    return redirects_are_readonly, tuple(command_words)
+
+
+def _segment_is_readonly(words: Sequence[str]) -> bool:
+    """这一段是不是白名单内的只读命令（空段 = 分节符后面没内容，不算）。"""
+    if not words:
+        return True
+    if any("`" in word for word in words):
+        return False  # 反引号命令替换不会被 shlex 分段，判定不了就按需审批处理
+    redirects_are_readonly, command_words = _split_redirects(words)
+    if not redirects_are_readonly or not command_words:
+        return False
+    command, args = command_words[0], command_words[1:]
+    if command in _READONLY_PLAIN_COMMANDS:
+        return True
+    check = _READONLY_SUBCOMMANDS.get(command)
+    return bool(check(args)) if check is not None else False
+
+
+def _is_readonly_command(text: str) -> bool:
+    """整条命令是否免审批：按 shell 语法分段，每一段都得在白名单内。"""
+    try:
+        segments = _split_segments(text)
+    except ValueError:
+        return False  # 引号不闭合等语法错误：判定不了就按需审批处理
+    return all(_segment_is_readonly(words) for words in segments)
+
+
+def classify_command(command: str) -> tuple[bool, str | None]:
+    """判断一条命令是否**需要审批**。返回 ``(needs_approval, reason)``。
+
+    - ``needs_approval=False``：整条命令（按 shell 语法分段后逐段）都在只读白名单
+      :data:`READONLY_COMMANDS` 内 → 执行器直接跑，不弹审批卡；
+    - ``needs_approval=True``：其余一切。黑名单 :data:`DANGEROUS_RULES` 不再作为放行依据，
+      它只影响 ``reason``。
+
+    ``reason`` 是审批卡 / 拒绝说明上的文案：命中黑名单时用黑名单的具体理由
+    （前缀 :data:`BLACKLIST_REASON_PREFIX`），未命中时用
+    :data:`APPROVAL_GENERIC_REASON`（「非只读白名单命令」）。
+
+    页面不自己判断：审批标记由服务端算好（``requires_approval`` + ``risk``），
     前端只负责渲染审批卡。
     """
     text = (command or "").strip()
     if not text:
+        return False, None  # 空命令没有可执行内容（执行入口另外有非空校验）
+    if _is_readonly_command(text):
         return False, None
-    for pattern, reason in DANGEROUS_RULES:
-        if re.search(pattern, text, flags=re.IGNORECASE):
-            return True, reason
-    return False, None
+    reason = _blacklist_reason(text)
+    return True, f"{BLACKLIST_REASON_PREFIX}{reason}" if reason else APPROVAL_GENERIC_REASON
 
 
 # ------------------------------------------------------------------- 检查项
@@ -266,11 +548,17 @@ CHECK_TITLES: dict[str, str] = {
 
 @dataclass(frozen=True)
 class FixProposal:
-    """一条需要审批的处置建议。``command`` 必然命中 :data:`DANGEROUS_RULES`。"""
+    """一条需要审批的处置建议。
+
+    ``command`` 必然不在只读白名单内（:func:`classify_command` 判为需审批）。
+    ``risk`` 是审批卡上的「为什么要审批」；留空时由 :func:`build_plan` 用
+    :func:`classify_command` 的理由兜底——命中黑名单写黑名单的具体理由，
+    未命中写 :data:`APPROVAL_GENERIC_REASON`（「非只读白名单命令」）。
+    """
 
     title: str
     command: str
-    risk: str
+    risk: str = ""
 
 
 @dataclass(frozen=True)
@@ -290,7 +578,7 @@ class Plan:
             lines.append(f"命中关键词：{'、'.join(self.matched)}")
         if self.proposal is not None:
             lines.append(f"预计处置：{self.proposal.title} — {self.proposal.command}")
-            lines.append("该处置属于危险操作，执行前需要客户审批。")
+            lines.append("该处置不在只读白名单内，执行前需要客户审批。")
         else:
             lines.append("无需危险处置，本次只做只读检查。")
         return "\n".join(lines)
@@ -370,8 +658,19 @@ def build_plan(description: str) -> Plan:
         description=text,
         checks=tuple(checks[:6]),
         matched=tuple(dict.fromkeys(matched)),
-        proposal=propose_fix(text),
+        proposal=_with_approval_reason(propose_fix(text)),
     )
+
+
+def _with_approval_reason(proposal: FixProposal | None) -> FixProposal | None:
+    """审批卡文案兜底：``risk`` 留空时用 :func:`classify_command` 的理由。
+
+    命中黑名单写黑名单的具体理由，未命中写「非只读白名单命令」的通用文案——
+    审批卡上的理由由这一处统一给，不散在各处手写。
+    """
+    if proposal is None or proposal.risk:
+        return proposal
+    return replace(proposal, risk=classify_command(proposal.command)[1] or APPROVAL_GENERIC_REASON)
 
 
 def propose_fix(description: str) -> FixProposal | None:
@@ -465,8 +764,8 @@ def _env_allow_writes() -> bool:
 class LocalExecutor:
     """在本机执行命令（MVP）。
 
-    - 只读检查命令直接跑；
-    - **危险命令只有审批通过后才走** :meth:`run_approved`，且默认仍不真实执行
+    - **只读白名单内的命令直接跑**（闸门是白名单，不是黑名单）；
+    - **白名单外的命令只有审批通过后才走** :meth:`run_approved`，且默认仍不真实执行
       （只读保护模式），要真实执行必须显式 ``OPS_AGENT_EXEC_ALLOW_WRITES=1``；
     - 生产环境的真实执行由 SSH 执行后端在客户机器上完成（依赖卡：SSH 执行后端）。
     """
@@ -476,17 +775,18 @@ class LocalExecutor:
         self.timeout = timeout
 
     def run(self, command: str, *, timeout: float | None = None) -> ExecResult:
-        """只读执行入口：**命中危险规则一律拒绝**（未经审批不执行）。
+        """执行入口：**只有 ``needs_approval=False``（只读白名单内）才直接跑**，其余一律拒绝。
 
-        危险命令的唯一执行入口是 :meth:`run_approved`。工作流之外任何调用方把
-        危险命令递进来，这里也会挡住——不会因为「忘了先弹审批卡」就真的动手。
+        白名单外命令（含全部黑名单命中）的唯一执行入口是 :meth:`run_approved`。
+        工作流之外任何调用方把非白名单命令递进来，这里也会挡住——不会因为
+        「忘了先弹审批卡」就真的动手。
         """
-        dangerous, reason = classify_command(command)
-        if dangerous:
+        needs_approval, reason = classify_command(command)
+        if needs_approval:
             return ExecResult(
                 command,
                 exit_code=None,
-                note=f"未执行：该命令命中危险规则（{reason}），必须先经客户在审批卡上批准。",
+                note=f"未执行：{reason}，必须先经客户在审批卡上批准。",
             )
         return self._spawn(command, timeout=timeout)
 
@@ -526,19 +826,19 @@ class LocalExecutor:
         )
 
     def run_approved(self, command: str, *, timeout: float | None = None) -> ExecResult:
-        """审批通过后的执行入口：危险命令在保护模式下不真实执行，并如实说明。
+        """审批通过后的执行入口：需审批的命令在保护模式下不真实执行，并如实说明。
 
-        只有走到这里（审批卡上点了「批准」）危险命令才可能真的执行，且还要
-        ``allow_writes`` 打开；``run()`` 永远不执行危险命令。
+        只有走到这里（审批卡上点了「批准」）白名单外的命令才可能真的执行，且还要
+        ``allow_writes`` 打开；``run()`` 永远只跑只读白名单内的命令。
         """
-        dangerous, reason = classify_command(command)
-        if dangerous and not self.allow_writes:
+        needs_approval, reason = classify_command(command)
+        if needs_approval and not self.allow_writes:
             return ExecResult(
                 command,
                 exit_code=None,
                 note=(
-                    "审批已通过，但本地执行器处于只读保护模式，未真实执行"
-                    f"（{reason}）；生产环境由 SSH 执行后端在目标机器上执行。"
+                    f"审批已通过，但本地执行器处于只读保护模式，未真实执行——{reason}；"
+                    "生产环境由 SSH 执行后端在目标机器上执行。"
                 ),
             )
         return self._spawn(command, timeout=timeout)
