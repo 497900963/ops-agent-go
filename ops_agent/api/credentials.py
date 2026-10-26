@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -39,7 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import audit, auth, credentials, crypto
+from .. import audit, auth, credentials, crypto, store
 
 logger = logging.getLogger(__name__)
 
@@ -174,16 +173,16 @@ def _not_found(server_id: int) -> HTTPException:
 
 
 @contextmanager
-def _connection() -> Iterator[sqlite3.Connection]:
+def _connection() -> Iterator[store.StoreConnection]:
     try:
         con = credentials.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
         yield con
-    except sqlite3.IntegrityError as exc:  # 例如会话里的 tenant_id 在 tenants 表里已不存在
+    except store.ConstraintViolation as exc:  # 例如会话里的 tenant_id 在 tenants 表里已不存在
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
-    except sqlite3.OperationalError as exc:  # 没跑 init-db / 表被删
+    except store.Unavailable as exc:  # 没跑 init-db / 表被删
         raise auth.DatabaseUnavailable(f"credentials 表不可用：{exc}") from exc
     finally:
         con.close()
@@ -282,7 +281,7 @@ def _secret_from_payload(raw: bytes) -> tuple[int, str, dict[str, str]]:
 
 
 def _record_audit(
-    con: sqlite3.Connection,
+    con: store.StoreConnection,
     *,
     tenant_id: int,
     user_id: int,
@@ -292,30 +291,25 @@ def _record_audit(
 ) -> None:
     """写审计：只记 ``server_id`` 与 ``kind``——绝不写私钥 / 密码 / passphrase。
 
-    与 diagnose / ssh 同一口径：审计写失败不阻断主流程（SAVEPOINT 隔离），
+    与 diagnose / ssh 同一口径：审计写失败不阻断主流程（保存点隔离），
     但显式记一条 WARNING，不能静默吞掉。日志里同样只有 server_id 与 kind。
+    保存点的语法（SAVEPOINT / RELEASE / ROLLBACK TO）收在仓储层，这里只见语义方法。
     """
     try:
-        con.execute("SAVEPOINT credential_audit")
-        audit.record(
-            con,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            server_id=server_id,
-            command=command,
-            result=kind,
-        )
-        con.execute("RELEASE credential_audit")
-    except (sqlite3.Error, ValueError):
-        try:
-            con.execute("ROLLBACK TO credential_audit")
-            con.execute("RELEASE credential_audit")
-        except sqlite3.Error:
-            pass
+        with con.savepoint("credential_audit"):
+            audit.record(
+                con,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                server_id=server_id,
+                command=command,
+                result=kind,
+            )
+    except store.ACCESS_ERRORS:
         logger.warning("审计日志写入失败：command=%s server_id=%s（凭证操作本身已生效）", command, server_id)
 
 
-def _peek_kind(con: sqlite3.Connection, *, tenant_id: int, server_id: int) -> str | None:
+def _peek_kind(con: store.StoreConnection, *, tenant_id: int, server_id: int) -> str | None:
     """只取 ``kind``：解密后立刻丢掉明文。
 
     ``kind`` 只存在于密文里（表结构不增列），没有旁路。任何失败都只回 None，不往上抛：
@@ -330,7 +324,7 @@ def _peek_kind(con: sqlite3.Connection, *, tenant_id: int, server_id: int) -> st
     return kind if kind in credentials.SECRET_KINDS else None
 
 
-def _view(con: sqlite3.Connection, *, tenant_id: int, server_id: int, kind: str | None = None) -> dict[str, Any] | None:
+def _view(con: store.StoreConnection, *, tenant_id: int, server_id: int, kind: str | None = None) -> dict[str, Any] | None:
     """库里那条凭证 → 对外元信息（没有凭证返回 None）。``kind`` 已知时不必再解密。"""
     meta = credentials.get_credential(con, tenant_id=tenant_id, server_id=server_id)
     if meta is None:

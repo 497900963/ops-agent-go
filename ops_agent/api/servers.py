@@ -13,18 +13,22 @@
   事务里先删凭证再删服务器；
 - 有任务（tasks）→ **一律 409**（任务是历史记录，不级联、不删）；
 - 审计日志（audit_logs）不在此列：append-only，``server_id`` 作为历史引用保留。
+
+角色授权（看板卡 t_2dec723c）：**列表与详情**在租户隔离之上再叠一层「角色 → 服务器」
+过滤（``roles.server_scope``）——server 版里 admin 隐含全部，member 只看
+``role_servers`` 授权给它的机器；single 版完全不按角色过滤（由 mode 骨架控制）。
+越权按 id 直取返回 **404** 而不是 403，与跨租户同口径：不泄露「这台机器存在但不属于你」。
 """
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import auth, servers
+from .. import auth, roles, servers, store
 from ..servers import DEFAULT_PORT
 
 router = APIRouter(prefix="/servers", tags=["servers"])
@@ -108,16 +112,16 @@ def tenant_id(user: auth.SessionUser = Depends(auth.current_user)) -> int:
 
 
 @contextmanager
-def _connection() -> Iterator[sqlite3.Connection]:
+def _connection() -> Iterator[store.StoreConnection]:
     try:
         con = servers.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(f"{exc}") from exc
     try:
         yield con
-    except sqlite3.IntegrityError as exc:  # 外键/唯一约束：例如会话里的 tenant 在 tenants 表里已不存在
+    except store.ConstraintViolation as exc:  # 外键/唯一约束：例如会话里的 tenant 在 tenants 表里已不存在
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
-    except sqlite3.OperationalError as exc:  # 没跑 init-db / 表被删
+    except store.Unavailable as exc:  # 没跑 init-db / 表被删
         raise auth.DatabaseUnavailable(f"servers 表不可用：{exc}") from exc
     finally:
         con.close()
@@ -127,14 +131,34 @@ def _not_found(server_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"服务器不存在：id={server_id}")
 
 
+def _scope(items: list[dict[str, Any]], scope: list[int] | None) -> list[dict[str, Any]]:
+    """按角色授权过滤一批服务器行。
+
+    ``scope`` 为 ``None`` = 不过滤（single 版、admin）；空列表 = 一台都不放行——
+    两个语义不能塌缩成同一个判断。
+    """
+    if scope is None:
+        return items
+    allowed = set(scope)
+    return [item for item in items if int(item["id"]) in allowed]
+
+
 # ------------------------------------------------------------------------ 接口
 
 
-@router.get("", summary="服务器列表（仅本租户）")
-def list_servers(tenant: int = Depends(tenant_id)) -> dict[str, object]:
+@router.get("", summary="服务器列表（仅本租户；server 版再按角色授权过滤）")
+def list_servers(user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, object]:
+    """本租户的服务器。
+
+    server 版在租户隔离之上再叠一层角色授权：admin 隐含全部，member 只看
+    ``role_servers`` 授权给它的机器；single 版完全不按角色过滤。
+    """
+    tenant = tenant_id(user)
     with _connection() as con:
         items = servers.list_servers(con, tenant_id=tenant)
-    return {"servers": items, "count": len(items)}
+        scope = roles.server_scope(con, user)
+    visible = _scope(items, scope)
+    return {"servers": visible, "count": len(visible)}
 
 
 @router.post("", status_code=201, summary="登记服务器（port 默认 22）")
@@ -151,11 +175,20 @@ def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> di
     return {"server": created}
 
 
-@router.get("/{server_id}", summary="服务器详情（仅本租户，跨租户 404）")
-def get_server(server_id: int, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+@router.get("/{server_id}", summary="服务器详情（仅本租户 + 角色授权范围，越权 404）")
+def get_server(server_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, object]:
+    """一台机器的详情。
+
+    越权（本角色没被授权这台机器）与跨租户、不存在返回**同一个 404**——不区分原因，
+    否则这个 403/404 的差别就是「该机器存不存在」的探测面。
+    """
+    tenant = tenant_id(user)
     with _connection() as con:
         server = servers.get_server(con, tenant_id=tenant, server_id=server_id)
+        scope = roles.server_scope(con, user)
     if server is None:
+        raise _not_found(server_id)
+    if scope is not None and int(server["id"]) not in scope:
         raise _not_found(server_id)
     return {"server": server}
 

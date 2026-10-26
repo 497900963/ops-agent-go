@@ -13,7 +13,11 @@
    前端只渲染，不做任何业务判断。
 2. 表结构不增列：状态编码见 :mod:`ops_agent.diagnose` 的模块注释。
 3. 租户隔离：``tenant_id`` 只从会话取；别的租户的 task_id 与不存在的 id 一样 404。
-4. 不引入 Redis / 消息队列：时间线用 SSE 直推（轮询库表 + 增量下发），
+4. 角色授权（看板卡 t_2dec723c）：server 版在租户隔离之上再按「角色 → 服务器」过滤——
+   admin 隐含全部，member 只看被授权机器名下的任务，**列表与详情同口径**；未授权的任务
+   按 id 直取返回 404（不是 403，不泄露存在性），发起排查到未授权机器也是 404。
+   single 版完全不按角色过滤。
+5. 不引入 Redis / 消息队列：时间线用 SSE 直推（轮询库表 + 增量下发），
    审批与执行由 :mod:`ops_agent.diagnose` 在后台线程完成。
 
 SSE 契约（``GET /opsapi/tasks/{id}/events``，媒体类型 ``text/event-stream``）：
@@ -30,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
@@ -41,7 +44,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import auth, db, diagnose
+from .. import auth, diagnose, roles, store
 from ..diagnose import (
     APPROVAL_DECISIONS,
     STEP_APPROVAL,
@@ -218,46 +221,39 @@ def _tenant(user: auth.SessionUser) -> int:
     return int(user.tenant_id)
 
 
-def _connect_rw() -> sqlite3.Connection:
+def _connect_rw() -> store.StoreConnection:
     """写连接（建任务 / 审批落库走它）。"""
     return diagnose.connect()
 
 
-def _connect_ro() -> sqlite3.Connection:
+def _connect_ro() -> store.StoreConnection:
     """只读连接：时间线轮询每秒 4 次，不重复跑 DDL、也不占写锁（文档 §运维 WAL）。"""
-    return db.connect_readonly()
+    return store.connect_readonly()
 
 
-def _load(task_id: int, tenant_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _load(
+    task_id: int, tenant_id: int, allowed: list[int] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """取一条任务（含步骤）。``allowed`` = 当前会话被授权的 server_id；``None`` = 不过滤。
+
+    越权（任务挂在未授权机器上）与不存在返回**同一个 404**——不区分原因，否则这个
+    403/404 的差别就是「那台机器上有任务没有」的探测面。
+    """
     con = _connect_ro()
     try:
         task = diagnose.load_task(con, task_id, tenant_id=tenant_id)
         if task is None:
+            raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
+        if allowed is not None and int(task["server_id"]) not in allowed:
             raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
         return task, diagnose.load_steps(con, task_id)
     finally:
         con.close()
 
 
-def _list(tenant_id: int, limit: int, offset: int) -> dict[str, Any]:
-    con = _connect_ro()
-    try:
-        total = con.execute("SELECT COUNT(*) FROM tasks WHERE tenant_id = ?", (tenant_id,)).fetchone()[0]
-        rows = con.execute(
-            """
-            SELECT t.id, t.title, t.status, t.created_at, t.finished_at,
-                   s.name AS server_name, s.host AS server_host
-            FROM tasks t
-            LEFT JOIN servers s ON s.id = t.server_id
-            WHERE t.tenant_id = ?
-            ORDER BY t.created_at DESC, t.id DESC
-            LIMIT ? OFFSET ?
-            """,
-            (tenant_id, int(limit), int(offset)),
-        ).fetchall()
-    finally:
-        con.close()
-    items = [
+def _page_items(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """任务列表页的行 → 对外字段（服务端算好的状态文案，前端只渲染）。"""
+    return [
         {
             "id": row["id"],
             "title": row["title"] or "",
@@ -269,7 +265,52 @@ def _list(tenant_id: int, limit: int, offset: int) -> dict[str, Any]:
         }
         for row in rows
     ]
-    return {"items": items, "total": int(total), "limit": int(limit), "offset": int(offset)}
+
+
+def _scoped_page(
+    con: store.StoreConnection, *, tenant_id: int, allowed: list[int], limit: int, offset: int
+) -> tuple[int, list[dict[str, Any]]]:
+    """角色授权生效时的任务列表（卡 t_2dec723c）：只返回挂在被授权机器上的任务。
+
+    仓储层（``store.TaskRepository``）还没有 server 过滤参数，而 ``store/`` 属于另一张卡，
+    所以这一条路径在接口层直接拼 SQL——SELECT 的列与 ORDER BY 和仓储的 ``list_page``
+    **完全一致**，``COUNT(*)`` 也带同一个条件，COUNT 与分页才不会错位。
+    未授权视图（admin / single）仍走仓储，不重复实现。
+    """
+    placeholders = ",".join("?" for _ in allowed)
+    where = f"t.tenant_id = ? AND t.server_id IN ({placeholders})"
+    params: list[Any] = [int(tenant_id), *allowed]
+    total = con.execute(f"SELECT COUNT(*) FROM tasks t WHERE {where}", params).fetchone()
+    rows = con.execute(
+        f"""
+        SELECT t.id, t.title, t.status, t.created_at, t.finished_at,
+               s.name AS server_name, s.host AS server_host
+        FROM tasks t
+        LEFT JOIN servers s ON s.id = t.server_id
+        WHERE {where}
+        ORDER BY t.created_at DESC, t.id DESC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, int(limit), int(offset)],
+    ).fetchall()
+    return (int(total[0]) if total is not None else 0), [dict(row) for row in rows]
+
+
+def _list(tenant_id: int, limit: int, offset: int, allowed: list[int] | None = None) -> dict[str, Any]:
+    con = _connect_ro()
+    try:
+        if allowed is None:
+            repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
+            total = repo.count(con, tenant_id=tenant_id)
+            rows = repo.list_page(con, tenant_id=tenant_id, limit=limit, offset=offset)
+        elif not allowed:
+            # 一台机器都没被授权：不必下 SQL，也没有可数的任务
+            return {"items": [], "total": 0, "limit": int(limit), "offset": int(offset)}
+        else:
+            total, rows = _scoped_page(con, tenant_id=tenant_id, allowed=allowed, limit=limit, offset=offset)
+    finally:
+        con.close()
+    return {"items": _page_items(rows), "total": int(total), "limit": int(limit), "offset": int(offset)}
 
 
 # ---------------------------------------------------------------------- 路由
@@ -277,25 +318,36 @@ def _list(tenant_id: int, limit: int, offset: int) -> dict[str, Any]:
 
 @router.post("", status_code=201, summary="发起一次排查：建任务 + 后台开始执行，返回初始时间线")
 async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
+    """发起排查。
+
+    server 版只有「被授权」的机器能发起：admin 隐含全部，member 只能对被授权的机器发起，
+    未授权的机器与不存在的机器一样 404——排查会真的连上去执行命令，授权必须在这道拦住。
+    """
     tenant_id = _tenant(user)
     description = payload.description.strip()
     if not description:
         raise HTTPException(status_code=422, detail="description 不能为空")
+    allowed = roles.server_scope_for(user)
 
     con = _connect_rw()
     try:
-        server = con.execute(
-            "SELECT id, name, host, port, ssh_user FROM servers WHERE id = ? AND tenant_id = ?",
-            (int(payload.server_id), tenant_id),
-        ).fetchone()
+        repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
+        server = repo.find_server(con, tenant_id=tenant_id, server_id=payload.server_id)
         if server is None:
             # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
             raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
-        cur = con.execute(
-            "INSERT INTO tasks (tenant_id, server_id, user_id, title, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tenant_id, int(server["id"]), int(user.user_id), description, TASK_RUNNING, _now()),
+        if allowed is not None and int(server["id"]) not in allowed:
+            # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
+            raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
+        task_id = repo.insert(
+            con,
+            tenant_id=tenant_id,
+            server_id=server["id"],
+            user_id=user.user_id,
+            title=description,
+            status=TASK_RUNNING,
+            created_at=_now(),
         )
-        task_id = int(cur.lastrowid)
         con.commit()
     finally:
         con.close()
@@ -313,23 +365,23 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     )
     thread.start()
 
-    task, steps = await run_in_threadpool(_load, task_id, tenant_id)
+    task, steps = await run_in_threadpool(_load, task_id, tenant_id, allowed)
     return {"task": _task_payload(task, steps)}
 
 
-@router.get("", summary="任务列表（本租户，最新在前）：任务历史从排查记录里长出来")
+@router.get("", summary="任务列表（本租户 + 角色授权范围，最新在前）：任务历史从排查记录里长出来")
 async def list_tasks(
     limit: int = Query(20, ge=1, le=MAX_LIMIT, description="每页条数"),
     offset: int = Query(0, ge=0, description="翻页偏移"),
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
-    page = await run_in_threadpool(_list, _tenant(user), limit, offset)
+    page = await run_in_threadpool(_list, _tenant(user), limit, offset, roles.server_scope_for(user))
     return {"source": "tasks", **page}
 
 
-@router.get("/{task_id}", summary="任务详情 + 完整时间线（页面刷新/回放的数据源）")
+@router.get("/{task_id}", summary="任务详情 + 完整时间线（页面刷新/回放的数据源，未授权 404）")
 async def get_task(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user))
+    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
     return {"task": _task_payload(task, steps)}
 
 
@@ -339,7 +391,7 @@ async def list_task_steps(
     after_seq: int = Query(0, ge=0, description="只返回 seq 大于它的步骤（断点续拉/回放）"),
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user))
+    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
     status = str(task.get("status") or TASK_RUNNING)
     last_seq = steps[-1]["seq"] if steps else None
     selected = [step for step in steps if int(step.get("seq") or 0) > after_seq]
@@ -363,7 +415,8 @@ async def task_events(
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> StreamingResponse:
     tenant_id = _tenant(user)
-    await run_in_threadpool(_load, task_id, tenant_id)  # 404 / 越权在这里先拦住
+    allowed = roles.server_scope_for(user)
+    await run_in_threadpool(_load, task_id, tenant_id, allowed)  # 404 / 越权在这里先拦住
     # 断线重连：浏览器会带 Last-Event-ID（= 最后收到的 step 的 seq），只补推更大的 seq
     last_event_id = _last_event_id(request)
 
@@ -376,7 +429,7 @@ async def task_events(
             if await request.is_disconnected():
                 return
             try:
-                snapshot = await run_in_threadpool(_snapshot, task_id, tenant_id)
+                snapshot = await run_in_threadpool(_snapshot, task_id, tenant_id, allowed)
             except HTTPException:
                 yield _sse("end", {"task_id": task_id, "reason": "deleted"})
                 return
@@ -415,9 +468,9 @@ async def task_events(
     )
 
 
-def _snapshot(task_id: int, tenant_id: int) -> dict[str, Any]:
+def _snapshot(task_id: int, tenant_id: int, allowed: list[int] | None = None) -> dict[str, Any]:
     """SSE 的一帧：整份任务快照（含全部步骤，状态已由服务端算好）。"""
-    task, steps = _load(task_id, tenant_id)
+    task, steps = _load(task_id, tenant_id, allowed)
     return {"task": _task_payload(task, steps)}
 
 
@@ -444,7 +497,7 @@ async def approve_task(
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
     tenant_id = _tenant(user)
-    task, _ = await run_in_threadpool(_load, task_id, tenant_id)
+    task, _ = await run_in_threadpool(_load, task_id, tenant_id, roles.server_scope_for(user))
     if task["status"] != TASK_PENDING_APPROVAL:
         raise HTTPException(
             status_code=409,
@@ -461,13 +514,13 @@ async def approve_task(
     )
     if not handled:
         raise HTTPException(status_code=409, detail="审批状态已变化（可能已被处理），请刷新任务")
-    task, steps = await run_in_threadpool(_load, task_id, tenant_id)
+    task, steps = await run_in_threadpool(_load, task_id, tenant_id, roles.server_scope_for(user))
     return {"task": _task_payload(task, steps)}
 
 
 @router.get("/{task_id}/report", summary="排查报告（结构化 sections + metrics + 可读 markdown）")
 async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user))
+    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
     if task["status"] not in TERMINAL_STATUSES:
         raise HTTPException(
             status_code=409,
@@ -485,7 +538,7 @@ async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current
     summary="排查报告 markdown 原文（下载/复制用）",
 )
 async def get_report_markdown(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> PlainTextResponse:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user))
+    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
     if task["status"] not in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="排查还没结束，结束后才能导出报告")
     report = await run_in_threadpool(

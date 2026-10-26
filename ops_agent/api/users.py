@@ -20,14 +20,13 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import contextmanager
 from typing import Any, Iterator, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import audit, auth, users
+from .. import audit, auth, store, users
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -117,41 +116,37 @@ def admin(user: auth.SessionUser = Depends(auth.require_admin)) -> auth.SessionU
 
 
 @contextmanager
-def _connection() -> Iterator[sqlite3.Connection]:
+def _connection() -> Iterator[store.StoreConnection]:
     try:
         con = users.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
         yield con
-    except sqlite3.IntegrityError as exc:  # 唯一约束 / 外键（并发重复建号、租户被并发改掉）
+    except store.ConstraintViolation as exc:  # 唯一约束 / 外键（并发重复建号、租户被并发改掉）
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
-    except sqlite3.OperationalError as exc:  # 没跑 init-db / 表被删 → 503，不是 401
+    except store.Unavailable as exc:  # 没跑 init-db / 表被删 → 503，不是 401
         raise auth.DatabaseUnavailable(f"{users.TABLE} 表不可用：{exc}") from exc
     finally:
         con.close()
 
 
 @contextmanager
-def _write(con: sqlite3.Connection) -> Iterator[None]:
+def _write(con: store.StoreConnection) -> Iterator[None]:
     """把「改用户 + 写审计」捆进一个事务：要么都落盘，要么都不落盘。
 
     审计不能是事后补写——写成功了日志没写上去就等于没有审计，那这条卡的验收标准就没达成。
+    事务语法（BEGIN IMMEDIATE / COMMIT / ROLLBACK）收在仓储层，这里只见语义方法。
     """
-    con.execute("BEGIN IMMEDIATE")
-    try:
+    with con.transaction():
         yield
-        con.execute("COMMIT")
-    except BaseException:
-        con.execute("ROLLBACK")
-        raise
 
 
 def _not_found(user_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"用户不存在：id={user_id}")
 
 
-def _with_tenant(con: sqlite3.Connection, item: dict[str, Any]) -> dict[str, Any]:
+def _with_tenant(con: store.StoreConnection, item: dict[str, Any]) -> dict[str, Any]:
     """补 ``tenant_name``（页面列「所属租户」用）；租户已删或未绑租户时为 null。"""
     out = dict(item)
     out["tenant_name"] = users.tenant_name(con, tenant_id=out.get("tenant_id"))
@@ -172,7 +167,7 @@ def _audit_tenant_id(actor: auth.SessionUser, target: dict[str, Any] | None) -> 
 
 
 def _record(
-    con: sqlite3.Connection,
+    con: store.StoreConnection,
     *,
     actor: auth.SessionUser,
     tenant_id: int,
