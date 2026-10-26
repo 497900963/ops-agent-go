@@ -11,10 +11,11 @@
 - **数据访问走仓储层**（卡 t_04f83b09 的 ``store``）：本模块只调语义方法，不拼 SQL。
 
 明文只活一瞬：接口收明文 → :func:`encrypt_api_key` → 落库 → 丢弃；
-:func:`decrypt_api_key` 只在真正要发请求的那一次被调用，明文不进日志、不进审计、
-不进任何响应体。
+:func:`row_to_config` 解出来的 :class:`ops_agent.llm.base.ModelConfig` 只用于
+**这一次**模型调用。明文不进日志、不进审计、不进任何响应体。
 
-本卡只做到「表 + 部分唯一索引 + 仓储方法 + 密钥加解密封装」：不接适配层、不接排查流程。
+本模块只做「配置 + 协议适配 + 连通性测试」，**不把模型接进排查流程**
+（那是下一张卡；:func:`active_config` 留的就是那条卡的读取入口，读不到时返回 None）。
 """
 
 from __future__ import annotations
@@ -23,7 +24,8 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from . import crypto, store
+from . import crypto, llm, store
+from .llm.base import TEST_TIMEOUTS, Completion, ModelConfig as ModelConfigData
 
 __all__ = [
     "TABLE",
@@ -38,6 +40,10 @@ __all__ = [
     "MAX_MAX_TOKENS",
     "TEMPERATURE_MIN",
     "TEMPERATURE_MAX",
+    "TEST_SYSTEM",
+    "TEST_MESSAGES",
+    "TEST_PROMPT_MAX_TOKENS",
+    "SAMPLE_MAX_CHARS",
     "DECRYPT_ERRORS",
     "ModelConfigNotFound",
     "ModelConfigError",
@@ -51,6 +57,7 @@ __all__ = [
     "encrypt_api_key",
     "decrypt_api_key",
     "to_meta",
+    "row_to_config",
     "list_all",
     "get_meta",
     "get_row",
@@ -60,6 +67,8 @@ __all__ = [
     "activate",
     "deactivate",
     "delete",
+    "active_config",
+    "test_request",
 ]
 
 #: 模型池表名（系统级配置，没有 tenant_id）
@@ -82,9 +91,8 @@ META_FIELDS: tuple[str, ...] = (
     "api_key_fingerprint",
 )
 
-#: 协议值域：与库级 CHECK（schema.sql 的 ``model_configs.protocol``）保持同一口径。
-#: 适配层要复用这份常量时从这里取，别各自再抄一份。
-PROTOCOLS: tuple[str, ...] = ("anthropic", "openai")
+#: 协议值域与库级 CHECK、llm 适配层共用一份（不在这复述，避免三份口径漂移）
+PROTOCOLS: tuple[str, ...] = llm.base.PROTOCOLS
 
 #: ``api_key_fingerprint``：密文的短指纹（``sha256:`` + sha256(密文) 前 8 位 hex）。
 #: 8 位只为让页面一眼认出「是这一条」，不是标识符，也不参与任何安全判定。
@@ -102,13 +110,21 @@ MAX_MAX_TOKENS = 200_000
 TEMPERATURE_MIN = 0.0
 TEMPERATURE_MAX = 2.0
 
+#: 连通性测试的预算与回显：够模型回一句就行，别在大预算上跑
+TEST_PROMPT_MAX_TOKENS = 512
+#: 响应里 sample 的截断长度（卡面口径）
+SAMPLE_MAX_CHARS = 120
+
+#: 连通性测试的最小真实请求（固定文案，不含任何用户数据，也不进审计）
+TEST_SYSTEM = "你是 ops-agent 的连通性自检。"
+TEST_MESSAGES: list[dict[str, str]] = [{"role": "user", "content": "连通性自检：请只回复 OK。"}]
+
 #: 解密链路可能出的错（age 密钥换了 / 密文损坏 / pyrage 缺失）
 DECRYPT_ERRORS: tuple[type[Exception], ...] = (
     crypto.DecryptFailed,
     crypto.IdentityMissing,
     crypto.CryptoUnavailable,
 )
-
 
 class ModelConfigNotFound(LookupError):
     """模型配置不存在（对外 404）。"""
@@ -258,6 +274,18 @@ def to_meta(row: Mapping[str, Any] | dict[str, Any]) -> dict[str, Any]:
     return {field: meta[field] for field in META_FIELDS}
 
 
+def row_to_config(row: Mapping[str, Any] | dict[str, Any]) -> ModelConfigData:
+    """一行（含密文）→ 内存表示（**含明文密钥**，只用于这一次调用）。"""
+    return ModelConfigData(
+        protocol=str(row["protocol"]),
+        base_url=str(row["base_url"]),
+        model=str(row["model"]),
+        api_key=decrypt_api_key(bytes(row.get("api_key_blob") or b"")),
+        max_tokens=row.get("max_tokens"),
+        temperature=row.get("temperature"),
+    )
+
+
 # ------------------------------------------------------------------------ 读
 
 
@@ -285,6 +313,18 @@ def get_row(con: store.StoreConnection, config_id: int) -> dict[str, Any] | None
 def find_by_name(con: store.StoreConnection, name: str) -> int | None:
     """按名字找 id：POST 的 409 判定用。"""
     return repo().find_by_name(con, name=name)
+
+
+def active_config(con: store.StoreConnection) -> ModelConfigData | None:
+    """当前启用中那条配置的内存表示；没有启用任何模型时返回 None。
+
+    这是给排查引擎（下一张卡）留的读取入口：读到 None 就该降级到规则表，
+    页面也要显式提示「当前未启用任何模型」。本卡只留接口，不改 diagnose / engine。
+    """
+    row = repo().get_enabled_model_config(con)
+    if row is None:
+        return None
+    return row_to_config(row)
 
 
 # ------------------------------------------------------------------------ 写
@@ -430,3 +470,25 @@ def delete(con: store.StoreConnection, *, config_id: int) -> bool:
     age 密钥不动（它是全实例共用的，别的凭证还在用）。
     """
     return repo().delete_model_config(con, config_id=config_id)
+
+
+# ------------------------------------------------------------------------ 连通性测试
+
+
+async def test_request(config: ModelConfigData) -> Completion:
+    """发一条最小真实请求（流式），收拢成一个 :class:`Completion`。
+
+    不发重试（``retries=0``）：连通性测试要的是「配置对不对」，不是「网络抖没抖」；
+    重试会拉长失败反馈，也让审计里的耗时失真。
+    失败永远变成 ``error`` 事件而不是异常（适配器契约），所以这里不会抛。
+    """
+    adapter = llm.make_adapter(config)
+    return await llm.gather(
+        adapter.stream(
+            TEST_MESSAGES,
+            system=TEST_SYSTEM,
+            max_tokens=TEST_PROMPT_MAX_TOKENS,
+            timeouts=TEST_TIMEOUTS,
+            retries=0,
+        )
+    )

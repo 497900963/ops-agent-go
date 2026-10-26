@@ -26,6 +26,7 @@ from .audit_logs import router as audit_logs_router
 from .auth import router as auth_router
 from .credentials import router as credentials_router
 from .kb import router as kb_router
+from .models import router as models_router
 from .overview import router as overview_router
 from .roles import router as roles_router
 from .servers import router as servers_router
@@ -96,6 +97,10 @@ def build_router(mode: str | None = None) -> APIRouter:
 
     # 知识库：向量检索（top-k chunk + 来源，按会话的 tenant_id 过滤）
     router.include_router(kb_router)
+
+    # 模型池：全局多套模型配置 + 单选启用 + 连通性测试（admin only）
+    # 单机版也注册——模型池是系统级配置，不按租户也不按产品线分（两个 mode 都要配模型）
+    router.include_router(models_router)
 
     # 租户管理：增 / 删 / 改 / 查（admin only；name 去空白后唯一，有引用不许删）
     # 单机版也注册——「客户（租户）」在单机版用于分组
