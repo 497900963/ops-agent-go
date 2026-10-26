@@ -19,7 +19,7 @@
 | 项 | 决策 | 依据 |
 |---|---|---|
 | 语言 | **Python** | 后端 pipeline 型 agent，Python 生态最深；用户全栈 Python；与现有服务一致 |
-| Agent SDK | **分阶段**：①自用/验证期**不需要**——Hermes 本体就是 agent runtime（工具调用、SSH 后端、cron、记忆），"垂直"体现在 skill（Markdown 写排查流程）+ 知识库上；②现在开发独立 agent 服务：**Claude Agent SDK（Python 版）首选**——不绑 Anthropic 官方模型，经 `ANTHROPIC_BASE_URL` 可接任何实现 Anthropic Messages 协议的网关（官方网关协议文档确认；WorkBuddy 中转已在 tools 机验证跑通，SenseNova 协议兼容性待实测）；备选 LangGraph（需更细审批卡点/断点续跑时） | SDK 是"起新服务"时用的，不是"给 Hermes 加能力"时用的 |
+| Agent SDK | **分阶段**：①自用/验证期**不需要**——Hermes 本体就是 agent runtime（工具调用、SSH 后端、cron、记忆），"垂直"体现在 skill（Markdown 写排查流程）+ 知识库上；②现在开发独立 agent 服务：**LangGraph 首选**——2026-10-26 用户确认「定位问题必须由模型自己排查」，即 planner 由 LLM 驱动、按工具结果决定下一步，不是固定 DAG。选它的判据正是原文档给它的括号：「需更细审批卡点/断点续跑时」——我们的核心卖点就是这两条：危险命令挂审批卡等人（可能跨小时、跨进程重启），每一步要落 task_steps 可回放。`interrupt()` + SQLite checkpointer（`thread_id` = tasks.id）直接对上，不需要 Redis。**Claude Agent SDK 降为「无人工中断的一次性任务」场景**：它的 session 在进程内，人工审批跨小时与重启续跑是弱项。模型客户端（Messages / Chat Completions）单独一层，用 httpx + 自写 SSE 适配，不引 anthropic/openai 官方 SDK | SDK/框架是"起新服务"时用的，不是"给 Hermes 加能力"时用的 |
 | Hermes 侧能力 | **skill（Markdown）**，零代码 | 给自有工作流加能力时用 |
 | 备选 | Pi（极简 harness，省 token）；DSH 插件（TS，仅当目标生态是 DSH 时） | 暂不启用 |
 
@@ -52,6 +52,34 @@
 - **API-first**：agent 能力走 API 暴露，前端只是壳——今天飞书，明天 Web 页面，后端不用重写。
 - **部署模式：双模式**（2026-10-23 用户确认大小客户都有）：小客户走**中央通用工具**（agent 在己方 Oracle，SSH 连各客户服务器排查）；大客户走 **B 模式**（agent 部署在客户内网服务器，满足合规/数据不出内网要求）。
 - **差异化卖点**（用户让记下）：凭证加密保管、专用运维账号（sudo 指定命令，不拿 root）、全部操作留审计日志——这是涨价资本。
+
+## 排查引擎（2026-10-26 定：模型自己定位）
+
+用户明确：**运维定位问题必须由模型自己排查**，不是关键词规则表。所以 planner 由 LLM 驱动：
+看现场 → 判断 → 决定下一个命令 → 看结果 → 再判断，直到能下结论或需要动手。
+
+**工具集**（就这几个，别膨胀）
+
+| 工具 | 作用 | 闸门 |
+|---|---|---|
+| `run_readonly(cmd)` | 跑只读命令（复用 SshExecutor / LocalExecutor） | 过 `DANGEROUS_RULES` |
+| `read_file(path, n)` | 看日志尾巴（等价 `tail -n`） | 同上 |
+| `kb_search(q)` | 查 SOP / 历史案例（sqlite-vec） | — |
+| `propose_fix(cmd)` | 提议动手 | **必挂审批卡**，未批准不执行 |
+| `finish(report)` | 收尾出报告 | — |
+
+**编排**：LangGraph `StateGraph`；`thread_id` = `tasks.id`；危险操作走 `interrupt()`，人批准后从检查点续跑；
+checkpointer 用 SQLite（不引 Redis）。服务重启、盒子挂起后仍能续。
+
+**四条硬约束**
+
+1. **证据绑定**：报告里每条结论必须能点回「哪条命令、哪段输出」。模型输出结构化
+   `{结论, 证据:[step_id, 输出片段]}`，校验片段真在该步输出里，否则该结论判无效。
+2. **上下文成本**：工具层截断输出（头 50 行 + 尾 200 行 + 总行数），需要细节再定向取。
+3. **可测性**：录制回放——真实会话逐步落盘，回放时喂录制好的模型输出，断言工具调用序列与审批行为。
+4. **降级**：没配模型 / 模型不可用 → 退回规则表（`diagnose.py` 现有实现），保证「至少还能查」。
+
+**边界**：LLM 只能「建议」，`DANGEROUS_RULES` 是硬闸门，模型无权跳过审批。这条不随模型能力提升而放宽。
 
 ## 部署
 
