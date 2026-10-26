@@ -57,9 +57,10 @@ def test_static_dir_is_real_export_not_placeholder():
     assert (STATIC / "404.html").is_file()
 
 
-#: 6 条路由：总览 / · 服务器 /servers · 用户 /users · 租户 /tenants ·
-#: 智能排查 /diagnose · 审计日志 /audit（看板卡 t_5e63d763 加了三条管理路由）。
-ROUTES = ("audit", "diagnose", "login", "servers", "tenants", "users")
+#: 7 条路由：总览 / · 服务器 /servers · 用户 /users · 租户/客户 /tenants ·
+#: 智能排查 /diagnose · 审计日志 /audit · 模型配置 /settings。
+#: t_5e63d763 加了三条管理路由，t_586205e6 加了模型配置（单机/服务器两版共用一份全局模型池）。
+ROUTES = ("audit", "diagnose", "login", "servers", "settings", "tenants", "users")
 
 
 def test_every_route_has_index_html():
@@ -86,7 +87,16 @@ def test_design_principles_landed_in_css():
 def test_same_process_serves_pages_and_api():
     """一个 FastAPI 应用同时出页面与接口：/ 与各路由 200 html，/opsapi/* 仍走接口。"""
     with TestClient(create_app()) as client:
-        for path in ("/", "/audit/", "/diagnose/", "/login/", "/servers/", "/users/", "/tenants/"):
+        for path in (
+            "/",
+            "/audit/",
+            "/diagnose/",
+            "/login/",
+            "/servers/",
+            "/settings/",
+            "/users/",
+            "/tenants/",
+        ):
             resp = client.get(path)
             assert resp.status_code == 200, (path, resp.status_code)
             assert "text/html" in resp.headers["content-type"], path
@@ -122,7 +132,7 @@ def test_admin_routes_guarded_by_backend_and_render_client_side():
     assert "user.role === 'admin'" in layout or 'user?.role === "admin"' in layout, "导航过滤要看 role"
 
     nav = (WEB / "components" / "Nav.tsx").read_text(encoding="utf-8")
-    for href in ("/servers/", "/users/", "/tenants/"):
+    for href in ("/servers/", "/users/", "/tenants/", "/settings/"):
         assert f'href: "{href}"' in nav, f"导航里缺少 {href}"
     assert "adminOnly: true" in nav
 

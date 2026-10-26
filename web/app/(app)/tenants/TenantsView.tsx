@@ -1,8 +1,13 @@
 "use client";
 
 /**
- * 租户管理页（看板卡 t_5e63d763）：
- * 表格 = 名称 / 服务器数 / 用户数 / 建租户时间 + 新增 / 改名 / 删除。
+ * 租户 / 客户管理页（看板卡 t_5e63d763 + t_586205e6）。
+ *
+ * 同一张表、两种叫法——数据源都是 `GET /opsapi/tenants`，只有 `mode` 决定它叫「租户」还是
+ * 「客户」，以及列表显示哪几列：
+ * - `server` 租户是账号与机器的隔离单元：名称 / 服务器数 / 用户数 / 建租户时间；
+ * - `single` 客户是运维自己给客户分组的标签：表单**只有 `name` 一个字段**，列表显示
+ *   服务器数 / 最近排查时间（`last_diagnose_at`，只在 single 由后端附在租户行上）。
  *
  * 数据全走 `/opsapi`：
  *   - `GET    /tenants`    列表（admin only，含 servers / users 计数）
@@ -19,7 +24,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 
-import { ApiError, apiFetch } from "@/lib/api";
+import { ApiError, apiFetch, authMe, DEFAULT_MODE, type OpsMode } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 
 type TenantRow = {
@@ -28,6 +33,8 @@ type TenantRow = {
   created_at: string;
   servers: number;
   users: number;
+  /** 客户视图字段（卡 t_586205e6）：该客户最近一次排查的时间；`server` 下没有这个键。 */
+  last_diagnose_at?: string | null;
 };
 
 type TenantListResponse = { tenants: TenantRow[]; count: number };
@@ -50,12 +57,19 @@ function formatLocal(iso: string | null | undefined): string {
   );
 }
 
+/** 页面上的名词：单机版叫「客户」，服务器版叫「租户」（与导航、顶栏同一口径）。 */
+function scopeWord(mode: OpsMode): string {
+  return mode === "single" ? "客户" : "租户";
+}
+
 function TenantModal({
   mode,
+  noun,
   onSubmit,
   onCancel,
 }: {
   mode: Exclude<ModalMode, null>;
+  noun: string;
   onSubmit: (name: string) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -86,7 +100,7 @@ function TenantModal({
     }
   }
 
-  const title = isEdit ? `改名 · ${mode.tenant.name}` : "新建租户";
+  const title = isEdit ? `改名 · ${mode.tenant.name}` : `新建${noun}`;
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title}>
@@ -100,7 +114,7 @@ function TenantModal({
 
         <form className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
           <label className="field">
-            <span>租户名称（唯一，去空白）</span>
+            <span>{noun}名称（唯一，去空白）</span>
             <input
               className="input"
               required
@@ -111,7 +125,7 @@ function TenantModal({
             />
           </label>
           <span className="section-note">
-            租户是账号与机器的隔离单元；改名后立即生效，重名会被后端 409 拦下。
+            名称是本页唯一的可编辑字段：改名后立即生效，重名会被后端 409 拦下。
           </span>
           {error ? (
             <div className="form-error" role="alert">
@@ -123,7 +137,7 @@ function TenantModal({
 
         <div className="modal-foot">
           <span className="section-note">
-            删除租户前，先把账号与机器迁移走；否则后端会带计数 409。
+            删除{noun}前，先把账号与机器迁移走；否则后端会带计数 409。
           </span>
           <div className="page-actions">
             <button className="btn btn-ghost" disabled={busy} onClick={onCancel} type="button">
@@ -147,6 +161,23 @@ export function TenantsView() {
   const [error, setError] = useState<LoadError | null>(null);
   const [modal, setModal] = useState<ModalMode | null>(null);
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
+
+  // mode 只从 /auth/me 拿（静态导出拿不到运行期配置）：它决定页面叫「客户」还是「租户」
+  useEffect(() => {
+    let cancelled = false;
+    authMe()
+      .then((body) => {
+        if (!cancelled && body) setMode(body.mode);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const noun = scopeWord(mode);
+  const isCustomer = mode === "single";
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -160,13 +191,13 @@ export function TenantsView() {
         return;
       }
       setError({
-        message: err instanceof Error ? err.message : "读取租户列表失败",
+        message: err instanceof Error ? err.message : `读取${noun}列表失败`,
         status: err instanceof ApiError ? err.status : 0,
       });
     } finally {
       setLoading(false);
     }
-  }, [router]);
+  }, [noun, router]);
 
   useEffect(() => {
     void load();
@@ -194,7 +225,7 @@ export function TenantsView() {
   }
 
   async function handleDelete(row: TenantRow) {
-    if (!window.confirm(`删除租户「${row.name}」？`)) return;
+    if (!window.confirm(`删除${noun}「${row.name}」？`)) return;
     setBusy(true);
     try {
       try {
@@ -220,10 +251,11 @@ export function TenantsView() {
     <main className="page">
       <div className="page-head">
         <div>
-          <h2 className="page-title">租户</h2>
+          <h2 className="page-title">{noun}</h2>
           <p className="page-sub">
-            租户是账号与机器的隔离单元。删除失败会显示后端给的计数（还有 N 台机器 /
-            M 个账号 / K 条审计记录）。
+            {isCustomer
+              ? "单机版把租户当客户用：给客户分组，机器挂到客户下面。表单只有名称一个字段，列表显示每个客户的服务器数与最近排查时间。"
+              : "租户是账号与机器的隔离单元。删除失败会显示后端给的计数（还有 N 台机器 / M 个账号 / K 条审计记录）。"}
           </p>
         </div>
         <div className="page-actions">
@@ -233,7 +265,7 @@ export function TenantsView() {
           </button>
           <button className="btn btn-primary" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
             <Icon name="plus" size={16} />
-            新建租户
+            新建{noun}
           </button>
         </div>
       </div>
@@ -241,7 +273,7 @@ export function TenantsView() {
       {error ? (
         <div className="error-banner" role="alert">
           <div>
-            <strong>读取租户列表失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
+            <strong>读取{noun}列表失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className="alert-detail">{error.message}</p>
           </div>
           <button className="btn btn-ghost" type="button" onClick={() => void load()} disabled={loading}>
@@ -253,8 +285,8 @@ export function TenantsView() {
       <section className="panel">
         <div className="panel-head">
           <div>
-            <h3>租户列表</h3>
-            <p>名称 / 服务器数 / 用户数 / 建租户时间。</p>
+            <h3>{noun}列表</h3>
+            <p>{isCustomer ? "名称 / 服务器数 / 最近排查时间。" : "名称 / 服务器数 / 用户数 / 建租户时间。"}</p>
           </div>
           <span className="mini-tag">{loading ? "加载中" : `${rows.length} 个`}</span>
         </div>
@@ -264,17 +296,62 @@ export function TenantsView() {
             <span className="empty-icon">
               <Icon name="clock" size={22} />
             </span>
-            <h4 className="empty-title">正在读取租户列表…</h4>
+            <h4 className="empty-title">正在读取{noun}列表…</h4>
           </div>
         ) : rows.length === 0 ? (
           <div className="empty">
             <span className="empty-icon">
               <Icon name="book" size={22} />
             </span>
-            <h4 className="empty-title">还没有任何租户</h4>
+            <h4 className="empty-title">还没有任何{noun}</h4>
             <p className="empty-desc">
-              点右上角「新建租户」；账号与机器都需要绑定到一个租户。
+              {isCustomer
+                ? "点右上角「新建客户」；新增服务器时要选一个客户，机器的租户归属就跟着它走。"
+                : "点右上角「新建租户」；账号与机器都需要绑定到一个租户。"}
             </p>
+          </div>
+        ) : isCustomer ? (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th className="num">服务器数</th>
+                  <th>最近排查时间</th>
+                  <th style={{ textAlign: "right" }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="data-name">
+                      <span>#{row.id}</span>
+                      <span style={{ marginLeft: 8 }}>{row.name}</span>
+                    </td>
+                    <td className="num">{row.servers}</td>
+                    <td className="data-time">{formatLocal(row.last_diagnose_at)}</td>
+                    <td>
+                      <div className="row-actions">
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setModal({ mode: "edit", tenant: row })}
+                          type="button"
+                        >
+                          改名
+                        </button>
+                        <button
+                          className="btn btn-danger btn-sm"
+                          onClick={() => void handleDelete(row)}
+                          type="button"
+                        >
+                          删除
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         ) : (
           <div className="table-wrap">
@@ -327,6 +404,7 @@ export function TenantsView() {
       {modal ? (
         <TenantModal
           mode={modal}
+          noun={noun}
           onSubmit={(name) => handleSubmit(name)}
           onCancel={() => setModal(null)}
         />

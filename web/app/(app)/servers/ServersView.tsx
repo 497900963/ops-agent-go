@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * 服务器管理页（看板卡 t_5e63d763）：
+ * 服务器管理页（看板卡 t_5e63d763 + t_586205e6）：
  * 表格 = 名称 / host:port / ssh_user / 凭证状态 / 最近采集时间 / 在线状态。
  *
  * 数据全走 `/opsapi`：
@@ -9,9 +9,16 @@
  *   - `POST /servers`             新增（一次录完 name / host / port / ssh_user + 凭证）
  *   - `POST /servers/{id}/credential`  轮换凭证
  *   - `DELETE /servers/{id}`     删除（有凭证默认 409，cascade 才连凭证一起删）
+ *   - `GET  /tenants`             客户列表（单机版「当前客户」筛选 + 新增时选客户）
  *
  * 前端**不做**业务判断：凭证状态、在线状态、错误文案（"还有 N 台关联凭证"）全部由后端下发，
  * 这里只上色和排版。
+ *
+ * 客户维度（卡 t_586205e6，只影响 `single`）：
+ * - 表头可选「当前客户」，默认**全部客户**；选择写进会话上下文（跨页面共享，见 lib/api）；
+ * - 有多个客户时按客户分组显示，只有一个客户就平铺，不做多余的一层壳；
+ * - 新增服务器**必须选客户**（下拉，不是手填 id）；`server` 版没有这个字段——机器挂在
+ *   会话租户下，由后端决定，页面不给选（多租户隔离的边界在库，不在表单）。
  *
  * 新增弹窗一次录完表单四件套 + 凭证：提交成功后凭证输入框立刻清空、不回显（凭证只在
  * 提交瞬间出现在内存里，成功/失败都不留）。
@@ -20,10 +27,21 @@
  * + `.btn` / `.btn-primary` / `.btn-danger` + `.modal-overlay`。
  */
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 
-import { ApiError, apiFetch } from "@/lib/api";
+import {
+  ApiError,
+  activeCustomerId,
+  apiFetch,
+  authMe,
+  DEFAULT_MODE,
+  listCustomers,
+  onActiveCustomerChange,
+  setActiveCustomerId,
+  type Customer,
+  type OpsMode,
+} from "@/lib/api";
 import { Icon } from "@/components/Icon";
 
 /** GET /opsapi/servers 的一行（表结构 servers：id / name / host / port / ssh_user / created_at）。 */
@@ -59,6 +77,8 @@ type ServerForm = {
   host: string;
   port: string;
   ssh_user: string;
+  /** 客户 id（只 `single` 用）：从下拉选，不是手填；编辑服务器时不改客户归属。 */
+  tenant_id: string;
   kind: "ssh_key" | "password";
   private_key: string;
   passphrase: string;
@@ -70,6 +90,7 @@ const EMPTY_FORM: ServerForm = {
   host: "",
   port: "22",
   ssh_user: "",
+  tenant_id: "",
   kind: "ssh_key",
   private_key: "",
   passphrase: "",
@@ -94,10 +115,16 @@ function formatLocal(iso: string | null | undefined): string {
 /** 弹窗主体：新增 / 编辑共用。提交后凭证字段立刻清空。 */
 function ServerFormModal({
   mode,
+  customers,
+  pickCustomer,
   onSubmit,
   onCancel,
 }: {
   mode: Exclude<ModalState, null>;
+  /** `single` 下的客户下拉数据；`server` 下为空（机器挂在会话租户下，不选）。 */
+  customers: Customer[];
+  /** 是否需要选客户（`single` 新增 = true；编辑与 `server` 版 = false）。 */
+  pickCustomer: boolean;
   onSubmit: (form: ServerForm) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -108,6 +135,7 @@ function ServerFormModal({
           host: mode.server.host,
           port: String(mode.server.port),
           ssh_user: mode.server.ssh_user,
+          tenant_id: "",
           kind: "ssh_key",
           private_key: "",
           passphrase: "",
@@ -165,6 +193,32 @@ function ServerFormModal({
         </div>
 
         <form className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
+          {pickCustomer ? (
+            <label className="field">
+              <span>客户（机器挂在这个客户下面）</span>
+              <select
+                className="input filter-select"
+                required
+                value={form.tenant_id}
+                onChange={(event) => patch("tenant_id", event.target.value)}
+              >
+                <option value="" disabled>
+                  选择客户…
+                </option>
+                {customers.map((customer) => (
+                  <option key={customer.id} value={customer.id}>
+                    {customer.name}
+                    {customer.servers > 0 ? `（${customer.servers} 台机器）` : ""}
+                  </option>
+                ))}
+              </select>
+              {customers.length === 0 ? (
+                <span className="section-note">
+                  还没有客户：先到「客户」页建一个，再回来登记机器。
+                </span>
+              ) : null}
+            </label>
+          ) : null}
           <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <label className="field" style={{ margin: 0 }}>
               <span>名称</span>
@@ -345,6 +399,36 @@ export function ServersView() {
   const [error, setError] = useState<LoadError | null>(null);
   const [modal, setModal] = useState<ModalState>(null);
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
+  const [customers, setCustomers] = useState<Customer[]>([]);
+  const [activeCustomer, setActiveCustomer] = useState<number | null>(null);
+
+  // mode 与「当前客户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
+  useEffect(() => {
+    let cancelled = false;
+    setActiveCustomer(activeCustomerId());
+    const unsubscribe = onActiveCustomerChange((customerId) => setActiveCustomer(customerId));
+    authMe()
+      .then(async (body) => {
+        if (cancelled || !body) return;
+        setMode(body.mode);
+        // 客户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有客户」处理，
+        // 页面照旧只显示本租户的机器，不因为下拉取不到而报错。
+        const list = await listCustomers().catch(() => [] as Customer[]);
+        if (!cancelled) setCustomers(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  const isCustomerScope = mode === "single";
+  const customerById = useMemo(
+    () => new Map(customers.map((customer) => [customer.id, customer.name])),
+    [customers],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -379,6 +463,29 @@ export function ServersView() {
 
   const credByServer = new Map(credentials.map((c) => [c.server_id, c]));
 
+  /** 当前客户筛选：只影响显示，不改后端作用域（会话上下文由 lib/api 的切换器持有）。 */
+  const visibleRows = useMemo(() => {
+    if (activeCustomer == null) return rows;
+    return rows.filter((row) => row.tenant_id === activeCustomer);
+  }, [rows, activeCustomer]);
+
+  /** 按客户分组（只有多个客户才分：单组分组是纯噪音）。 */
+  const grouped = useMemo(() => {
+    if (!isCustomerScope || customers.length < 2) return null;
+    const map = new Map<number, ServerRow[]>();
+    for (const row of visibleRows) {
+      const list = map.get(row.tenant_id) ?? [];
+      list.push(row);
+      map.set(row.tenant_id, list);
+    }
+    return [...map.entries()].sort((a, b) => a[0] - b[0]);
+  }, [isCustomerScope, customers, visibleRows]);
+
+  async function handleCustomerChange(value: string) {
+    const next = value === "all" ? null : Number(value);
+    void setActiveCustomerId(next);
+  }
+
   async function handleSubmit(form: ServerForm) {
     setBusy(true);
     try {
@@ -396,6 +503,11 @@ export function ServersView() {
           body: JSON.stringify(payload),
         });
       } else {
+        // 单机版新增必须选客户：客户 id 从下拉来（不是手填），跟着请求体一起送。
+        // 服务器版不带这个字段——机器挂会话租户，后端不接受前端传 tenant_id。
+        if (isCustomerScope && form.tenant_id !== "") {
+          payload.tenant_id = Number(form.tenant_id);
+        }
         await apiFetch<{ server: ServerRow }>("/servers", {
           method: "POST",
           body: JSON.stringify(payload),
@@ -468,6 +580,65 @@ export function ServersView() {
     }
   }
 
+  /** 一台机器的表格行；分组渲染和平铺渲染共用这一份，避免两套列定义。 */
+  function renderServerRow(row: ServerRow) {
+    const cred = credByServer.get(row.id);
+    return (
+      <tr key={row.id}>
+        <td className="data-name">{row.name}</td>
+        <td className="data-host">
+          {row.host}:{row.port}
+        </td>
+        <td className="data-host">{row.ssh_user}</td>
+        <td>
+          {cred ? (
+            <span className="badge badge-ok" title={`指纹 ${cred.fingerprint}`}>
+              <span className="dot" aria-hidden="true" />
+              {cred.kind === "ssh_key" ? "SSH 密钥" : "密码"}
+              <span style={{ opacity: 0.7 }}>· 更新于 {formatLocal(cred.updated_at)}</span>
+            </span>
+          ) : (
+            <span className="badge badge-warn">
+              <span className="dot" aria-hidden="true" />
+              未录入凭证
+            </span>
+          )}
+        </td>
+        <td className="data-time">{formatLocal(row.created_at)}</td>
+        <td>
+          <RowActions
+            row={row}
+            hasCredential={cred !== undefined}
+            onEdit={(r) => setModal({ mode: "edit", server: r })}
+            onDelete={(r) => void handleDelete(r)}
+            onDeleteCredential={(r) => void handleDeleteCredential(r)}
+          />
+        </td>
+      </tr>
+    );
+  }
+
+  /** 分组头：只有按客户分组（single 且 ≥2 个客户）时才插这一行。 */
+  function renderCustomerHeader(customerId: number, name: string, count: number) {
+    return (
+      <tr key={`group-${customerId}`}>
+        <td
+          colSpan={6}
+          style={{
+            padding: "14px 16px 6px",
+            borderBottom: "none",
+            background: "transparent",
+          }}
+        >
+          <strong style={{ fontSize: 13, letterSpacing: "0.02em" }}>{name}</strong>
+          <span className="mini-tag" style={{ marginLeft: 10 }}>
+            {count} 台
+          </span>
+        </td>
+      </tr>
+    );
+  }
+
   return (
     <main className="page">
       <div className="page-head">
@@ -508,7 +679,26 @@ export function ServersView() {
             <h3>纳管机器</h3>
             <p>名称 / host:port / ssh_user / 凭证状态 / 建机时间。</p>
           </div>
-          <span className="mini-tag">{loading ? "加载中" : `${rows.length} 台`}</span>
+          <div className="page-actions">
+            {isCustomerScope && customers.length > 0 ? (
+              <label className="field" style={{ margin: 0, minWidth: 180 }}>
+                <span>当前客户</span>
+                <select
+                  className="input filter-select"
+                  value={activeCustomer == null ? "all" : String(activeCustomer)}
+                  onChange={(event) => void handleCustomerChange(event.target.value)}
+                >
+                  <option value="all">全部客户</option>
+                  {customers.map((customer) => (
+                    <option key={customer.id} value={customer.id}>
+                      {customer.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            <span className="mini-tag">{loading ? "加载中" : `${visibleRows.length} 台`}</span>
+          </div>
         </div>
 
         {loading && rows.length === 0 ? (
@@ -529,6 +719,16 @@ export function ServersView() {
               提交后凭证字段立刻清空、不回显。
             </p>
           </div>
+        ) : visibleRows.length === 0 ? (
+          <div className="empty">
+            <span className="empty-icon">
+              <Icon name="server" size={22} />
+            </span>
+            <h4 className="empty-title">这个客户下还没有机器</h4>
+            <p className="empty-desc">
+              换一个客户，或点右上角「新增服务器」把机器挂到这个客户下面。
+            </p>
+          </div>
         ) : (
           <div className="table-wrap">
             <table className="data-table">
@@ -543,44 +743,16 @@ export function ServersView() {
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => {
-                  const cred = credByServer.get(row.id);
-                  return (
-                    <tr key={row.id}>
-                      <td className="data-name">{row.name}</td>
-                      <td className="data-host">
-                        {row.host}:{row.port}
-                      </td>
-                      <td className="data-host">{row.ssh_user}</td>
-                      <td>
-                        {cred ? (
-                          <span className="badge badge-ok" title={`指纹 ${cred.fingerprint}`}>
-                            <span className="dot" aria-hidden="true" />
-                            {cred.kind === "ssh_key" ? "SSH 密钥" : "密码"}
-                            <span style={{ opacity: 0.7 }}>
-                              · 更新于 {formatLocal(cred.updated_at)}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="badge badge-warn">
-                            <span className="dot" aria-hidden="true" />
-                            未录入凭证
-                          </span>
-                        )}
-                      </td>
-                      <td className="data-time">{formatLocal(row.created_at)}</td>
-                      <td>
-                        <RowActions
-                          row={row}
-                          hasCredential={cred !== undefined}
-                          onEdit={(r) => setModal({ mode: "edit", server: r })}
-                          onDelete={(r) => void handleDelete(r)}
-                          onDeleteCredential={(r) => void handleDeleteCredential(r)}
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
+                {grouped
+                  ? grouped.map(([customerId, list]) => [
+                      renderCustomerHeader(
+                        customerId,
+                        customerById.get(customerId) ?? `客户 #${customerId}`,
+                        list.length,
+                      ),
+                      ...list.map(renderServerRow),
+                    ])
+                  : visibleRows.map(renderServerRow)}
               </tbody>
             </table>
           </div>
@@ -590,6 +762,8 @@ export function ServersView() {
       {modal ? (
         <ServerFormModal
           mode={modal}
+          customers={customers}
+          pickCustomer={isCustomerScope && modal.mode === "create"}
           onSubmit={(form) => handleSubmit(form)}
           onCancel={() => setModal(null)}
         />

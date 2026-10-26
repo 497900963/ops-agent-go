@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Iterator
@@ -33,7 +32,7 @@ from typing import Iterator
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import audit, auth, tenants
+from .. import audit, auth, config, store, tenants
 from ..tenants import NAME_MAX_LENGTH, TABLE
 
 router = APIRouter(prefix="/tenants", tags=["tenants"])
@@ -83,34 +82,30 @@ def admin(user: auth.SessionUser = Depends(auth.require_admin)) -> auth.SessionU
 
 
 @contextmanager
-def _connection() -> Iterator[sqlite3.Connection]:
+def _connection() -> Iterator[store.StoreConnection]:
     try:
         con = tenants.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
         yield con
-    except sqlite3.IntegrityError as exc:  # 外键 / 约束冲突（并发改名撞上重名等）
+    except store.ConstraintViolation as exc:  # 外键 / 约束冲突（并发改名撞上重名等）
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
-    except sqlite3.OperationalError as exc:  # 没跑 init-db / 表被删 → 503，不是 401
+    except store.Unavailable as exc:  # 没跑 init-db / 表被删 → 503，不是 401
         raise auth.DatabaseUnavailable(f"{TABLE} 表不可用：{exc}") from exc
     finally:
         con.close()
 
 
 @contextmanager
-def _write(con: sqlite3.Connection) -> Iterator[None]:
+def _write(con: store.StoreConnection) -> Iterator[None]:
     """把「改租户 + 写审计」捆进一个事务：要么都落盘，要么都不落盘。
 
     审计不能是事后补写——租户改成功了日志没写上去就等于没有审计，那这条卡的验收标准就没达成。
+    事务语法（BEGIN IMMEDIATE / COMMIT / ROLLBACK）收在仓储层，这里只见语义方法。
     """
-    con.execute("BEGIN IMMEDIATE")
-    try:
+    with con.transaction():
         yield
-        con.execute("COMMIT")
-    except BaseException:
-        con.execute("ROLLBACK")
-        raise
 
 
 def _now() -> str:
@@ -120,6 +115,43 @@ def _now() -> str:
 
 def _not_found(tenant_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"租户不存在：id={tenant_id}")
+
+
+def _last_diagnose_at(con: store.StoreConnection) -> dict[int, str | None]:
+    """每个租户「最近一次排查」的时间（``tasks.created_at`` 的最大值）。
+
+    看板卡 t_586205e6 的「客户视图」字段：单机版客户页列表要显示每个客户的服务器数与
+    最近排查时间。``servers`` 台数已经在数据层（``tenants._rows_sql``）里算好了，
+    最近排查时间在这里按租户聚一次——**一次聚合查询**，不做 N+1。
+
+    只加列、不改既有字段：``tenants`` 数据层的行结构不动，``last_diagnose_at`` 由接口层
+    合并进响应（没排查过是 ``null``，页面显示「—」）。SQL 在仓储层。
+    """
+    return store.get_store().tasks.last_per_tenant(con)
+
+
+def _annotate(rows: list[dict[str, object]], last: dict[int, str | None]) -> list[dict[str, object]]:
+    """给一批租户行补上「最近排查时间」；键缺失（没排查过）就是 ``None``。"""
+    out: list[dict[str, object]] = []
+    for row in rows:
+        tenant_id = int(row["id"])
+        out.append({**row, "last_diagnose_at": last.get(tenant_id)})
+    return out
+
+
+def _with_customer_view(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """客户视图字段（**只加不改**）：``single`` 下给租户行补 ``last_diagnose_at``。
+
+    看板卡 t_586205e6 只要求「客户」页显示服务器数与最近排查时间，而「客户」这个视图
+    **只存在于单机版**（server 版租户是内部隔离单元，页面不显示它）。所以这个字段只在
+    ``OPS_AGENT_MODE=single`` 时下发——服务器版的响应体与既有契约**逐字节一致**，
+    ``tests/test_api_tenants.py`` 里的 ``TENANT_FIELDS`` 断言不需要动。
+    """
+    if config.mode() != config.MODE_SINGLE:
+        return rows
+    with _connection() as con:
+        last = _last_diagnose_at(con)
+    return _annotate(rows, last)
 
 
 def _audit_tenant_id(actor: auth.SessionUser, target_id: int | None = None) -> int | None:
@@ -138,7 +170,7 @@ def _audit_tenant_id(actor: auth.SessionUser, target_id: int | None = None) -> i
 
 
 def _record_audit_row(
-    con: sqlite3.Connection,
+    con: store.StoreConnection,
     *,
     actor: auth.SessionUser,
     tenant_id: int | None,
@@ -147,7 +179,7 @@ def _record_audit_row(
 ) -> int:
     """追加一条审计（user_id 记操作人；result 只记目标 id 与名称）。
 
-    正常归属走 audit.record（唯一的写入口）；tenant_id 为 NULL 时只能直接 INSERT——
+    正常归属走 audit.record（唯一的写入口）；tenant_id 为 NULL 时走仓储层的 append——
     audit.record 强制要求非空 tenant_id，而那两种归属（见 _audit_tenant_id）是合法的。
     """
     if tenant_id is not None:
@@ -158,26 +190,30 @@ def _record_audit_row(
             command=command,
             result=result,
         )
-    cur = con.execute(
-        "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (None, actor.user_id, None, command, result, _now()),
+    return store.get_store().audit_logs.append(
+        con,
+        tenant_id=None,
+        user_id=actor.user_id,
+        server_id=None,
+        command=command,
+        result=result,
+        created_at=_now(),
     )
-    return int(cur.lastrowid or 0)
 
 
 # ------------------------------------------------------------------------ 接口
 
 
-@router.get("", summary="租户列表（admin 看全部；含 servers 台数 / users 人数）")
+@router.get("", summary="租户列表（admin 看全部；含 servers 台数 / users 人数 / 最近排查时间）")
 def list_tenants(admin_user: auth.SessionUser = Depends(admin)) -> dict[str, object]:
-    """全量租户（按 id 升序），每项带 servers / users 统计字段。
+    """全量租户（按 id 升序），每项带 servers / users 统计字段；``single`` 下再带 ``last_diagnose_at``。
 
     tenants 没有 tenant_id 列，这个接口天然跨租户——只有 admin 能进（member 403）。
+    ``last_diagnose_at`` 是单机版「客户」页的展示字段（卡 t_586205e6），只在 single 下发。
     """
     with _connection() as con:
         rows = tenants.list_tenants(con)
-    return {"tenants": rows, "count": len(rows)}
+    return {"tenants": _with_customer_view(rows), "count": len(rows)}
 
 
 @router.post("", status_code=201, summary="新建租户（admin）：name 去空白后唯一，重名 409")
@@ -202,17 +238,17 @@ def create_tenant(
     return {"tenant": created}
 
 
-@router.get("/{tenant_id}", summary="租户详情（admin；含 servers 台数 / users 人数）")
+@router.get("/{tenant_id}", summary="租户详情（admin；含 servers 台数 / users 人数 / 最近排查时间）")
 def get_tenant(
     tenant_id: int,
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, object]:
-    """按 id 取一个租户；不存在 404。admin 视角无租户边界。"""
+    """按 id 取一个租户；不存在 404。admin 视角无租户边界。``single`` 下带 ``last_diagnose_at``。"""
     with _connection() as con:
         tenant = tenants.get_tenant(con, tenant_id=tenant_id)
     if tenant is None:
         raise _not_found(tenant_id)
-    return {"tenant": tenant}
+    return {"tenant": _with_customer_view([tenant])[0]}
 
 
 @router.patch("/{tenant_id}", summary="改名（admin；唯一可改字段，重名 409）")

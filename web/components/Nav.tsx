@@ -58,6 +58,15 @@ export const NAV_ITEMS: NavItem[] = [
   },
   { href: "/diagnose/", label: "智能排查", hint: "对话与执行", icon: "spark" },
   { href: "/audit/", label: "审计日志", hint: "谁做了什么", icon: "shield", adminOnly: true },
+  {
+    // 模型配置（卡 t_586205e6）：两条产品线都是全局模型池（可配多套、单选启用），
+    // 文案在两种 mode 下完全一致，所以不加任何 mode 条件字段。
+    href: "/settings/",
+    label: "模型配置",
+    hint: "全局模型池",
+    icon: "bolt",
+    adminOnly: true,
+  },
 ];
 
 /** 导航过滤的上下文：两个值都来自 `/opsapi/auth/me`，前端不自己推断。 */

@@ -18,13 +18,17 @@ VERSION="${OPS_AGENT_VERSION:-}"
 BASE_URL="${OPS_AGENT_BASE_URL:-}"
 WHEEL_FILE="${OPS_AGENT_WHEEL:-}"
 TORCH="${OPS_AGENT_TORCH:-cpu}"
+MODE="${OPS_AGENT_MODE:-single}"
 NO_INIT=0
 NO_ADMIN=0
+RESET_PASSWORD=0
 ADMIN_USER="${OPS_AGENT_ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${OPS_AGENT_ADMIN_PASSWORD:-}"
 ADMIN_TENANT_ID="${OPS_AGENT_ADMIN_TENANT_ID:-}"
 ADMIN_DONE=0
 INIT_OK=0
+DB_PATH=""
+TOOL_PY=""
 
 # 密码只走 stdin，不留在环境里给后续子进程继承。
 unset OPS_AGENT_ADMIN_PASSWORD
@@ -46,10 +50,12 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   --wheel PATH        本地 wheel（离线/开发测试）
   --torch BACKEND     torch 后端：cpu（默认，约 978M）、cuda（PyPI 版，带 CUDA 运行时，
                       约 5.5G）、或 uv 后端名（cu126 / rocm6.3 / xpu / auto）
+  --mode MODE         产品线：single（默认，单机版）/ server（内网部署版）
   --no-init           不执行 ops-agent init-db（也不会创建 admin）
   --admin-user NAME   管理员登录名，默认 admin
   --admin-tenant-id ID 可选：把管理员挂到已有租户
   --no-admin          不自动创建管理员
+  --reset-password    重置管理员密码（忘记密码时用；不新建任何子命令，也不影响正常路径）
   -h, --help          显示帮助
 
 环境变量：
@@ -59,6 +65,7 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   OPS_AGENT_WHEEL      同 --wheel
   OPS_AGENT_CACHE      wheel 缓存目录，默认 ~/.cache/ops-agent
   OPS_AGENT_TORCH      同 --torch，默认 cpu
+  OPS_AGENT_MODE       同 --mode，默认 single（单机版：装完就能用，无需再跑初始化命令）
   OPS_AGENT_ADMIN_USER 管理员登录名，默认 admin
   OPS_AGENT_ADMIN_PASSWORD 管理员密码（不设则终端交互输入）
   OPS_AGENT_ADMIN_TENANT_ID 可选租户 id
@@ -73,37 +80,106 @@ info() { printf '[ops-agent] %s\n' "$*"; }
 warn() { printf '[ops-agent] WARNING: %s\n' "$*" >&2; }
 die() { printf '[ops-agent] ERROR: %s\n' "$*" >&2; exit 1; }
 
-create_admin() {
-  local tool_dir tool_py db_path admin_exists
-  tool_dir="$(uv tool dir 2>/dev/null)" || {
-    warn "无法定位 uv tool 目录，跳过 admin 创建"
-    return 0
-  }
-  tool_py="$tool_dir/ops-agent/bin/python"
-  if [ ! -x "$tool_py" ]; then
-    warn "找不到安装环境的 Python：${tool_py}；跳过 admin 创建"
-    return 0
-  fi
+resolve_tool_python() {
+  # 装完后再定位 tool 环境的 Python 与数据库路径；--reset-password 也要用它们。
+  local tool_dir
+  tool_dir="$(uv tool dir 2>/dev/null)" || return 1
+  TOOL_PY="$tool_dir/ops-agent/bin/python"
+  [ -x "$TOOL_PY" ] || return 1
+  DB_PATH="$("$TOOL_PY" -c 'from ops_agent.config import db_path; print(db_path())' 2>/dev/null)" || return 1
+  [ -n "$DB_PATH" ]
+}
 
-  db_path="$("$tool_py" -c 'from ops_agent.config import db_path; print(db_path())' 2>/dev/null)" || {
-    warn "无法解析数据库路径，跳过 admin 创建"
-    return 0
-  }
-  [ -n "$db_path" ] || {
-    warn "数据库路径为空，跳过 admin 创建"
-    return 0
-  }
+write_mode_env() {
+  # 把产品线写进数据目录的 env 文件：装完默认单机版（卡 t_586205e6），运维看得到、
+  # 也能自己改成 server。serve 的默认值本来就已是 single（config.MODE_DEFAULT），
+  # 这个文件是「装的时候选了什么」的显式记录，不需要任何额外的初始化命令。
+  local data_dir
+  data_dir="$(dirname "$DB_PATH")"
+  mkdir -p "$data_dir" || { warn "无法创建数据目录：${data_dir}"; return 0; }
+  printf 'OPS_AGENT_MODE=%s\n' "$MODE" > "$data_dir/env"
+  chmod 600 "$data_dir/env" 2>/dev/null || true
+  info "产品线：OPS_AGENT_MODE=${MODE}（已写入 ${data_dir}/env）"
+}
 
-  admin_exists="$("$tool_py" - "$db_path" "$ADMIN_USER" <<'PY'
+count_users() {
+  # 库里有多少个账号：0 就意味着装完进不了任何页面（login 会 401），必须当场喊出来。
+  [ -n "$TOOL_PY" ] && [ -x "$TOOL_PY" ] || return 1
+  [ -n "$DB_PATH" ] || return 1
+  "$TOOL_PY" - "$DB_PATH" <<'PY'
 import sqlite3
 import sys
 
 con = sqlite3.connect(sys.argv[1])
 try:
-    row = con.execute(
-        "SELECT 1 FROM users WHERE username = ?", (sys.argv[2],)
-    ).fetchone()
+    print(int(con.execute("SELECT COUNT(*) FROM users").fetchone()[0]))
+except sqlite3.Error:
+    print(-1)
+finally:
+    con.close()
+PY
+}
+
+reset_admin_password() {
+  # 忘记密码：交互式重设管理员密码。直接改 users.password_hash（PBKDF2），
+  # 不加任何新的 CLI 子命令——这是安装器的一个开关，正常路径完全不受影响。
+  resolve_tool_python || { warn "无法定位安装环境，跳过重置密码"; return 1; }
+  [ -r /dev/tty ] || { warn "没有终端，无法交互式重置密码"; return 1; }
+  info "重置管理员密码：${ADMIN_USER}"
+
+  local pw pw2
+  read -rs -p "新密码：" pw < /dev/tty || return 1
+  printf "\n"
+  read -rs -p "再输一次：" pw2 < /dev/tty || return 1
+  printf "\n"
+  [ -n "$pw" ] || { warn "密码为空，未重置"; return 1; }
+  [ "$pw" = "$pw2" ] || { warn "两次输入不一致，未重置"; return 1; }
+
+  # 密码走 stdin 进 python，不落参数、不落 env；python 脚本用 -c 传，避免 heredoc
+  # 和 /dev/tty 抢 stdin。users 表没有 updated_at 列，created_at 也不能动（建号时间），
+  # 所以只改 password_hash——hash_password 用库约定的迭代数，verify_password 按存下来的
+  # 参数读，不需要任何迁移。
+  printf '%s\n' "$pw" | "$TOOL_PY" -c '
+import sqlite3
+import sys
+
+import ops_agent.auth as auth
+
+db, username = sys.argv[1], sys.argv[2]
+password = sys.stdin.readline().rstrip("\n")
+con = sqlite3.connect(db)
+con.execute("PRAGMA foreign_keys=ON")
+try:
+    cur = con.execute(
+        "UPDATE users SET password_hash = ? WHERE username = ?",
+        (auth.hash_password(password), username),
+    )
+    con.commit()
+finally:
+    con.close()
+
+if cur.rowcount == 0:
+    print("[ops-agent] 找不到账号 %s；先创建：ops-agent create-user --username %s"
+          % (username, username), file=sys.stderr)
+    sys.exit(2)
+print("[ops-agent] 已重置密码：%s（登录名不变，立即生效）" % username)
+' "$DB_PATH" "$ADMIN_USER"
+}
+
+create_admin() {
+  resolve_tool_python || { warn "无法定位安装环境，跳过 admin 创建"; return 0; }
+
+  local admin_exists
+  admin_exists="$("$TOOL_PY" - "$DB_PATH" "$ADMIN_USER" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+try:
+    row = con.execute("SELECT 1 FROM users WHERE username = ?", (sys.argv[2],)).fetchone()
     print("1" if row else "0")
+except sqlite3.Error:
+    print("0")
 finally:
     con.close()
 PY
@@ -118,7 +194,7 @@ PY
     return 0
   fi
 
-  local -a create_args=(create-user --username "$ADMIN_USER" --db "$db_path")
+  local -a create_args=(create-user --username "$ADMIN_USER" --db "$DB_PATH")
   if [ -n "$ADMIN_TENANT_ID" ]; then
     create_args+=(--tenant-id "$ADMIN_TENANT_ID")
   fi
@@ -126,7 +202,7 @@ PY
   if [ -n "$ADMIN_PASSWORD" ]; then
     info "创建管理员：$ADMIN_USER"
     if printf '%s\n' "$ADMIN_PASSWORD" | \
-      "$tool_py" -m ops_agent.cli "${create_args[@]}" --password-stdin; then
+      "$TOOL_PY" -m ops_agent.cli "${create_args[@]}" --password-stdin; then
       ADMIN_DONE=1
     else
       warn "管理员创建失败；请手动执行 create-user"
@@ -136,7 +212,7 @@ PY
 
   if [ -r /dev/tty ]; then
     info "创建管理员：${ADMIN_USER}（请输入两次密码）"
-    if "$tool_py" -m ops_agent.cli "${create_args[@]}" < /dev/tty; then
+    if "$TOOL_PY" -m ops_agent.cli "${create_args[@]}" < /dev/tty; then
       ADMIN_DONE=1
     else
       warn "管理员创建失败；请手动执行 create-user"
@@ -211,6 +287,19 @@ while [ "$#" -gt 0 ]; do
       NO_ADMIN=1
       shift
       ;;
+    --mode)
+      [ "$#" -ge 2 ] || die "--mode 需要参数（single / server）"
+      MODE="$2"
+      shift 2
+      ;;
+    --mode=*)
+      MODE="${1#*=}"
+      shift
+      ;;
+    --reset-password)
+      RESET_PASSWORD=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -223,6 +312,13 @@ done
 
 VERSION="${VERSION#v}"
 [ -n "$ADMIN_USER" ] || ADMIN_USER="admin"
+
+# 产品线只认 single / server：拼错一个值最常见的后果是「想用 server 却装了 single」，
+# 装完才发现没有用户管理比当场报错危险得多——所以这里直接 die，不静默降级。
+case "$MODE" in
+  single|server) ;;
+  *) die "--mode 只接受 single / server：$MODE" ;;
+esac
 
 # torch 后端解析：默认 cpu（省约 4.5G）；cuda 回 uv 的 auto（PyPI wheel，自带 CUDA 运行时）。
 # 其余值按 uv 的后端名原样透传（cu126 / rocm6.3 / xpu / auto），由 uv 自己校验。
@@ -333,6 +429,24 @@ if [ "$INIT_OK" -eq 1 ] && [ "$NO_ADMIN" -eq 0 ]; then
   create_admin
 fi
 
+# --reset-password：独立的补密码路径，不影响上面任何步骤；装完（或早已装好）都能单独跑。
+if [ "$RESET_PASSWORD" -eq 1 ]; then
+  reset_admin_password || warn "重置密码未完成；也可以：$ADMIN_CMD 重新建一个账号"
+fi
+
+# 把产品线落到数据目录，装完就知道默认是单机版（不需要再跑任何初始化命令）。
+if [ "$INIT_OK" -eq 1 ]; then
+  write_mode_env
+fi
+
+# 装完库里一个账号都没有 = 打开页面只能看到登录框、永远登不进去。这条要当场喊出来，
+# 而不是让人启动 serve 之后收到一串 500。
+USER_COUNT="$(count_users 2>/dev/null || echo -1)"
+NO_USER="1"
+if [ "$USER_COUNT" != "-1" ] && [ "$USER_COUNT" != "0" ]; then
+  NO_USER=0
+fi
+
 ADMIN_CMD="ops-agent create-user --username $ADMIN_USER"
 if [ -n "$ADMIN_TENANT_ID" ]; then
   ADMIN_CMD="$ADMIN_CMD --tenant-id $ADMIN_TENANT_ID"
@@ -344,7 +458,17 @@ cat <<EOF
 然后打开 http://127.0.0.1:8000
 EOF
 
-if [ "$ADMIN_DONE" -eq 1 ]; then
+if [ "$NO_USER" -eq 1 ]; then
+  cat <<EOF
+ERROR 数据库里还没有任何账号，$ADMIN_USER 没有创建成功。
+       登录页会一直 401，页面登不进去。请先建一个账号再启动：
+
+  $ADMIN_CMD
+  ops-agent serve
+
+忘记密码：install.sh --reset-password（或者 ops-agent create-user 再建一个）
+EOF
+elif [ "$ADMIN_DONE" -eq 1 ]; then
   printf '管理员：%s 已就绪（已有账号不会重置密码）\n' "$ADMIN_USER"
   cat <<'EOF'
 下一步：

@@ -101,3 +101,86 @@ export async function authMe(): Promise<AuthMe | null> {
     throw err;
   }
 }
+
+// ------------------------------------------------------------------ 客户上下文
+//
+// 看板卡 t_586205e6：单机版把「租户」当「客户」用（分组、按客户看机器），运维需要在
+// 一套系统里切着看不同客户的服务器。会话的租户上下文由**后端**持有——业务接口
+// （/servers /tasks /overview）一律不接受前端传 tenant_id（请求体 extra="forbid"，
+// 传了 422）；前端唯一的「切客户」动作是调下面的会话接口，让服务端换作用域。
+
+/** `GET /opsapi/tenants` 的一行。`single` 下页面把它当「客户」展示。 */
+export type Customer = {
+  id: number;
+  name: string;
+  created_at: string;
+  servers: number;
+  users: number;
+  /** 该客户最近一次排查的时间（`single` 下由后端附在租户行上；没排查过是 null）。 */
+  last_diagnose_at: string | null;
+};
+
+export type CustomerListResponse = { customers?: Customer[]; tenants: Customer[]; count: number };
+
+/** 客户列表：两种 mode 都是 `GET /tenants`，只读，不写任何业务判断。 */
+export async function listCustomers(): Promise<Customer[]> {
+  const res = await apiFetch<CustomerListResponse>("/tenants");
+  return res.tenants;
+}
+
+const ACTIVE_TENANT_KEY = "ops_agent.active_tenant";
+
+type CustomerListener = (customerId: number | null) => void;
+const listeners = new Set<CustomerListener>();
+
+/**
+ * 读「当前客户」：来自本地存储（刷新后还在），不在 URL、不在 cookie 里——
+ * 会话的租户上下文是服务端状态，本地这份只是 UI 记忆的镜像。
+ */
+export function activeCustomerId(): number | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.localStorage.getItem(ACTIVE_TENANT_KEY);
+  if (raw == null || raw === "all") return null;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** 订阅「当前客户」变化（跨页面的切换器共用这一个状态源）。 */
+export function onActiveCustomerChange(listener: CustomerListener): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function emit(customerId: number | null) {
+  for (const listener of listeners) listener(customerId);
+}
+
+/**
+ * 切换当前客户：`null` = 全部客户（默认）。
+ *
+ * 两步走，顺序有讲究——先落本地再调后端：
+ * 1. 写本地存储并广播，UI 立刻跟着变（不卡在接口往返上）；
+ * 2. best-effort 通知后端换会话作用域（`POST /session/tenant`）。后端这套路由属于
+ *    同一张卡的另一张工单，未上线时返回 404/405——**不抛错、不回滚 UI**：单机版的
+ *    管理账号本来就按会话租户看数据，切客户前先看全量、再看单个，比静默失败好。
+ */
+export async function setActiveCustomerId(customerId: number | null): Promise<void> {
+  const target = customerId == null || customerId <= 0 ? null : customerId;
+  if (typeof window !== "undefined") {
+    if (target == null) window.localStorage.removeItem(ACTIVE_TENANT_KEY);
+    else window.localStorage.setItem(ACTIVE_TENANT_KEY, String(target));
+  }
+  emit(target);
+
+  try {
+    await apiFetch("/session/tenant", {
+      method: "POST",
+      body: JSON.stringify(target == null ? { tenant_id: null } : { tenant_id: target }),
+    });
+  } catch {
+    // 后端会话切换路由未上线（404/405）或会话过期：UI 保持本地选择，不打断操作。
+    // 会话过期（401）由外壳的 authMe() 统一跳登录页，这里不重复处理。
+  }
+}
