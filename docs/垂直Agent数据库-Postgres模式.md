@@ -5,7 +5,7 @@
 
 ## 选型
 
-- **PostgreSQL**：主库。表结构与 SQLite 模式一致（`users`/`tenants`/`servers`/`credentials`/`tasks`/`task_steps`/`audit_logs`），只是换引擎。
+- **PostgreSQL**：主库。表结构与 SQLite 模式一致（`users`/`tenants`/`servers`/`credentials`/`tasks`/`task_steps`/`audit_logs`/`model_configs`，8 张业务表），只是换引擎。
 - **pgvector**（Postgres 扩展）：知识库向量列 `embedding vector(768)` + HNSW 索引；多租户检索 `WHERE tenant_id = $1 ORDER BY embedding <=> $2`。
 - **Row Level Security**：按 `tenant_id` 建 RLS 策略，租户隔离在数据库层强制。
 - **Redis**：缓存 + 任务队列 + 执行时间线 pub/sub 实时推送。
@@ -38,11 +38,42 @@ CREATE TABLE users(
 ```
 
 - `role` 只有 `admin` / `member`，控制的是**管理权限**（增/改/删 用户 / 租户 / 服务器 /
-  凭证）；总览 / 审计 / 排查对 member 一样开放。值域由库级 `CHECK` 兜住，应用层判定用
-  `require_admin`（非 admin → 403）。
+  凭证 / 模型配置）；总览 / 审计 / 排查对 member 一样开放。值域由库级 `CHECK` 兜住，
+  应用层判定用 `require_admin`（非 admin → 403）。
 - 角色**不写进 JWT**：和 `tenant_id` 同一口径，每次请求回库确认，改库即时生效。
 - SQLite 老库升级时已有账号会被置为 `admin`（见姊妹文档 §角色与迁移），导表脚本按原值搬
   `role` 即可，不要在这一步再改这一列。
+
+### model_configs（模型配置，2026-10-26 修正：全局多套、单选启用）
+
+**不按租户划分**：一套系统一个模型池，可配多条，同一时刻只有 `enabled = 1` 的那条生效
+（用户 2026-10-26 确认：单机版与服务器版都是「一个模型统一用，但都可以配多个，启用哪个用哪个」）。
+
+```sql
+CREATE TABLE model_configs(
+    id            BIGSERIAL PRIMARY KEY,
+    name          TEXT NOT NULL UNIQUE,
+    protocol      TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+    base_url      TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    api_key_blob  BYTEA NOT NULL,
+    max_tokens    INTEGER,
+    temperature   DOUBLE PRECISION,
+    enabled       SMALLINT NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    created_at    TIMESTAMPTZ NOT NULL,
+    updated_at    TIMESTAMPTZ NOT NULL,
+    updated_by    BIGINT
+);
+
+-- 同一时刻最多一条启用（部分唯一索引，SQLite 侧同款）
+CREATE UNIQUE INDEX ux_model_configs_enabled ON model_configs(enabled) WHERE enabled = 1;
+```
+
+- `api_key_blob` 在 SQLite 模式是 `BLOB`，这里换成 `BYTEA`；里面是 age 密文，口径与
+  `credentials.encrypted_blob` 一致（见姊妹文档 §模型配置）。
+- **不加 RLS**：这张表是系统级配置，没有 `tenant_id`；启用状态对所有租户可见（就是全局唯一生效的那条）。
+- 启用操作在同一事务里先 `UPDATE model_configs SET enabled = 0` 再置目标行 1；部分唯一索引保证并发下也不会出现两条。
+- `updated_by` 不建外键：更新人账号被删后，模型配置还得能读。
 
 ## 迁移路径（SQLite → Postgres）
 

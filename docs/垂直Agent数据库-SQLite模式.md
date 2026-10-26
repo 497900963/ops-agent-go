@@ -5,7 +5,7 @@
 
 ## 选型
 
-- **SQLite**（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志全进一个 db 文件。
+- **SQLite**（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志、模型配置全进一个 db 文件（8 张业务表 + `kb_chunks` 向量表）。
 - **sqlite-vec**：SQLite 的向量扩展，`pip install` 即装；知识库向量检索。
 - **无 Redis**：任务队列/实时推送 MVP 阶段不需要（任务是同步长连接，时间线用 SSE 直推）。
 
@@ -45,6 +45,18 @@ audit_logs(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
            user_id INTEGER, server_id INTEGER,
            command TEXT, result TEXT, created_at TEXT);
 
+-- 模型配置（全局可配多个，同一时刻只有一个 enabled=1 生效；密钥 age 加密后进库）
+-- 不按租户划分：单机版与服务器版都是「一套系统一份模型池」，谁启用用谁。
+model_configs(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+              protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+              base_url TEXT NOT NULL, model TEXT NOT NULL,
+              api_key_blob BLOB NOT NULL,
+              max_tokens INTEGER, temperature REAL,
+              enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+              created_at TEXT, updated_at TEXT, updated_by INTEGER);
+-- 同一时刻最多一个启用：部分唯一索引兜住（SQLite / Postgres 都支持）
+CREATE UNIQUE INDEX ux_model_configs_enabled ON model_configs(enabled) WHERE enabled = 1;
+
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
 -- CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
 ```
@@ -56,7 +68,7 @@ audit_logs(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
 | 动作 | admin | member |
 |---|---|---|
 | 总览 / 审计 / 排查（发起、审批、看报告） | ✅ | ✅ |
-| 服务器 / 凭证 / 用户 / 租户 增·改·删 | ✅ | ❌ 403 |
+| 服务器 / 凭证 / 用户 / 租户 / 模型配置 增·改·删 | ✅ | ❌ 403 |
 
 - **角色不进 session cookie**（签名体是可复制的文本，塞进去等于把授权凭据写进 cookie）。
   和 `tenant_id` 同一口径：每次请求回库确认，改库即时生效。
@@ -66,6 +78,30 @@ audit_logs(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
   视同管理员；不能把它们默默降成 member 把运维锁在门外）。迁移之后新建的号仍是 `member`，
   重复 `init-db` 不会把 member 又升回去。
 - **最后一个 admin 不能降级或删除**：管理员清零后系统就没有账号能改配置了，接口层直接 409。
+
+## 模型配置（model_configs，2026-10-26 用户确认）
+
+- **全局一份模型池，可配多个，谁启用用谁**：不按租户划分——单机版和服务器版都一样。
+  客户服务器上也是「一套系统一个模型池」，不是每个租户各配一套。
+- **同一时刻最多一个生效**：`enabled` 只有 0/1，用**部分唯一索引**
+  `UNIQUE(enabled) WHERE enabled = 1` 在库级兜住，应用层并发启用也不会出现两个生效。
+  启用某个 = 同一事务里先把所有行置 0，再把目标行置 1。
+- **两种协议**：`protocol` 只许 `anthropic`（Messages API）或 `openai`（Chat Completions API），
+  库级 `CHECK` 兜住值域。网关地址走 `base_url`，同一套代码可接任意兼容网关。
+- **密钥进库，但库里只有密文**：`api_key_blob` 是 age 密文（X25519 + ChaCha20-Poly1305，
+  复用 `ops_agent/crypto.py`，与 `credentials.encrypted_blob` 同一套密钥管理）。
+  age 身份文件在库文件之外（0600），库被拷走也解不开。明文只存在内存里活一瞬：
+  接口收明文 → 加密 → 落库 → 丢弃；响应只回元信息（`id / name / protocol / base_url / model /
+  max_tokens / temperature / enabled / updated_at / updated_by / api_key_set / api_key_fingerprint`），
+  明文不进响应、不进日志、不进异常栈、不进审计。
+- **`api_key_fingerprint` 是密文指纹**（`age:` + sha256 前 16 位 hex），不是材料指纹——
+  材料的指纹等于密钥哈希，存下来就是可被字典攻击的副本。省略 `api_key` 保存配置时保留
+  原密文，指纹不变；重新提交密钥（哪怕值一样）会重新加密，指纹必然变化（age 每次写 nonce 不同）。
+- **没有启用任何模型时**：允许（不强制至少一条），但排查引擎降级到规则表，页面在模型配置页
+  与智能排查页显式提示「当前未启用任何模型」。
+- **删除**：直接删该行；删掉的如果是启用中的那条，删完就是「没有启用模型」状态，不自动挑一条顶上
+  （避免静默换模型导致行为变化）。
+- **不建租户外键**：模型池是系统级配置，删租户与它无关。
 
 ## 运维
 
