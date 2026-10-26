@@ -36,11 +36,15 @@ import {
   apiFetch,
   authMe,
   DEFAULT_MODE,
+  getRoleServers,
   listCustomers,
+  listRoles,
   onActiveCustomerChange,
   setActiveCustomerId,
+  setRoleServers,
   type Customer,
   type OpsMode,
+  type RoleInfo,
 } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 
@@ -391,6 +395,234 @@ function RowActions({
   );
 }
 
+/**
+ * 角色 → 服务器授权面板（看板卡 t_2dec723c）：客服团队按岗定权，勾选「这个角色能看
+ * 哪几台机器」。
+ *
+ * 只在 `server` 版 + admin 下渲染（见 {@link ServersView} 的渲染条件）：member 看不到
+ * 这个入口，single 版后端压根不注册 `/opsapi/roles*`（访问是 404），也不该给按钮。
+ *
+ * 勾选框是**整体替换**语义——保存的是完整名单，空名单 = 把这台机器的授权全撤掉。
+ * 后端 PUT 是幂等的：同一份名单连提两次，库里的行逐条不变（created_at 不刷新）。
+ */
+function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
+  const [configurableRoles, setConfigurableRoles] = useState<RoleInfo[]>([]);
+  const [role, setRole] = useState<string | null>(null);
+  const [granted, setGranted] = useState<Set<number>>(() => new Set());
+  const [baseline, setBaseline] = useState<number[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [savedCount, setSavedCount] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  /** 角色下拉只收 configurable 的角色：admin 隐含全部机器，不给勾选入口。 */
+  useEffect(() => {
+    let cancelled = false;
+    listRoles()
+      .then((roles) => {
+        if (cancelled) return;
+        const configurable = roles.filter((item) => item.configurable);
+        setConfigurableRoles(configurable);
+        if (configurable.length > 0) setRole(configurable[0].name);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "读取角色列表失败");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  /** 切角色就重拉它的授权名单。baseline 用来判断「有没有改动」，没改动不给保存按钮。 */
+  useEffect(() => {
+    if (role === null) return;
+    let cancelled = false;
+    setSavedCount(null);
+    getRoleServers(role)
+      .then((body) => {
+        if (cancelled) return;
+        setGranted(new Set(body.server_ids));
+        setBaseline(body.server_ids);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : "读取授权名单失败");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [role]);
+
+  const dirty = useMemo(() => {
+    if (role === null) return false;
+    if (granted.size !== baseline.length) return true;
+    const previous = new Set(baseline);
+    for (const id of granted) {
+      if (!previous.has(id)) return true;
+    }
+    return false;
+  }, [granted, baseline, role]);
+
+  function toggle(serverId: number, checked: boolean) {
+    setSavedCount(null);
+    setGranted((previous) => {
+      const next = new Set(previous);
+      if (checked) next.add(serverId);
+      else next.delete(serverId);
+      return next;
+    });
+  }
+
+  async function handleSave() {
+    if (role === null || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const ids = servers
+        .map((server) => server.id)
+        .filter((id) => granted.has(id))
+        .sort((a, b) => a - b);
+      const body = await setRoleServers(role, ids);
+      setBaseline(body.server_ids);
+      setSavedCount(body.server_ids.length);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading) {
+    return (
+      <section className="panel">
+        <div className="empty" aria-busy="true">
+          <span className="empty-icon">
+            <Icon name="clock" size={22} />
+          </span>
+          <h4 className="empty-title">正在读取角色授权…</h4>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <h3>角色授权</h3>
+          <p>
+            勾选这个角色能看到的机器。<code>member</code> 一台都没授权就一台都看不到；
+            <code>admin</code> 隐含全部机器，无需配置。
+          </p>
+        </div>
+        <div className="page-actions">
+          {configurableRoles.length > 1 ? (
+            <label className="field" style={{ margin: 0, minWidth: 140 }}>
+              <span>角色</span>
+              <select
+                className="input filter-select"
+                value={role ?? ""}
+                onChange={(event) => setRole(event.target.value)}
+              >
+                {configurableRoles.map((item) => (
+                  <option key={item.name} value={item.name}>
+                    {item.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          <span className="mini-tag">
+            {role === null ? "无可配置角色" : `${granted.size} 台已授权`}
+          </span>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="error-banner" role="alert">
+          <div>
+            <strong>读取角色授权失败</strong>
+            <p className="alert-detail">{error}</p>
+          </div>
+        </div>
+      ) : null}
+
+      {role === null ? (
+        <div className="empty">
+          <span className="empty-icon">
+            <Icon name="shield" size={22} />
+          </span>
+          <h4 className="empty-title">没有可配置的角色</h4>
+          <p className="empty-desc">
+            本版本只有 admin / member 两个内置角色，admin 隐含全部机器。
+          </p>
+        </div>
+      ) : servers.length === 0 ? (
+        <div className="empty">
+          <span className="empty-icon">
+            <Icon name="server" size={22} />
+          </span>
+          <h4 className="empty-title">还没有纳管任何机器</h4>
+          <p className="empty-desc">先登记机器，再回来授权。</p>
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th style={{ width: 44 }}>授权</th>
+                <th>名称</th>
+                <th>host:port</th>
+                <th>ssh_user</th>
+              </tr>
+            </thead>
+            <tbody>
+              {servers.map((server) => (
+                <tr key={server.id}>
+                  <td>
+                    <input
+                      aria-label={`授权 ${server.name}`}
+                      checked={granted.has(server.id)}
+                      onChange={(event) => toggle(server.id, event.target.checked)}
+                      type="checkbox"
+                    />
+                  </td>
+                  <td className="data-name">{server.name}</td>
+                  <td className="data-host">
+                    {server.host}:{server.port}
+                  </td>
+                  <td className="data-host">{server.ssh_user}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {role !== null && servers.length > 0 ? (
+        <div className="panel-foot" style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          <button
+            className="btn btn-primary"
+            disabled={!dirty || saving}
+            onClick={() => void handleSave()}
+            type="button"
+          >
+            {saving ? "保存中…" : "保存授权"}
+          </button>
+          {savedCount !== null ? (
+            <span className="mini-tag">已保存：{savedCount} 台</span>
+          ) : null}
+          <span className="section-note">
+            保存的是完整名单：不勾选 = 该角色看不到这台机器。改动立即对已登录的成员生效。
+          </span>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 export function ServersView() {
   const router = useRouter();
   const [rows, setRows] = useState<ServerRow[]>([]);
@@ -400,10 +632,11 @@ export function ServersView() {
   const [modal, setModal] = useState<ModalState>(null);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
+  const [isAdmin, setIsAdmin] = useState(false);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [activeCustomer, setActiveCustomer] = useState<number | null>(null);
 
-  // mode 与「当前客户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
+  // mode / 角色 /「当前客户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
   useEffect(() => {
     let cancelled = false;
     setActiveCustomer(activeCustomerId());
@@ -412,6 +645,7 @@ export function ServersView() {
       .then(async (body) => {
         if (cancelled || !body) return;
         setMode(body.mode);
+        setIsAdmin(body.user.role === "admin");
         // 客户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有客户」处理，
         // 页面照旧只显示本租户的机器，不因为下拉取不到而报错。
         const list = await listCustomers().catch(() => [] as Customer[]);
@@ -758,6 +992,10 @@ export function ServersView() {
           </div>
         )}
       </section>
+
+      {/* 角色授权：server 版 + admin 才有（member 看不到这个入口；single 版后端不注册
+          /opsapi/roles*，访问是 404，所以也不渲染）。 */}
+      {mode === "server" && isAdmin ? <RoleGrantPanel servers={rows} /> : null}
 
       {modal ? (
         <ServerFormModal

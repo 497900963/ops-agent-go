@@ -184,3 +184,56 @@ export async function setActiveCustomerId(customerId: number | null): Promise<vo
     // 会话过期（401）由外壳的 authMe() 统一跳登录页，这里不重复处理。
   }
 }
+
+// ------------------------------------------------------------------ 角色 → 服务器授权
+//
+// 看板卡 t_2dec723c：服务器版按「角色 → 机器」授权，不按人。admin 隐含全部机器
+// （库里根本没有 role='admin' 的授权行——加机器不用补授权），所以只有
+// `configurable: true` 的角色才在页面上给勾选框；对这些角色调配置接口是 403。
+//
+// 这组路由只有 server 版注册（`SERVER_ONLY_ROUTERS`）：single 版访问是 404，
+// 所以调用点必须先确认 mode === "server"，而不是靠 404 兜底。
+
+/** `GET /opsapi/roles` 的一行。本版本只有 admin / member 两个内置角色。 */
+export type RoleInfo = {
+  name: "admin" | "member";
+  /** 这个角色的授权能不能在页面上配：admin 隐含全部服务器，永远是 false。 */
+  configurable: boolean;
+};
+
+/** `GET|PUT /opsapi/roles/{role}/servers` 的响应：只回机器 id，不回机器详情。 */
+export type RoleServersResponse = {
+  role: string;
+  server_ids: number[];
+  count: number;
+};
+
+/**
+ * 角色列表。成员也能读——返回体只有角色名和 configurable 标记，不含账号信息、
+ * 不含机器信息，不是权限结构的探测面。
+ */
+export async function listRoles(): Promise<RoleInfo[]> {
+  const res = await apiFetch<{ roles: RoleInfo[] }>("/roles");
+  return res.roles;
+}
+
+/** 某角色在**当前会话租户内**被授权的机器 id（升序）。只回 id，渲染勾选框要配 /servers。 */
+export async function getRoleServers(role: string): Promise<RoleServersResponse> {
+  return apiFetch<RoleServersResponse>(`/roles/${encodeURIComponent(role)}/servers`);
+}
+
+/**
+ * 整体替换某角色的授权机器（admin only，幂等）。
+ *
+ * 语义是**整体替换**而不是增量打勾：提交的是完整名单，空名单 = 全部取消授权。
+ * 只动当前租户的机器——别的租户同名角色的授权不会被这次保存抹掉。
+ */
+export async function setRoleServers(
+  role: string,
+  serverIds: number[],
+): Promise<RoleServersResponse> {
+  return apiFetch<RoleServersResponse>(`/roles/${encodeURIComponent(role)}/servers`, {
+    method: "PUT",
+    body: JSON.stringify({ server_ids: serverIds }),
+  });
+}
