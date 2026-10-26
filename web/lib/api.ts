@@ -237,3 +237,130 @@ export async function setRoleServers(
     body: JSON.stringify({ server_ids: serverIds }),
   });
 }
+
+// ------------------------------------------------------------------ 模型池
+//
+// 看板卡 t_8cc14896：管理区 /settings「模型」页的数据源。全局模型池——可配多套、
+// 同一时刻只有一条启用（用户 2026-10-26 定：启用哪个用哪个，全局，不按租户），
+// 所以这组接口都不带 tenant_id，两条产品线（single / server）都注册。
+//
+// 密钥口径与后端一致：**只收明文、只回元数据**。响应里没有 api_key，只有
+// `api_key_set` 与 `api_key_fingerprint`（sha256: + 密文 sha256 前 8 位 hex，age 每次
+// 写新 nonce，所以轮换后指纹会变）；编辑时不回填密钥，请求体里省略该字段 = 保留原密钥。
+// 新建必须给密钥（后端 422），新建默认 enabled=0，不自动顶掉当前启用那条。
+// 接口契约由 t_65f20486 定，这里只照抄形状，不改。
+
+/** 单条模型配置的元数据——不含密文、不含明文密钥。 */
+export type ModelMeta = {
+  id: number;
+  name: string;
+  /** 协议值域由后端兜住：`anthropic` / `openai` */
+  protocol: string;
+  base_url: string;
+  model: string;
+  max_tokens: number | null;
+  temperature: number | null;
+  /** 这条是不是当前生效的那一条（启用是单选，库级部分唯一索引兜住） */
+  enabled: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+  updated_by: number | null;
+  api_key_set: boolean;
+  api_key_fingerprint: string | null;
+};
+
+/** 模型池列表：`active` 是当前启用中那条的 id；没有启用任何模型时为 null（合法状态）。 */
+export type ModelListResponse = {
+  items: ModelMeta[];
+  active: number | null;
+};
+
+/** 新增 / 修改的请求体。PATCH 里省略的字段保留原值；`api_key` 省略 = 不轮换。 */
+export type ModelInput = {
+  name: string;
+  protocol: string;
+  base_url: string;
+  model: string;
+  api_key?: string;
+  /** 传 null 表示清空（回到「不设上限」） */
+  max_tokens?: number | null;
+  /** 0~2；传 null 表示清空 */
+  temperature?: number | null;
+};
+
+/** 删除响应：`active` 是删除后当前启用中那条的 id——不自动挑替补。 */
+export type ModelDeleteResponse = {
+  deleted: boolean;
+  id: number;
+  active: number | null;
+};
+
+/** 连通性测试结果。`sample` 由后端截断到 120 字符；失败时 `error` 是可读文案（不含密钥）。 */
+export type ModelTestResult = {
+  ok: boolean;
+  protocol: string;
+  model: string;
+  /** 从发出请求到流收口的总耗时（毫秒） */
+  latency_ms: number;
+  sample: string | null;
+  stop_reason: string | null;
+  usage: Record<string, number | null> | null;
+  error: string | null;
+  error_kind: string | null;
+};
+
+/** 模型池列表（admin only）：配置很少，不分页。 */
+export async function listModels(): Promise<ModelListResponse> {
+  return apiFetch<ModelListResponse>("/models");
+}
+
+/** 新增一条配置（必须给密钥；默认不启用）。 */
+export async function createModel(input: ModelInput): Promise<ModelMeta> {
+  const body = await apiFetch<{ model: ModelMeta }>("/models", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return body.model;
+}
+
+/** 改参数或轮换密钥（不改启用状态：`enabled` 不在允许字段里，传了后端直接 400）。 */
+export async function updateModel(id: number, input: ModelInput): Promise<ModelMeta> {
+  const body = await apiFetch<{ model: ModelMeta }>(`/models/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  return body.model;
+}
+
+/** 删除（删掉启用中那条不自动挑替补）。 */
+export async function deleteModel(id: number): Promise<ModelDeleteResponse> {
+  return apiFetch<ModelDeleteResponse>(`/models/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * 启用（单选）：后端同一事务里先把所有行置 0 再置本条为 1。
+ * 并发启用两条时后提交的那条 409，文案会提示刷新后重试。
+ */
+export async function activateModel(id: number): Promise<ModelMeta> {
+  const body = await apiFetch<{ model: ModelMeta }>(`/models/${encodeURIComponent(id)}/activate`, {
+    method: "POST",
+  });
+  return body.model;
+}
+
+/** 取消启用：允许「没有启用任何模型」，引擎侧降级为规则模式。 */
+export async function deactivateModel(id: number): Promise<ModelMeta> {
+  const body = await apiFetch<{ model: ModelMeta }>(`/models/${encodeURIComponent(id)}/deactivate`, {
+    method: "POST",
+  });
+  return body.model;
+}
+
+/** 连通性测试：真发一条最小请求（流式，不重试）。配置不启用也能测——测的是这条配置本身。 */
+export async function testModel(id: number): Promise<ModelTestResult> {
+  return apiFetch<ModelTestResult>(`/models/${encodeURIComponent(id)}/test`, {
+    method: "POST",
+  });
+}

@@ -2957,6 +2957,18 @@ input:focus-visible {
   font-weight: 620;
 }
 
+/* 面板内的小脚注行：模型池的「测试连接结果」条与角色授权的保存行共用。
+   跟 .panel-foot 的类名对齐——之前只有内联 style，这里补上真实样式。 */
+.panel-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 /* ── 18. 窄屏收尾（860px 断点，设计三原则之二） ──────────────────────────── */
 
 @media (max-width: 860px) {

@@ -59,10 +59,11 @@ export const NAV_ITEMS: NavItem[] = [
   { href: "/diagnose/", label: "智能排查", hint: "对话与执行", icon: "spark" },
   { href: "/audit/", label: "审计日志", hint: "谁做了什么", icon: "shield", adminOnly: true },
   {
-    // 模型配置（卡 t_586205e6）：两条产品线都是全局模型池（可配多套、单选启用），
-    // 文案在两种 mode 下完全一致，所以不加任何 mode 条件字段。
+    // 模型池（卡 t_586205e6 / t_8cc14896）：全局多套模型、同一时刻单选启用，
+    // 不按租户也不按产品线划分（docs/垂直Agent数据库-SQLite模式.md §模型配置），
+    // 所以不加任何 mode 条件字段——两条产品线都注册 /opsapi/models。
     href: "/settings/",
-    label: "模型配置",
+    label: "模型",
     hint: "全局模型池",
     icon: "bolt",
     adminOnly: true,

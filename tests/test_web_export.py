@@ -58,8 +58,9 @@ def test_static_dir_is_real_export_not_placeholder():
 
 
 #: 7 条路由：总览 / · 服务器 /servers · 用户 /users · 租户/客户 /tenants ·
-#: 智能排查 /diagnose · 审计日志 /audit · 模型配置 /settings。
-#: t_5e63d763 加了三条管理路由，t_586205e6 加了模型配置（单机/服务器两版共用一份全局模型池）。
+#: 智能排查 /diagnose · 审计日志 /audit · 模型 /settings。
+#: t_5e63d763 加了三条管理路由，t_586205e6 加了模型配置，t_8cc14896 换成模型池
+#: （可配多套、单选启用；接口是 /opsapi/models，单机/服务器两版共用）。
 ROUTES = ("audit", "diagnose", "login", "servers", "settings", "tenants", "users")
 
 
@@ -201,3 +202,157 @@ def test_visual_baseline_is_upstream_7442c5a():
         ".badge",
     ):
         assert re.search(rf"^\s*{cls}\s*[{{,]", extension, re.MULTILINE), f"扩展块缺少 {cls}"
+
+
+# ------------------------------------------------------------------ 模型池页（卡 t_8cc14896）
+#
+# 模型池是全局配置（不按租户、不分产品线）：列表 + 新建/编辑 + 启用切换 + 测试连接。
+# 接口契约由 t_65f20486 提供（`/opsapi/models*`）；旧的 `/opsapi/model-configs` 那套
+# 已经从后端删掉，前端也不该留任何降级路径。
+
+
+SETTINGS_VIEW = WEB / "app" / "(app)" / "settings" / "SettingsView.tsx"
+
+
+def _call_body(source: str, function_name: str) -> str:
+    """抠出 lib/api.ts 里某个接口封装的函数体（从声明到它自己的结束大括号）。"""
+    start = source.find(f"async function {function_name}")
+    assert start >= 0, f"lib/api.ts 缺少 {function_name}"
+    return source[start : source.find("\n}\n", start)]
+
+
+def _bundled_js() -> str:
+    """打包进 ops_agent/static 的全部前端 JS（运行期客户真实拿到的产物）。"""
+    chunks = STATIC / "_next" / "static"
+    if not chunks.is_dir():
+        return ""
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in chunks.rglob("*.js"))
+
+
+def test_model_pool_nav_entry_is_admin_only_and_called_models():
+    """验收 1：路由 /settings，导航叫「模型」，只对 admin 显示。
+
+    member 直接访问走外壳统一的 403 提示页（layout.tsx 按 adminOnly 动态判定，见
+    test_admin_routes_guarded_by_backend_and_render_client_side）；这里只守导航定义。
+    """
+    nav = _read(WEB / "components" / "Nav.tsx")
+    start = nav.find('href: "/settings/"')
+    assert start >= 0, "导航里缺少 /settings/"
+    block = nav[start : nav.find("\n  },", start)]
+
+    assert 'label: "模型"' in block, "导航文案必须是「模型」"
+    assert "adminOnly: true" in block, "模型池是管理入口，必须 adminOnly"
+    # 全局模型池：不分产品线，所以不加 serverOnly / singleLabel
+    for forbidden in ("serverOnly", "singleLabel"):
+        assert forbidden not in block, f"/settings/ 不该带 {forbidden}"
+
+
+def test_model_pool_endpoints_exist_and_the_page_calls_them():
+    """验收 2/3/7：列表、启用切换、测试连接都走 /opsapi/models 这一个契约。"""
+    paths = create_app().openapi()["paths"]
+    for endpoint in (
+        "/opsapi/models",
+        "/opsapi/models/{config_id}",
+        "/opsapi/models/{config_id}/activate",
+        "/opsapi/models/{config_id}/deactivate",
+        "/opsapi/models/{config_id}/test",
+    ):
+        assert endpoint in paths, f"OpenAPI 缺少 {endpoint}"
+
+    api_ts = _read(WEB / "lib" / "api.ts")
+    for helper, literal in (
+        ("listModels", '"/models"'),
+        ("createModel", '"/models"'),
+        ("updateModel", "`/models/${encodeURIComponent(id)}`"),
+        ("deleteModel", "`/models/${encodeURIComponent(id)}`"),
+        ("activateModel", "`/models/${encodeURIComponent(id)}/activate`"),
+        ("deactivateModel", "`/models/${encodeURIComponent(id)}/deactivate`"),
+        ("testModel", "`/models/${encodeURIComponent(id)}/test`"),
+    ):
+        assert literal in _call_body(api_ts, helper), f"{helper} 的路径不对（期望 {literal}）"
+
+    for helper, method in (
+        ("createModel", "POST"),
+        ("updateModel", "PATCH"),
+        ("deleteModel", "DELETE"),
+        ("activateModel", "POST"),
+        ("deactivateModel", "POST"),
+        ("testModel", "POST"),
+    ):
+        assert f'method: "{method}"' in _call_body(api_ts, helper), f"{helper} 应该是 {method}"
+    assert "method:" not in _call_body(api_ts, "listModels"), "listModels 是 GET，不该带 method"
+
+
+def test_model_pool_page_meets_the_card():
+    """逐条对齐卡 t_8cc14896 的验收标准（列表列、单选启用、降级提示、弹窗字段、密钥口径）。"""
+    view = _read(SETTINGS_VIEW)
+
+    # 列表列：名称 / 协议 / 模型名 / base_url / 密钥指纹 / 更新时间 / 状态 / 操作
+    for column in ("名称", "协议", "模型名", "base_url", "密钥指纹", "更新时间", "状态", "操作"):
+        assert column in view, f"列表缺少列「{column}」"
+    assert "Anthropic Messages" in view and "OpenAI 兼容" in view, "协议列要显示两种协议的中文文案"
+    assert "使用中" in view and "未启用" in view, "状态列要区分启用中 / 未启用"
+
+    # 启用是单选：activate / deactivate 成对，成功后重拉列表（徽标只认后端返回的 enabled）
+    assert "activateModel(entry.id)" in view and "deactivateModel(entry.id)" in view
+    assert "取消启用" in view, "再次点击要能取消启用"
+    assert "entry.enabled" in view, "状态徽标必须由后端下发的 enabled 决定"
+
+    # 没有任何模型启用时的显式提示（卡面原文）
+    assert "当前未启用任何模型，智能排查会降级为规则模式" in view
+
+    # 新建/编辑弹窗字段 + 切协议给默认 base_url（可手改）
+    assert "https://api.anthropic.com" in view and "https://api.openai.com/v1" in view
+    assert "可手改为自建网关" in view
+    for field in ("名称", "模型名", "网关地址", "密钥", "最大输出 token", "温度"):
+        assert field in view, f"弹窗缺少字段「{field}」"
+
+    # 密钥口径：密码框、编辑留空不轮换、成功只显示指纹、永不回显
+    assert 'type="password"' in view
+    assert 'autoComplete="new-password"' in view
+    assert "留空 = 不修改" in view
+    assert "api_key_set" in view and "api_key_fingerprint" in view
+    assert "已配置 · 指纹" in view
+    assert not re.search(
+        r"(localStorage|sessionStorage)\s*\.\s*(getItem|setItem|removeItem)\b", view
+    ), "页面不该往浏览器存储里写数据（密钥更不能落进去）"
+    assert "window.location" not in view, "页面不该把数据拼进地址栏"
+    # 页面只走 apiFetch 一个出口，不自己拼 fetch
+    assert "from \"@/lib/api\"" in view
+    assert not re.search(r"(?<!api)\bfetch\(", view), "页面不得绕过 apiFetch 自己发请求"
+
+    # 测试连接：进行中禁用 + 延迟 + 返回片段 + 后端给的可读原因
+    assert "测试中…" in view
+    assert "延迟 {latency_ms} ms" in view
+    assert "outcome.result.sample" in view or "sample ?" in view
+    assert "error ?? " in view
+
+    # 删除二次确认（卡面原文）
+    assert "确认删除" in view and "启用中的模型删掉后没有替代" in view
+
+    # 旧的 /model-configs 契约已从后端删除，前端也不该留降级分支
+    for forbidden in ("/model-configs", "/model-config"):
+        assert forbidden not in view, f"前端不该再引用已删除的接口 {forbidden}"
+
+
+def test_bundle_ships_the_model_pool_page():
+    """产物里真的发了模型池页：源码改了没重建就是没交付。"""
+    js = _bundled_js()
+    assert js, f"产物缺失：{STATIC / '_next' / 'static'}（构建：./scripts/build_web.sh）"
+
+    for marker in (
+        "模型配置",        # 页面标题
+        "全局模型池",      # 页副标题的口径
+        "添加模型",        # 新建入口
+        "Anthropic Messages",
+        "OpenAI 兼容",
+        "https://api.openai.com/v1",  # 切协议给的默认 base_url
+        "使用中",          # 启用中徽标
+        "取消启用",        # 单选的取消路径
+        "当前未启用任何模型，智能排查会降级为规则模式",
+        "启用中的模型删掉后没有替代",
+        "已配置 · 指纹",
+    ):
+        assert marker in js, f"构建产物里找不到「{marker}」（源码改了但没重新构建？）"
+
+    assert "/model-configs" not in js, "产物里还留着已删除的旧接口"
