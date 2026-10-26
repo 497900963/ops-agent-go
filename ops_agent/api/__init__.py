@@ -16,6 +16,7 @@ from .kb import router as kb_router
 from .overview import router as overview_router
 from .servers import router as servers_router
 from .tasks import router as tasks_router
+from .tenants import router as tenants_router
 from .users import router as users_router
 
 router = APIRouter(prefix="/opsapi")
@@ -50,4 +51,7 @@ router.include_router(kb_router)
 
 # 用户管理：列表 / 建号 / 改角色·改租户 / 重置密码 / 删号（全部 admin only，跨租户）
 router.include_router(users_router)
+
+# 租户管理：增 / 删 / 改 / 查（admin only；name 去空白后唯一，有引用不许删）
+router.include_router(tenants_router)
 
