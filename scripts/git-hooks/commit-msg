@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""commit-msg 钩子：按看板卡的「文件域」校验本次提交的改动范围。
+
+为什么要有这个：子员工（Claude Code）共用一个工作树，谁 `git add -A` 就会把
+别的卡未提交的活一起吞进自己的提交——`70022f5` 吞了 3 张页面卡、`b912076` 吞了
+服务器 API 和审计 API，就是没有这道闸门的结果。
+
+做法：从提交信息里取卡号（`t_xxxxxxxx`），回看板库读那张卡的 `## 文件域`，
+逐条比对暂存区路径。越界即拒绝，并打印越界清单与绕过方式。
+
+绕过（仅主控手工提交 docs/ 之类时用）：OPS_SKIP_DOMAIN_CHECK=1 git commit ...
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+BOARD = os.environ.get("OPS_BOARD", "ops-agent")
+DB = Path.home() / f".hermes/kanban/boards/{BOARD}/kanban.db"
+CARD_RE = re.compile(r"\bt_[0-9a-f]{8}\b")
+
+
+def staged_paths() -> list[str]:
+    out = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def card_body(card_id: str) -> str | None:
+    if not DB.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{DB}?mode=ro", uri=True)
+        row = con.execute("SELECT body FROM tasks WHERE id = ?", (card_id,)).fetchone()
+        con.close()
+    except sqlite3.Error:
+        return None
+    return row[0] if row else None
+
+
+def domains(body: str) -> list[str]:
+    """从卡正文里取 `## 文件域` 段落中的所有反引号路径。"""
+    lines = body.splitlines()
+    inside = False
+    tokens: list[str] = []
+    for line in lines:
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = "文件域" in line
+            continue
+        if not inside:
+            continue
+        tokens.extend(re.findall(r"`([^`]+)`", line))
+    cleaned: list[str] = []
+    for tok in tokens:
+        tok = tok.strip().strip(",")
+        if not tok or " " in tok:
+            continue
+        if "/" not in tok and "." not in tok:
+            continue
+        cleaned.append(tok)
+    return cleaned
+
+
+def matches(path: str, domain: str) -> bool:
+    if domain.endswith("/**"):
+        return path.startswith(domain[:-3].rstrip("/") + "/") or path == domain[:-3].rstrip("/")
+    if domain.endswith("/"):
+        return path.startswith(domain)
+    return path == domain or path.startswith(domain.rstrip("/") + "/")
+
+
+def main() -> int:
+    if os.environ.get("OPS_SKIP_DOMAIN_CHECK") == "1":
+        return 0
+
+    msg_file = sys.argv[1] if len(sys.argv) > 1 else None
+    message = Path(msg_file).read_text(encoding="utf-8", errors="ignore") if msg_file else ""
+    cards = CARD_RE.findall(message)
+    paths = staged_paths()
+    if not paths:
+        return 0
+    if not cards:
+        print(
+            "[domain-guard] 提交信息里没有卡号（t_xxxxxxxx）。\n"
+            "             按流水线约定，每个提交都要带卡号；确属主控手工提交请用\n"
+            "             OPS_SKIP_DOMAIN_CHECK=1 git commit ...",
+            file=sys.stderr,
+        )
+        return 1
+
+    allowed: list[str] = []
+    for card in cards:
+        body = card_body(card)
+        if body is None:
+            print(f"[domain-guard] 看板里找不到卡 {card}，跳过校验", file=sys.stderr)
+            return 0
+        allowed.extend(domains(body))
+
+    if not allowed:
+        print(f"[domain-guard] 卡 {', '.join(cards)} 没有 `## 文件域` 段落，跳过校验", file=sys.stderr)
+        return 0
+
+    offenders = [p for p in paths if not any(matches(p, d) for d in allowed)]
+    if offenders:
+        print(
+            f"[domain-guard] 拒绝提交：以下文件不在卡 {', '.join(cards)} 的文件域内\n"
+            + "".join(f"  ✗ {p}\n" for p in offenders)
+            + f"\n本卡允许的路径：\n"
+            + "".join(f"  · {d}\n" for d in allowed)
+            + "\n如果这些文件确实属于本卡，先更新卡的文件域；\n"
+            "如果它们属于别的卡，用 `git restore --staged <path>` 撤出暂存区。",
+            file=sys.stderr,
+        )
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

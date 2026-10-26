@@ -37,7 +37,8 @@ sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
 ## 数据层（改 schema 前必读）
 
 - 真正的建表 SQL 在 `ops_agent/db.py:SCHEMA_SQL`。`ops_agent/schema.sql` **没有任何代码读取**，改它不生效。
-- 表结构以 `docs/垂直Agent数据库-SQLite模式.md` §表结构 为准；`tests/test_db.py` 逐字断言 7 张表的列名/顺序/外键，表集合必须精确等于 `tenants/users/servers/credentials/tasks/task_steps/audit_logs`。加表会挂测试。
+- 表结构以 `docs/垂直Agent数据库-SQLite模式.md` §表结构 为准；`tests/test_db.py` 逐字断言 8 张表的列名/顺序/外键，表集合必须精确等于 `tenants/users/servers/credentials/tasks/task_steps/audit_logs/tenant_models`。加表要同步改这份断言（以及 `init-db` 输出里的表数）。
+- `tenant_models`（模型配置，每租户一套，`tenant_id` 是主键）：`api_key_blob` 是 age 密文，库里没有明文密钥；读写口径见 `ops_agent/llm/config_store.py`。
 - `audit_logs` 的 DDL 在 `ops_agent/audit.py`（与 `db.py` 重复一份）；append-only 的 UPDATE/DELETE 触发器由 `audit.ensure_schema()` 安装，**`ops-agent init-db` 不会装触发器**（只建表）。接审计 API 时必须在启动或首次使用时调用 `ensure_schema`，否则 `audit.verify()` 会报缺触发器。
 - `init-db` 是 `CREATE TABLE IF NOT EXISTS`，不会迁移已有库；改列需自己迁移或删库重建。
 - 默认库 `~/.ops-agent/ops-agent.db`，优先级 `--db` > `OPS_AGENT_DB` > 默认。会话密钥/登出撤销名单在数据目录（0600），**不在 db**；不要加 sessions 表。
@@ -74,3 +75,18 @@ sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
 
 - 产品/架构：`docs/垂直Agent开发方案.md`；SQLite MVP：`docs/垂直Agent数据库-SQLite模式.md`；规模化：`docs/垂直Agent数据库-Postgres模式.md`。
 - 代码注释/docstring 用中文，说明“为什么”并标注依据文档章节；提交信息沿用 `area: 中文摘要`（如 `auth:`、`db:`）。
+
+## 提交纪律（2026-10-26 加，钩子强制）
+
+- **每个提交必须带卡号**（`t_xxxxxxxx`）。多张卡共用一个工作树，靠提交信息回溯归属。
+- **提交范围由 `scripts/git-hooks/commit-msg` 校验**：钩子读看板里那张卡的 `## 文件域`，
+  暂存区越界即拒绝，并打印允许路径与越界清单。启用方式（每份克隆一次）：
+
+  ```bash
+  chmod +x scripts/git-hooks/commit-msg
+  git config core.hooksPath scripts/git-hooks
+  ```
+
+- **主控手工提交**（改文档、加工具链等，不属于任何卡）用 `OPS_SKIP_DOMAIN_CHECK=1 git commit ...`。
+- 越界时正确做法是 `git restore --staged <path>` 把别人的文件撤出暂存区，**不要**用 `git add -A`。
+- 卡确实需要动文件域外的路径时，先更新卡正文的 `## 文件域`，再提交。
