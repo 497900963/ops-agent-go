@@ -573,13 +573,15 @@ def activate_model(
             raise _not_found(config_id)
         try:
             meta = mc.activate(con, config_id=config_id, updated_by=admin_user.user_id)
-        except HTTPException as exc:
-            # 并发切换撞了部分唯一索引：_connection 已把它变成 409，这里换成能读懂的文案
-            # （唯一约束对启用来说只会是这个原因——create 的 name 重复发生在另一个接口）
-            if exc.status_code == 409:
-                logger.info("启用模型配置冲突：id=%s tenant_id=%s", config_id, tenant_id)
-                raise _conflict(config_id) from exc
-            raise
+        except store.ConstraintViolation:
+            # 并发启用撞了部分唯一索引。这里必须接 store 的异常而不是 HTTPException：
+            # HTTPException 要到 _connection() 退出时才由 ConstraintViolation 转出来，
+            # 那时候已经绕过了本处，客户看到的会是裸的「UNIQUE constraint failed」。
+            # 启用这个接口上唯一约束只会是这个原因（name 重复发生在 create 接口）。
+            # SQLite 后端上这条不可达（同一事务里先让位，索引里永远只有一条）；
+            # Postgres 后端可能真的撞到。
+            logger.info("启用模型配置冲突：id=%s tenant_id=%s", config_id, tenant_id)
+            raise _conflict(config_id) from None
         _record_audit(
             con,
             user=admin_user,

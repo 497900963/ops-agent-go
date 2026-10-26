@@ -15,19 +15,18 @@
     OPS_AGENT_NETWORK_TESTS=1 pytest -q tests/test_model_config.py
     pytest -q -m network                               # 只看冒烟用例
 
-⚠️ 卡面期望与实现的不一致（见 :func:`test_concurrent_activate_keeps_at_most_one_enabled_row`）：
+卡面期望与实现的不一致（见 :func:`test_concurrent_activate_keeps_at_most_one_enabled_row`）：
 接口文档声称「并发启用两条时后提交的那条 409」，但 SQLite 后端上那个 409 分支**不可达**——
 ``activate_model_config`` 的两条 UPDATE 在同一个 ``BEGIN IMMEDIATE`` 事务里，第二个写者要么等锁
 （Python ``sqlite3.connect`` 的默认 ``timeout=5.0`` 就是 busy 超时）等到锁释放后重读状态并
 「让位」（两个请求都 200、后到者覆盖先到者），要么等锁超时才报错。真正撞索引的 409 只可能在
 Postgres 后端出现（``BEGIN`` 不带 ``IMMEDIATE``，两条写事务可以重叠）。库级不变量始终成立，
-由 :func:`test_partial_unique_index_rejects_a_second_enabled_row` 单独验证；这个 409 分支的死路
-没有在本卡修（改动属于 ``ops_agent/api/models.py``，不在本卡文件域内），留给下一张卡决定口径。
+由 :func:`test_partial_unique_index_rejects_a_second_enabled_row` 单独验证。
 
-⚠️ ``network`` 这个 marker 没有注册在 ``pyproject.toml`` 的 ``[tool.pytest.ini_options]`` 里
-（该文件不在本卡文件域内），所以 pytest 9 会在收集时打一条 ``PytestUnknownMarkWarning``。
-用例照常跑、照常通过；要消掉这条告警只需在 pyproject 里加一行
-``markers = ["network: 真实网关联调，默认跳过"]``。
+接口层那个 409 分支由 :func:`test_activate_index_conflict_returns_a_readable_409` 用仓储替身
+单独覆盖——它同时修掉了一个接口层的接线错误：``store.ConstraintViolation`` 在 ``mc.activate``
+里抛出时，``except HTTPException`` 接不住（HTTPException 要到 ``_connection()`` 退出才由它转出），
+于是撞索引的客户看到的会是裸的「UNIQUE constraint failed」而不是可读文案。
 """
 
 from __future__ import annotations
@@ -766,6 +765,45 @@ def test_activate_conflict_branch_is_unreachable_on_sqlite(env):
         f"SQLite 后端上并发启用应当两个都成功（后到者覆盖），实际 {codes}；"
         "如果这里变成 [200, 409]，说明后端行为变了，需要同时更新接口文档与本页用例"
     )
+
+
+def test_activate_index_conflict_returns_a_readable_409(env, make_client, monkeypatch):
+    """撞部分唯一索引时的 409 文案可读（卡 t_65f20486：不许把裸约束报错抛给客户）。
+
+    SQLite 上这条路径走不到（上一用例），所以要换一个**会让 activate 撞索引**的仓储替身，
+    把接口层的分支单独验出来——这个分支在 Postgres 后端是真的会走到（事务不带 IMMEDIATE，
+    两条写事务可以重叠）。断言三件事：状态码 409、文案是可读的（不是裸的 UNIQUE constraint
+    报错）、文案里不含密钥。
+    """
+    meta = create(env, make_client, name="冲突文案", api_key=KEY_A)
+    real_repo = mc.repo()
+
+    class IndexConflictRepo:
+        """只把 activate_model_config 换成「撞索引」，其余全部转发给真仓储。"""
+
+        def __getattribute__(self, item):
+            if item == "activate_model_config":
+
+                def activate(con: Any, **kwargs: Any) -> store.ActivationResult:
+                    raise store.ConstraintViolation(
+                        "UNIQUE constraint failed: model_configs.enabled"
+                    )
+
+                return activate
+            return getattr(real_repo, item)
+
+    monkeypatch.setattr(mc, "repo", lambda: IndexConflictRepo())
+
+    resp = make_client().post(f"{API}/{meta['id']}/activate")
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert "同一时刻只能有一条配置生效" in detail, detail
+    assert "UNIQUE constraint failed" not in detail, detail
+    assert_no_plaintext(resp.text, field_names=False)
+
+    # 冲突没有留下半截图状态：让位与置 1 在同一个事务里，冲突把整个事务回滚
+    assert enabled_count(env) == 0
+    assert make_client().get(API).json()["active"] is None
 
 
 # ============================================================ 3. CRUD
