@@ -4,12 +4,15 @@
 #   irm https://.../install.ps1 | iex
 #   $env:OPS_AGENT_VERSION="0.1.0"; irm https://.../install.ps1 | iex
 #   $env:OPS_AGENT_ADMIN_PASSWORD="..."; irm https://.../install.ps1 | iex
+#   $env:OPS_AGENT_TORCH="cuda"; irm https://.../install.ps1 | iex   # 默认 cpu
 #
 # 说明：
 # - 只装 CLI（uv tool install），不注册 Windows 服务；开机自启可用计划任务/NSSM。
 # - 页面（ops_agent/static）随 wheel 分发，运行期不需要 Node。
 # - 默认装到 %USERPROFILE%\.local\bin，不要求管理员权限；数据默认在 %USERPROFILE%\.ops-agent。
 # - 默认创建 admin 用户；不设 OPS_AGENT_ADMIN_PASSWORD 时用安全提示输入两次密码。
+# - 默认装 CPU 版 torch（uv --torch-backend=cpu，环境约 978M）；GPU 机器设
+#   $env:OPS_AGENT_TORCH="cuda" 才回 PyPI 版（带 CUDA 运行时，约 5.5G）。
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -19,6 +22,8 @@ if ([string]::IsNullOrWhiteSpace($Repo)) { $Repo = "497900963/ops-agent" }
 $Version = $env:OPS_AGENT_VERSION
 $BaseUrl = $env:OPS_AGENT_BASE_URL
 $Wheel = $env:OPS_AGENT_WHEEL
+# cpu（默认）= uv 的 CPU 后端；cuda = uv 的 auto（PyPI wheel，自带 CUDA 运行时）
+$Torch = $env:OPS_AGENT_TORCH
 $NoInit = $env:OPS_AGENT_NO_INIT -eq "1"
 $NoAdmin = $env:OPS_AGENT_NO_ADMIN -eq "1"
 $AdminUser = $env:OPS_AGENT_ADMIN_USER
@@ -47,6 +52,21 @@ function ConvertFrom-SecureStringPlain {
 
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
     $Version = $Version.TrimStart([char[]]"v")
+}
+
+# torch 后端解析（省约 4.5G）；其余值按 uv 的后端名原样透传，由 uv 自己校验。
+$TorchBackend = "cpu"
+if (-not [string]::IsNullOrWhiteSpace($Torch)) {
+    $Torch = $Torch.Trim().ToLowerInvariant()
+    if ($Torch -eq "cuda") {
+        $TorchBackend = "auto"
+    } elseif ($Torch -ne "cpu") {
+        if ($Torch -match '^(auto|xpu|cu\d+|rocm[0-9.]+)$') {
+            $TorchBackend = $Torch
+        } else {
+            Fail "OPS_AGENT_TORCH 只支持 cpu（默认）、cuda 或 uv 后端名（cu126 / rocm6.3 / xpu / auto）：$Torch"
+        }
+    }
 }
 
 $Tmp = Join-Path $env:TEMP ("ops-agent-" + [Guid]::NewGuid().ToString("N"))
@@ -122,8 +142,26 @@ try {
         Fail "uv 安装失败；请手动安装 https://docs.astral.sh/uv/"
     }
 
-    Info "安装 ops-agent..."
-    & uv tool install --force $WheelPath
+    # --torch-backend 是较新版本 uv 的开关；老版本 uv 没有它，退回旧行为（装 CUDA 版 torch）而不是直接失败。
+    $TorchApplied = $false
+    $InstallArgs = @("tool", "install", "--force")
+    $UvHelp = (& uv tool install --help | Out-String)
+    if ($UvHelp -match '--torch-backend') {
+        $InstallArgs += @("--torch-backend", $TorchBackend)
+        $TorchApplied = $true
+    } else {
+        Warn "当前 uv 版本不支持 --torch-backend，按旧行为安装（torch 会带 CUDA 运行时，约 5.5G）"
+        Warn '升级 uv 后重跑可省到约 978M；显式确认旧行为可设 $env:OPS_AGENT_TORCH="cuda"'
+    }
+
+    if (-not $TorchApplied) {
+        Info "安装 ops-agent（旧版 uv 没有 torch 后端开关，装的是 CUDA 版，环境约 5.5G）..."
+    } elseif ($TorchBackend -eq "cpu") {
+        Info "安装 ops-agent（CPU 版 torch，环境约 978M）..."
+    } else {
+        Info "安装 ops-agent（torch 后端 $TorchBackend，会带 CUDA 运行时，环境约 5.5G）..."
+    }
+    & uv @InstallArgs
     if ($LASTEXITCODE -ne 0) { Fail "uv tool install 失败" }
     $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 
@@ -208,6 +246,14 @@ try {
         Write-Host "下一步："
         Write-Host "  $AdminCmd"
         Write-Host "  ops-agent serve"
+    }
+
+    if (-not $TorchApplied) {
+        Write-Host "当前 uv 不支持 torch 后端开关，装的是 CUDA 版（约 5.5G）；升级 uv 后重跑可省到约 978M"
+    } elseif ($TorchBackend -eq "cpu") {
+        Write-Host 'torch 后端：cpu（环境约 978M）。GPU 机器装 CUDA 版：$env:OPS_AGENT_TORCH="cuda" 后重跑（约 5.5G）'
+    } else {
+        Write-Host "torch 后端：$TorchBackend（环境约 5.5G，已带 CUDA 运行时）"
     }
 } finally {
     if (Test-Path $Tmp) {

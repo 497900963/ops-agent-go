@@ -15,6 +15,8 @@
 # - 默认直接 HTTP 暴露 8000（不管证书）；生产请加防火墙或反向代理。
 # - 重复执行是升级：保留已有 db / env / 管理员，只替换代码并重启。
 # - 不负责安装 Caddy/Nginx；TLS 由反向代理负责。
+# - 默认装 CPU 版 torch（PyTorch CPU wheel 索引，venv 约 978M）；GPU 机器设
+#   OPS_AGENT_TORCH=cuda 才回 PyPI 版（带 CUDA 运行时，约 5.5G）。
 
 set -euo pipefail
 
@@ -33,6 +35,8 @@ UNIT_FILE="$UNIT_DIR/$SERVICE_NAME.service"
 BIND_HOST="0.0.0.0"
 PORT="8000"
 WHEEL=""
+TORCH="${OPS_AGENT_TORCH:-cpu}"
+TORCH_INDEX_URL="${OPS_AGENT_TORCH_INDEX:-}"
 TENANT_NAME="default"
 ADMIN_USER="admin"
 FORCE=0
@@ -51,6 +55,13 @@ ops-agent SQLite 一条命令部署（systemd）
 
 选项：
   --wheel PATH           wheel 路径；省略时自动找 dist/ops_agent-*.whl
+  --torch BACKEND        torch 后端，默认 cpu（venv 约 978M）：
+                           cpu     PyTorch CPU wheel 索引（默认，纯 CPU 机器）
+                           cuda    PyPI 版，自带 CUDA 运行时（约 5.5G）
+                           cu126   指定 CUDA 版本的 PyTorch wheel 索引（如 cu121 / cu126 / cu128）
+                           rocm6.3 AMD ROCm wheel 索引
+                           auto    同 cuda
+  --torch-index URL      直接用自定义 torch 索引（覆盖 --torch 推导的地址，内网镜像用）
   --host ADDR            监听地址，默认 0.0.0.0（直接 HTTP 访问）
   --port PORT            监听端口，默认 8000
   --data-dir PATH        数据目录，默认 /var/lib/ops-agent
@@ -64,6 +75,8 @@ ops-agent SQLite 一条命令部署（systemd）
 
 环境变量：
   OPS_AGENT_ADMIN_PASSWORD  非交互建管理员；由 CI/secret 注入，不要写进命令行/仓库
+  OPS_AGENT_TORCH           同 --torch，默认 cpu
+  OPS_AGENT_TORCH_INDEX     同 --torch-index
 
 示例：
   sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
@@ -100,6 +113,8 @@ reject_dot_components() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --wheel) require_value "$@"; WHEEL="$2"; shift 2 ;;
+    --torch) require_value "$@"; TORCH="$2"; shift 2 ;;
+    --torch-index) require_value "$@"; TORCH_INDEX_URL="$2"; shift 2 ;;
     --host) require_value "$@"; BIND_HOST="$2"; shift 2 ;;
     --port) require_value "$@"; PORT="$2"; shift 2 ;;
     --data-dir) require_value "$@"; DATA_DIR="$2"; shift 2 ;;
@@ -177,6 +192,40 @@ PYTHON_BIN="$(command -v python3)"
 import sys
 raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
 PY
+
+# ---------------------------------------------------------------- torch 后端
+#
+# pip 没有 uv 的 --torch-backend 开关，等价做法是先把 torch 从 PyTorch 官方
+# wheel 索引装进 venv，后面装 ops-agent wheel 时 torch 已满足，pip 就不会再去
+# PyPI 拉带 CUDA 运行时的那份（实测 venv 5.5G vs 978M）。
+#
+# 注意：download.pytorch.org 的 wheel 版本号带本地段（2.8.0+cpu），按 PEP 440
+# 排序高于 PyPI 同版本的 2.8.0，所以 --index-url 加 --extra-index-url pypi 时
+# pip 选到的一定是 CPU 那份；装完下面还做一次自检兜底。
+
+TORCH_LC="$(printf '%s' "$TORCH" | tr '[:upper:]' '[:lower:]')"
+case "$TORCH_LC" in
+  ""|cpu) TORCH_BACKEND="cpu" ;;
+  cuda|auto) TORCH_BACKEND="auto" ;;
+  cu[0-9]*|rocm[0-9]*) TORCH_BACKEND="$TORCH_LC" ;;
+  xpu)
+    die "--torch xpu 部署脚本不支持（pip 没有统一 xpu 索引）；用 OPS_AGENT_TORCH_INDEX 指定镜像，或改用仓库根的 install.sh（uv --torch-backend xpu）"
+    ;;
+  *)
+    die "--torch 只支持 cpu（默认）、cuda、cu126、rocm6.3 或 auto：$TORCH"
+    ;;
+esac
+
+if [ -z "$TORCH_INDEX_URL" ]; then
+  case "$TORCH_BACKEND" in
+    auto) TORCH_INDEX_URL="" ;;
+    cpu) TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu" ;;
+    *) TORCH_INDEX_URL="https://download.pytorch.org/whl/${TORCH_BACKEND}" ;;
+  esac
+fi
+while [ "${TORCH_INDEX_URL%/}" != "$TORCH_INDEX_URL" ]; do
+  TORCH_INDEX_URL="${TORCH_INDEX_URL%/}"
+done
 
 # 已有环境文件时，以文件里的 db/data 路径为准（重复执行/升级不跑偏）
 if [ -f "$ENV_FILE" ]; then
@@ -264,11 +313,54 @@ if [ ! -x "$VENV_DIR/bin/python" ]; then
   fi
 fi
 
-as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade pip
-if [ "$FORCE" -eq 1 ]; then
-  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade --force-reinstall "$WHEEL_LOCAL"
+# --no-compile：pip 装完会顺手编译全部 .pyc（约 240M），而服务是带
+# PYTHONDONTWRITEBYTECODE=1 跑的，那些 .pyc 只会被读一次性的 import 命中、永不刷新。
+# uv 默认就不预编译（这就是 README 里 978M 的来源），这里跟它保持一致。
+PIP_NO_COMPILE=(--no-compile)
+
+as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade pip "${PIP_NO_COMPILE[@]}"
+
+# torch 先装：venv 里已有就复用（升级不重复下载），没有才按选定后端装。
+# 版本用 importlib.metadata 读，不 import torch —— 省一次几百 MB 的 import 和它写下的 __pycache__。
+torch_version() {
+  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/python" -c \
+    'import importlib.metadata as m; print(m.version("torch"))' 2>/dev/null || true
+}
+
+TORCH_VERSION="$(torch_version)"
+if [ "$TORCH_BACKEND" = "auto" ]; then
+  info "torch 后端 auto（PyPI 版，自带 CUDA 运行时，venv 约 5.5G）"
+elif [ -z "$TORCH_VERSION" ]; then
+  if [ "$TORCH_BACKEND" = "cpu" ]; then
+    info "安装 CPU 版 torch（venv 约 978M）：$TORCH_INDEX_URL"
+  else
+    info "安装 torch 后端 ${TORCH_BACKEND}：$TORCH_INDEX_URL"
+  fi
+  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install torch \
+    --index-url "$TORCH_INDEX_URL" --extra-index-url "https://pypi.org/simple" \
+    "${PIP_NO_COMPILE[@]}" \
+    || die "torch 安装失败；确认能访问 ${TORCH_INDEX_URL}，或加 --torch cuda 回 PyPI 版"
+  TORCH_VERSION="$(torch_version)"
+fi
+
+if [ -n "$TORCH_VERSION" ]; then
+  info "venv 里的 torch：$TORCH_VERSION"
+  if [ "$TORCH_BACKEND" != "auto" ]; then
+    # 官方 wheel 索引装的包版本号带本地段（2.14.1+cpu / +cu126 / +rocm6.3），PyPI 版没有。
+    case "$TORCH_VERSION" in
+      *"+"*) ;;
+      *) warn "要求 ${TORCH_BACKEND} 后端，但 venv 里是 PyPI 版 torch ${TORCH_VERSION}（自带 CUDA 运行时，约 5.5G）；要换后端先 rm -rf ${VENV_DIR} 再重跑" ;;
+    esac
+  fi
 else
-  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade "$WHEEL_LOCAL"
+  warn "venv 里读不到 torch 版本（sentence-transformers 依赖 torch），跳过后端自检"
+fi
+
+if [ "$FORCE" -eq 1 ]; then
+  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade --force-reinstall \
+    "$WHEEL_LOCAL" "${PIP_NO_COMPILE[@]}"
+else
+  as_user env HOME="$APP_DIR" "$VENV_DIR/bin/pip" install --upgrade "$WHEEL_LOCAL" "${PIP_NO_COMPILE[@]}"
 fi
 [ -x "$VENV_DIR/bin/ops-agent" ] || die "安装后找不到 $VENV_DIR/bin/ops-agent；确认 wheel 是 ops-agent"
 
@@ -479,7 +571,10 @@ cat <<EOF
   数据库：$DB
   环境文件：$ENV_FILE
   服务日志：journalctl -u $SERVICE_NAME -f
+  torch 后端：$TORCH_BACKEND${TORCH_VERSION:+（已装 $TORCH_VERSION）}
 
   如果 / 还是占位页：当前 wheel 没有构建 web/ 前端，接口仍可用。
   升级：sudo bash $SCRIPT_DIR/install.sh --wheel <新 wheel>
+  GPU 机器要 CUDA 版 torch（约 5.5G）：sudo OPS_AGENT_TORCH=cuda bash $SCRIPT_DIR/install.sh ...
+  先删 ${VENV_DIR} 再重跑才会换后端；体积参考：CPU 978M / CUDA 5.5G。
 EOF

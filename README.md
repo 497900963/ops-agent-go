@@ -85,8 +85,8 @@ Windows 对应：`$env:OPS_AGENT_VERSION="0.1.0"; irm https://你的域名/ops-a
 ```bash
 uv venv .venv && source .venv/bin/activate     # 干净环境先建虚拟环境
 
-# 1) 安装
-uv pip install ops-agent
+# 1) 安装（--torch-backend=cpu：只装 CPU 版 torch，见下方「安装体积注意」）
+uv pip install --torch-backend=cpu ops-agent
 
 # 2) 建库建表（7 张业务表 + kb_chunks 向量表 + WAL，幂等，可重复执行）
 ops-agent init-db
@@ -95,8 +95,8 @@ ops-agent init-db
 ops-agent serve                                # 默认 http://127.0.0.1:8000/
 ```
 
-开发态（改代码即时生效）用 `uv pip install -e ".[dev]"`；只想跑构建好的包用
-`uv tool install ./dist/ops_agent-0.1.0-py3-none-any.whl`。
+开发态（改代码即时生效）用 `uv pip install --torch-backend=cpu -e ".[dev]"`；只想跑构建好的包用
+`uv tool install --torch-backend=cpu ./dist/ops_agent-0.1.0-py3-none-any.whl`。
 
 冒烟检查：
 
@@ -120,12 +120,27 @@ curl -sI http://127.0.0.1:8000/ | head -1      # HTTP/1.1 200 OK
 `pyrage`（age 加密；凭证明文只以密文形式进库，见 [凭证加密保管](#凭证加密保管credentialsage-密文库里没有明文)）。
 数据库是 Python 标准库 `sqlite3`；**不需要 Postgres / Redis / pgvector，也不需要 Node 常驻进程**。
 
-安装体积注意（实测干净 venv）：默认从 PyPI 装 `torch` 会带上 CUDA 运行时，**5.4 GB / 1 分 14 秒**；
-纯 CPU 机器用 uv 的 CPU 后端装，**978 MB / 18 秒**：
+安装体积注意（实测干净 venv）：体积大头是 `torch`。PyPI 上那份自带 CUDA 运行时，
+**5.4 GB / 1 分 14 秒**；PyTorch 官方的 CPU wheel 只要 **978 MB / 18 秒**
+（装完 `uv tool` 环境 `du -sh` 约 983M）。三个安装器
+（`install.sh` / `install.ps1` / `deploy/install.sh`）**默认都装 CPU 版**，
+GPU 机器才需要退出默认值：
 
 ```bash
+# 装 CUDA 版（回 PyPI，带 CUDA 运行时，约 5.4G）
+OPS_AGENT_TORCH=cuda curl -fsSL https://.../install.sh | bash
+$env:OPS_AGENT_TORCH="cuda"; irm https://.../install.ps1 | iex
+sudo OPS_AGENT_TORCH=cuda ./deploy/install.sh --wheel dist/...whl
+
+# 不走安装器时：uv 直接用 --torch-backend，pip 用 --extra-index-url（见 deploy/README.md）
 uv pip install --torch-backend=cpu ops-agent
+uv tool install --torch-backend=cpu ./dist/ops_agent-0.1.0-py3-none-any.whl
 ```
+
+`OPS_AGENT_TORCH` / `--torch` 取值：`cpu`（默认）、`cuda`（或 `auto`，即 PyPI 版）、
+`cu126` 这类指定 CUDA 版本、`rocm6.3`（AMD）、`xpu`（Intel，仅 uv 安装器）。
+`deploy/install.sh` 另支持 `--torch-index URL` / `OPS_AGENT_TORCH_INDEX` 指定内网镜像。
+`deploy/install.sh` 重复执行不会重下 torch；要换后端先 `rm -rf /opt/ops-agent/venv`。
 
 首次 `ops-agent kb-ingest` / `kb-search` 会下载 embedding 模型（多语言，数百 MB），之后走本地缓存。
 
@@ -141,6 +156,9 @@ uv pip install --torch-backend=cpu ops-agent
   [docs/垂直Agent数据库-Postgres模式.md](docs/垂直Agent数据库-Postgres模式.md)，不在 MVP 范围）。
   MVP 也不用 Redis 做队列/推送：排查任务是同步长连接，时间线用 SSE 直推。
 - **Node**：只在构建前端产物时用一次（`./scripts/build_web.sh`），运行期不装 Node。
+- **体积**：venv 的大头是 `torch`。`deploy/install.sh` 默认装 CPU 版（约 978M，pip 走
+  `--index-url https://download.pytorch.org/whl/cpu`），GPU 机器用 `OPS_AGENT_TORCH=cuda`
+  装 PyPI 版（自带 CUDA 运行时，约 5.5G）——见「安装体积注意」和 [deploy/README.md](deploy/README.md)。
 
 ### db 文件位置
 

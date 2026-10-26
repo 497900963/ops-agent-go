@@ -9,12 +9,15 @@
 # - 只装 CLI（uv tool install），不注册 systemd/launchd；Linux 服务器常驻用 deploy/install.sh。
 # - 页面（ops_agent/static）随 wheel 分发，运行期不需要 Node。
 # - 默认装到 uv 的 tool bin（通常是 ~/.local/bin），不 sudo；数据默认在 ~/.ops-agent。
+# - 默认装 CPU 版 torch（uv --torch-backend=cpu，环境约 978M）；纯 GPU 机器设
+#   OPS_AGENT_TORCH=cuda 才回 PyPI 版（带 CUDA 运行时，约 5.5G）。
 set -euo pipefail
 
 REPO="${OPS_AGENT_REPO:-497900963/ops-agent}"
 VERSION="${OPS_AGENT_VERSION:-}"
 BASE_URL="${OPS_AGENT_BASE_URL:-}"
 WHEEL_FILE="${OPS_AGENT_WHEEL:-}"
+TORCH="${OPS_AGENT_TORCH:-cpu}"
 NO_INIT=0
 NO_ADMIN=0
 ADMIN_USER="${OPS_AGENT_ADMIN_USER:-admin}"
@@ -41,6 +44,8 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   --version VERSION   指定版本（默认取 GitHub 最新 release）
   --base-url URL      wheel/SHA256SUMS 所在目录（自托管时用，需配合 --version）
   --wheel PATH        本地 wheel（离线/开发测试）
+  --torch BACKEND     torch 后端：cpu（默认，约 978M）、cuda（PyPI 版，带 CUDA 运行时，
+                      约 5.5G）、或 uv 后端名（cu126 / rocm6.3 / xpu / auto）
   --no-init           不执行 ops-agent init-db（也不会创建 admin）
   --admin-user NAME   管理员登录名，默认 admin
   --admin-tenant-id ID 可选：把管理员挂到已有租户
@@ -53,6 +58,7 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   OPS_AGENT_BASE_URL   同 --base-url
   OPS_AGENT_WHEEL      同 --wheel
   OPS_AGENT_CACHE      wheel 缓存目录，默认 ~/.cache/ops-agent
+  OPS_AGENT_TORCH      同 --torch，默认 cpu
   OPS_AGENT_ADMIN_USER 管理员登录名，默认 admin
   OPS_AGENT_ADMIN_PASSWORD 管理员密码（不设则终端交互输入）
   OPS_AGENT_ADMIN_TENANT_ID 可选租户 id
@@ -170,6 +176,15 @@ while [ "$#" -gt 0 ]; do
       WHEEL_FILE="${1#*=}"
       shift
       ;;
+    --torch)
+      [ "$#" -ge 2 ] || die "--torch 需要参数（cpu / cuda / cu126 / rocm6.3 / xpu / auto）"
+      TORCH="$2"
+      shift 2
+      ;;
+    --torch=*)
+      TORCH="${1#*=}"
+      shift
+      ;;
     --no-init)
       NO_INIT=1
       shift
@@ -208,6 +223,16 @@ done
 
 VERSION="${VERSION#v}"
 [ -n "$ADMIN_USER" ] || ADMIN_USER="admin"
+
+# torch 后端解析：默认 cpu（省约 4.5G）；cuda 回 uv 的 auto（PyPI wheel，自带 CUDA 运行时）。
+# 其余值按 uv 的后端名原样透传（cu126 / rocm6.3 / xpu / auto），由 uv 自己校验。
+TORCH_BACKEND="$(printf '%s' "$TORCH" | tr '[:upper:]' '[:lower:]')"
+case "$TORCH_BACKEND" in
+  ""|cpu) TORCH_BACKEND="cpu" ;;
+  cuda) TORCH_BACKEND="auto" ;;
+  auto|xpu|cu[0-9]*|rocm[0-9]*) ;;
+  *) die "--torch 只支持 cpu（默认）、cuda 或 uv 后端名（cu126 / rocm6.3 / xpu / auto）：$TORCH" ;;
+esac
 
 case "$(uname -s)" in
   Darwin|Linux) ;;
@@ -274,8 +299,24 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 command -v uv >/dev/null 2>&1 || die "uv 安装失败；请手动安装：https://docs.astral.sh/uv/"
 
-info "安装 ops-agent..."
-uv tool install --force "$WHEEL_FILE"
+# --torch-backend 是较新版本 uv 的开关；老版本 uv 没有它，退回旧行为（装 CUDA 版 torch）而不是直接失败。
+TORCH_ARGS=()
+if uv tool install --help 2>&1 | grep -q -- '--torch-backend'; then
+  TORCH_ARGS=(--torch-backend "$TORCH_BACKEND")
+else
+  warn "当前 uv 版本不支持 --torch-backend，按旧行为安装（torch 会带 CUDA 运行时，约 5.5G）"
+  warn "升级 uv 后重跑可省到约 978M；显式确认旧行为可设 OPS_AGENT_TORCH=cuda"
+fi
+
+if [ "${#TORCH_ARGS[@]}" -eq 0 ]; then
+  info "安装 ops-agent（旧版 uv 没有 torch 后端开关，装的是 CUDA 版，环境约 5.5G）..."
+elif [ "$TORCH_BACKEND" = "cpu" ]; then
+  info "安装 ops-agent（CPU 版 torch，环境约 978M）..."
+else
+  info "安装 ops-agent（torch 后端 ${TORCH_BACKEND}，会带 CUDA 运行时，环境约 5.5G）..."
+fi
+# bash 3.2（macOS 自带）在 set -u 下展开空数组会报 unbound variable，用 + 保护。
+uv tool install --force ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"
 export PATH="$HOME/.local/bin:$PATH"
 
 if command -v ops-agent >/dev/null 2>&1; then
@@ -322,6 +363,17 @@ cat <<'EOF'
 说明：页面和 /opsapi 由同一个进程提供；运行期不需要 Node。
 Linux 服务器常驻（systemd）请用仓库里的 deploy/install.sh。
 EOF
+
+if [ "$TORCH_BACKEND" = "cpu" ] && [ "${#TORCH_ARGS[@]}" -gt 0 ]; then
+  cat <<'EOF'
+这次装的是 CPU 版 torch（环境约 978M）；GPU 机器要 CUDA 版（约 5.5G）：
+  OPS_AGENT_TORCH=cuda curl -fsSL https://.../install.sh | bash
+EOF
+else
+  cat <<EOF
+这次装的是 torch 后端 ${TORCH_BACKEND}（环境约 5.5G，已带 CUDA 运行时）；纯 CPU 机器删掉环境重跑默认即可省到约 978M。
+EOF
+fi
 
 if ! command -v ops-agent >/dev/null 2>&1; then
   cat <<EOF
