@@ -1,5 +1,5 @@
 -- ops-agent 数据层 · SQLite 模式（WAL）
--- 依据 docs/垂直Agent数据库-SQLite模式.md §表结构，逐表照抄，不增不改。
+-- 依据 docs/垂直Agent数据库-SQLite模式.md §表结构，逐表照抄（9 张业务表 + kb_chunks 向量表）。
 
 -- 租户（多租户隔离键，MVP 阶段一个租户也建表）
 CREATE TABLE IF NOT EXISTS tenants(
@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS credentials(
 );
 
 -- 任务（一次排查 = 一条 task）
+-- server_id = **起始机器**（客户发起排查时选的那台，可为 NULL = 客户级排查，
+-- 由 agent 用 list_servers() 自己决定去哪台查）；一条步骤实际跑在哪台机器上，
+-- 看 task_steps.server_id。
 CREATE TABLE IF NOT EXISTS tasks(
     id INTEGER PRIMARY KEY,
     tenant_id INTEGER REFERENCES tenants(id),
@@ -53,6 +56,9 @@ CREATE TABLE IF NOT EXISTS tasks(
 );
 
 -- 执行步骤（前端时间线的数据源）
+-- server_id：这条步骤**实际**在哪台机器上跑的（看板卡 t_3e93b993：一次任务可跨多台机器）。
+-- NULL = 客户级 / 未绑定具体机器（知识库检索、机器清单、排查报告这类不属于任何一台机器的步骤）。
+-- 追加在列尾：ALTER TABLE ADD COLUMN 只会加到末尾，老库迁移后与新库的列顺序逐字一致。
 CREATE TABLE IF NOT EXISTS task_steps(
     id INTEGER PRIMARY KEY,
     task_id INTEGER REFERENCES tasks(id),
@@ -60,7 +66,8 @@ CREATE TABLE IF NOT EXISTS task_steps(
     action TEXT,
     command TEXT,
     output TEXT,
-    created_at TEXT
+    created_at TEXT,
+    server_id INTEGER REFERENCES servers(id)
 );
 
 -- 审计日志（append-only，只插不改；差异化卖点的落地）
@@ -72,6 +79,33 @@ CREATE TABLE IF NOT EXISTS audit_logs(
     command TEXT,
     result TEXT,
     created_at TEXT
+);
+
+-- 模型配置（每租户一套：一个租户绑定一个模型；api_key 只以 age 密文进库）
+-- tenant_id 是主键，1:1 由主键保证；protocol 值域由 CHECK 兜住。
+CREATE TABLE IF NOT EXISTS tenant_models(
+    tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
+    protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    api_key_blob BLOB NOT NULL,
+    max_tokens INTEGER,
+    temperature REAL,
+    updated_at TEXT,
+    updated_by INTEGER
+);
+
+-- 角色→服务器授权（用户 2026-10-26 定：服务器版按角色授权，不按人）
+-- admin 隐含全部服务器，**不写进这张表**（否则每加一台机器都要补一次授权）；
+-- member 一台都没授权就一台都看不到。表本身没有 tenant_id：授权是「角色→机器」的映射，
+-- 机器才带租户；取授权列表一律 JOIN servers 按会话租户交叉校验。
+-- ON DELETE CASCADE：删服务器时该机的授权行自动清掉。
+-- 实际建表在 ops_agent/roles.py 的 ROLE_SERVERS_DDL（由 init-db 调用），这里只是参考。
+CREATE TABLE IF NOT EXISTS role_servers(
+    role TEXT,
+    server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,
+    created_at TEXT,
+    PRIMARY KEY (role, server_id)
 );
 
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）

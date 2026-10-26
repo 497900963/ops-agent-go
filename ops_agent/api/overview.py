@@ -14,6 +14,10 @@
   无租户无法隔离，宁可报错也不给全量兜底）；
 - 库还没建（没跑 init-db）→ 503 + 操作指引，不是白屏。
 
+角色授权（看板卡 t_2dec723c）：server 版在租户隔离之上再按「角色 → 服务器」过滤
+（``roles.server_scope_for``）——admin 隐含全部，member 只看被授权的机器，卡片 / 告警 /
+summary 计数 / 提示语全部按收窄后的集合重算；single 版完全不按角色过滤。
+
 ``POST /opsapi/overview/collect``（页面「立即采集」按钮）：
 - **admin 与 member 都允许**：只读探测，不写业务数据，不属于管理动作
   （与 ``require_admin`` 拦的增删改口径一致）；
@@ -27,9 +31,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, HTTPException
 
-from .. import auth, metrics
+from .. import auth, metrics, roles
 from ..overview import build_overview
 
 router = APIRouter(tags=["overview"])
@@ -49,10 +55,65 @@ def tenant_id(user: auth.SessionUser = Depends(auth.current_user)) -> int:
     return int(user.tenant_id)
 
 
-@router.get("/overview", summary="总览：服务器卡片 + 待处理告警（仅本租户）")
-def overview(tenant: int = Depends(tenant_id)) -> dict:
+def _apply_scope(payload: dict[str, Any], allowed: set[int]) -> dict[str, Any]:
+    """把总览 payload 收窄到当前会话被授权的服务器（看板卡 t_2dec723c）。
+
+    ``build_overview`` 按**租户**组装整份数据（``ops_agent/overview.py`` 不在本卡文件域里），
+    所以角色授权只能在接口层再收一次：删掉未授权机器的卡片与告警，再把 ``summary``、
+    每台机器的 ``alerts`` 计数、按台数说话的提示语按剩下的重算——否则「共 3 台、离线 1 台」
+    会照租户口径报给一个只看得到 1 台的人。
+
+    只动这三块，``collector`` / ``generated_at`` / ``tenant_id`` 原样保留：它们描述的是
+    快照文件本身，跟「这台机器你能不能看」无关。
+    """
+    servers = [s for s in (payload.get("servers") or []) if int(s["id"]) in allowed]
+    kept = {int(s["id"]) for s in servers}
+    # server_id 为 null 的历史告警归不到任何一台机器上，授权后一律不带出来
+    alerts = [a for a in (payload.get("alerts") or []) if a.get("server_id") in kept]
+
+    counts = {int(s["id"]): 0 for s in servers}
+    for alert in alerts:
+        counts[int(alert["server_id"])] += 1
+    for server in servers:
+        server["alerts"] = counts[int(server["id"])]
+
+    summary = {
+        "servers_total": len(servers),
+        "online": sum(1 for s in servers if s["status"] == "online"),
+        "degraded": sum(1 for s in servers if s["status"] == "degraded"),
+        "offline": sum(1 for s in servers if s["status"] == "offline"),
+        "unknown": sum(1 for s in servers if s["status"] == "unknown"),
+        "alerts": len(alerts),
+        "critical": sum(1 for a in alerts if a["level"] == "critical"),
+        "warning": sum(1 for a in alerts if a["level"] == "warning"),
+    }
+
+    # 「N 台服务器还没有采集数据」是按台数说的，收窄后必须跟着改；
+    # 「指标快照无法读取」「还没有采集数据：运行 ops-agent collect」与台数无关，保留
+    warnings = [w for w in (payload.get("warnings") or []) if "台服务器" not in w]
+    if summary["unknown"]:
+        warnings.append(f"{summary['unknown']} 台服务器还没有采集数据：运行 ops-agent collect")
+
+    payload["servers"] = servers
+    payload["alerts"] = alerts
+    payload["summary"] = summary
+    payload["warnings"] = warnings
+    if not servers:
+        payload["data_status"] = "empty"
+    return payload
+
+
+@router.get("/overview", summary="总览：服务器卡片 + 待处理告警（仅本租户 + 角色授权范围）")
+def overview(user: auth.SessionUser = Depends(auth.current_user)) -> dict:
+    """总览。
+
+    server 版在租户隔离之上再按「角色 → 服务器」授权过滤：admin 隐含全部，member 只看
+    被授权的机器；single 版完全不按角色过滤（``roles.server_scope_for`` 直接返回
+    ``None``，连库都不碰）。
+    """
+    tenant = tenant_id(user)
     try:
-        return build_overview(tenant)
+        payload = build_overview(tenant)
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=503,
@@ -60,6 +121,10 @@ def overview(tenant: int = Depends(tenant_id)) -> dict:
         ) from exc
     except ValueError as exc:  # 数据层兜底：租户键缺失也绝不返回全量数据
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    scope = roles.server_scope_for(user)
+    if scope is None:
+        return payload
+    return _apply_scope(payload, set(scope))
 
 
 @router.post("/overview/collect", summary="立即采集一次（只读探测，admin/member 均可）")

@@ -42,11 +42,21 @@ def init_db(path: str | Path | None = None) -> Path:
     返回实际用的库路径（显式传什么给什么，不额外 resolve）。
     """
     target = _init_db(path)
+    # 角色→服务器授权表（看板卡 t_2dec723c）：DDL 只有一份，在 ops_agent/roles.py。
+    # 它不在主 SCHEMA_SQL 里，是因为 ``init-db`` 必须给已有的老库也补出这张表——
+    # 单独走一次幂等建表，与 kb_chunks 由 ops_agent.kb 补建是同一套口径。
+    # 只建表、不写任何授权行：admin 隐含全部服务器，member 默认一台都看不到。
+    # 延迟导入：本模块是 store 后端的入口，别在顶层拉业务模块。
+    from . import kb, roles
+
+    con = connect_writable(target)
+    try:
+        roles.ensure_schema(con)
+    finally:
+        con.close()
     # 知识库共享化迁移（看板卡 t_2c93395a）：知识库改为共享后，老库里按租户存的
     # chunk 得统一归到共享池（tenant_id=0），否则它们谁都查不到。幂等——没有非共享
     # 行时只是一次 count 查询；这里不建库不建表（上面已经建好），失败就让 init-db 报错。
-    from . import kb
-
     kb.migrate_to_shared(target)
     return target
 

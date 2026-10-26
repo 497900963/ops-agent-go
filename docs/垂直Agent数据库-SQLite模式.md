@@ -5,7 +5,7 @@
 
 ## 选型
 
-- **SQLite**（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志、模型配置全进一个 db 文件（8 张业务表 + `kb_chunks` 向量表）。
+- **SQLite**（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志、模型配置、角色授权全进一个 db 文件（9 张业务表 + `kb_chunks` 向量表）。
 - **sqlite-vec**：SQLite 的向量扩展，`pip install` 即装；知识库向量检索。
 - **无 Redis**：任务队列/实时推送 MVP 阶段不需要（任务是同步长连接，时间线用 SSE 直推）。
 
@@ -25,6 +25,13 @@ users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT,
 servers(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
         name TEXT, host TEXT, port INTEGER DEFAULT 22,
         ssh_user TEXT, created_at TEXT);
+
+-- 角色 → 服务器授权（2026-10-26 用户确认：服务器版按角色授权，不按人）
+-- admin 隐含全部服务器，不写进这张表；member 一台都没授权就一台都看不到。
+-- 表本身没有 tenant_id：授权是「角色 → 机器」的映射，机器才带租户。取授权列表一律
+-- JOIN servers 再按 tenant_id 过滤，不裸查；写入也只允许动本租户的机器。
+role_servers(role TEXT, server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,
+             created_at TEXT, PRIMARY KEY (role, server_id));
 
 -- 凭证（加密存储， age 加密后的 blob，不存明文）
 credentials(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
@@ -67,12 +74,39 @@ CREATE UNIQUE INDEX ux_model_configs_enabled ON model_configs(enabled) WHERE ena
 
 | 动作 | admin | member |
 |---|---|---|
-| 总览 / 审计 / 排查（发起、审批、看报告） | ✅ | ✅ |
+| 总览 / 审计 / 排查（发起、审批、看报告） | ✅ | ✅（限被授权的服务器） |
 | 服务器 / 凭证 / 用户 / 租户 / 模型配置 增·改·删 | ✅ | ❌ 403 |
+| 角色 → 服务器授权（`role_servers`）配置 | ✅ | ❌ 403 |
 
 - **角色不进 session cookie**（签名体是可复制的文本，塞进去等于把授权凭据写进 cookie）。
   和 `tenant_id` 同一口径：每次请求回库确认，改库即时生效。
 - 新号默认 `member`；建管理员用 `ops-agent create-user --role admin`。
+
+### 角色 → 服务器授权（2026-10-26 用户确认，看板卡 t_2dec723c）
+
+`role_servers` 是**服务器版**（`OPS_AGENT_MODE=server`）的第二层权限：`users.role` 管「能不能做管理动作」，
+`role_servers` 管「能看到 / 能操作哪几台机器」。客服团队按岗定权——「一线」只看某几个客户的机器，
+「二线」看全部；只有 admin 能加服务器、能配授权。
+
+- **admin 隐含全部服务器**，不写进 `role_servers`——否则每加一台机器都要补一次授权。库里因此不会有
+  `role='admin'` 的行；对 admin 的配置请求一律 403 并说明「admin 隐含全部服务器，无需配置」。
+- **member 没被授权 = 一台都看不到**（最小权限默认值，不是「默认全看」）。
+- **本卡只支持 `admin` / `member` 两个内置角色**，不开放自定义角色；陌生角色名一律 404。
+- **越权按 id 直取返回 404 而不是 403**：「不存在 / 不属于你 / 你没授权」不区分，
+  避免这个状态码差别变成「那台机器存不存在」的探测面。与跨租户同口径。
+- **列表与详情同口径**：`/opsapi/servers`、`/opsapi/tasks`、`/opsapi/overview` 全部按授权收窄；
+  总览的卡片、告警、`summary` 计数与提示语都按收窄后的集合重算。
+- **租户边界**：`role_servers` 没有 `tenant_id` 列，但读和写都限定在
+  `server_id IN (SELECT id FROM servers WHERE tenant_id = ?)` 范围内——租户 A 的 admin 一次保存
+  不会抹掉租户 B 同角色的授权；请求里出现别的租户的 `server_id` 一律 404。
+- **删服务器时授权行自动消失**：外键带 `ON DELETE CASCADE`（写库连接开
+  `PRAGMA foreign_keys=ON`），不存在「机器删了授权还留着」的悬空行。
+- **配置幂等**：`PUT /opsapi/roles/{role}/servers` 是整体替换，同一份列表连提两次库里的行逐条一样
+  （条数与 `created_at` 都不刷新），只增删差集。
+- **审计**：每次配置追加一条 `role.servers_set`（append-only，只 INSERT），`result` 里只有角色名与
+  服务器 id，不含任何凭证材料。
+- **`single` 模式完全不按角色过滤**：不注册 `/opsapi/roles*` 路由（访问是 404，不是 403），
+  也不查 `role_servers`。
 - **老库升级**：`ops-agent init-db` 幂等迁移，`users` 缺 `role` 列就
   `ALTER TABLE ADD COLUMN`，并把**已存在的账号全部置为 `admin`**（迁移前建的号都是运维手工建的，
   视同管理员；不能把它们默默降成 member 把运维锁在门外）。迁移之后新建的号仍是 `member`，
