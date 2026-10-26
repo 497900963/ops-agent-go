@@ -40,6 +40,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -65,6 +66,7 @@ __all__ = [
     "list_credentials",
     "delete_credential",
     "has_credential",
+    "blob_fingerprint",
     "decrypt_secret",
     "decrypt_blob",
     "ssh_target",
@@ -214,6 +216,25 @@ def get_credential(
 
 def has_credential(con: sqlite3.Connection, *, tenant_id: int, server_id: int) -> bool:
     return get_credential(con, tenant_id=tenant_id, server_id=server_id) is not None
+
+
+def blob_fingerprint(con: sqlite3.Connection, *, tenant_id: int, server_id: int) -> str | None:
+    """当前这条凭证**密文**的短指纹：``age:`` + sha256(encrypted_blob) 前 16 位 hex。
+
+    给接口层当「记录标识」用（``credentials.fingerprint``）。只回答「库里当前是这一条」，
+    不含任何明文信息：age 密文本身是随机化的（每次写入 nonce 不同），解不开、也推不出材料。
+
+    **刻意不做材料指纹**——密码类凭证的材料指纹等于密码哈希，存下来就等于存了个可被
+    字典攻击的口令副本。轮换同一台机器后指纹会变（密文随机化所致，不是数据损坏）。
+    """
+    row = con.execute(
+        f"SELECT encrypted_blob FROM {TABLE} "
+        "WHERE tenant_id = ? AND server_id = ? ORDER BY id DESC LIMIT 1",
+        (int(tenant_id), int(server_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return "age:" + hashlib.sha256(bytes(row["encrypted_blob"] or b"")).hexdigest()[:16]
 
 
 def list_credentials(con: sqlite3.Connection, *, tenant_id: int) -> list[dict[str, Any]]:

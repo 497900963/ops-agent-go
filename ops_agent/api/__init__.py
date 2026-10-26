@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from .. import __version__
 from .audit_logs import router as audit_logs_router
 from .auth import router as auth_router
+from .credentials import router as credentials_router
 from .kb import router as kb_router
 from .overview import router as overview_router
 from .servers import router as servers_router
@@ -34,6 +35,9 @@ router.include_router(audit_logs_router)
 
 # 服务器管理：增 / 删 / 改 / 查（租户隔离 + 删除时的凭证处理）
 router.include_router(servers_router)
+
+# 凭证管理：录入 / 轮换 / 删除（admin only；只收明文、只回元数据）
+router.include_router(credentials_router)
 
 # 总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（页面「总览」的数据源）
 router.include_router(overview_router)
