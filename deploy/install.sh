@@ -480,6 +480,6 @@ cat <<EOF
   环境文件：$ENV_FILE
   服务日志：journalctl -u $SERVICE_NAME -f
 
-  如果 / 还是占位页：当前 wheel 没有构建 web/ 前端，接口仍可用。
+  前端：web/ 已构建进 wheel；改前端后先 ./scripts/build_web.sh 再 uv build。
   升级：sudo bash $SCRIPT_DIR/install.sh --wheel <新 wheel>
 EOF

@@ -19,7 +19,8 @@ uv build
 # 产物：dist/ops_agent-0.1.0-py3-none-any.whl
 ```
 
-如果 `web/` 前端工程存在，先跑 `./scripts/build_web.sh` 再 `uv build`；当前仓库没有 `web/`，`/` 会是占位页。
+前端工程在 `web/`（Next.js static export）。改过前端或首次构建时，先跑
+`./scripts/build_web.sh` 再 `uv build`，否则 wheel 里还是上一次的 `ops_agent/static/` 产物。
 
 ## 2. 一条命令安装
 
@@ -148,4 +149,4 @@ sudo systemctl daemon-reload
 - 只跑一个进程；不要用 `uvicorn --workers` 或多 worker gunicorn。
 - SQLite 库放本地盘，不要放 NFS/SMB。
 - 应用本身没有登录限流；公网建议在代理层对 `/opsapi/auth/login` 限流。
-- 当前仓库没有 `web/`，`/` 是占位页；真实页面需要补前端工程后重新构建 wheel。
+- 页面是 `web/` 的 Next.js static export 产物，随 wheel 分发；运行期不需要 Node。改前端后必须重新 `./scripts/build_web.sh && uv build`，再按升级流程替换 wheel。

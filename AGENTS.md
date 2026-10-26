@@ -66,9 +66,10 @@ sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
 
 ## 前端
 
-- `web/` 目前不存在；`ops_agent/static/index.html` 是随包提交的占位页，测试要求它存在，别删。
-- `scripts/build_web.sh` 在 `web/` 缺失时直接退出 1；构建后产物写入 `ops_agent/static/`，需提交（wheel 依赖）。Node 只在构建时用。
-- 页面与 API 同源，不需要 CORS。
+- 前端在 `web/`：Next.js App Router + `output: 'export'`，纯客户端登录/总览壳；`ops_agent/static/` 是提交进仓库的 static export 产物，测试要求 `index.html` 存在，别删。
+- 改完前端必须跑 `./scripts/build_web.sh`（内部 `npm ci && next build`，再复制 `web/out/` 到 `ops_agent/static/`），产物随 wheel 分发；Node 只在构建时用。
+- 页面与 API 同源，不需要 CORS；页面里的资源路径是 `/_next/...`，Nginx 部署在 `/ops-agent/` 时必须把 `/_next/` 也反代到同一个 app（见 `deploy/oracle/nginx-ops-agent.conf`）。
+- 当前后端只有 health/auth 接口；前端对 servers/tasks/audit/kb 显示“待接入”空状态，不要为了好看填假数据。
 
 ## 文档与风格
 

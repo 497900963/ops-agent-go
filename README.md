@@ -56,8 +56,9 @@ ops-agent serve
   覆盖下载地址。
 - release 还没发布时，可以先用本地 wheel 测试：
   `OPS_AGENT_WHEEL=dist/ops_agent-0.1.0-py3-none-any.whl bash install.sh --no-init`。
-- 当前仓库没有 `web/` 时 `/` 是占位页；有前端工程时先 `./scripts/build_web.sh` 再 `uv build`，
-  静态产物会随 wheel 分发。
+- 前端工程在 `web/`（Next.js App Router，`output: 'export'`）。改完前端先
+  `./scripts/build_web.sh` 再 `uv build`，静态产物会随 wheel 分发；页面与 API 同源，
+  不需要 CORS，运行期也没有 Node。
 
 自己的域名入口（把两个脚本放到对应路径即可）：
 
@@ -193,9 +194,11 @@ ops_agent/
   api/         # /opsapi 路由汇总，后续能力按模块往里加
   auth.py      # 登录与会话：PBKDF2 密码校验 + 签名 session cookie + 401 守卫
   config.py    # 运行期配置（db 路径、静态目录、监听地址）
-  static/      # 前端静态产物（当前为占位页，构建后替换）
+  static/      # Next.js static export 产物（随包提交，运行期直接 serve）
+web/           # Next.js App Router 前端工程（仅构建时需要 Node）
+  app/         # 登录页 + 总览 / 智能排查 / 任务 / 审计 / 知识库壳
 scripts/
-  build_web.sh # 构建前端静态产物（唯一需要 Node 的步骤）
+  build_web.sh # web/ → ops_agent/static/（唯一需要 Node 的步骤）
   backup-db.sh # SQLite 库每日备份（WAL 一致性快照）
 ```
 

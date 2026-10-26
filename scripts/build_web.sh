@@ -14,8 +14,8 @@ OUT_DIR="$ROOT/ops_agent/static"
 
 if [ ! -d "$WEB_DIR" ]; then
   echo "[build_web] 前端工程不存在：$WEB_DIR" >&2
-  echo "[build_web] 前端骨架卡负责建 web/（Next.js，next.config 里 output: 'export'）；" >&2
-  echo "[build_web] 当前 ops_agent/static/ 里是占位页，后端与接口不受影响。" >&2
+  echo "[build_web] 需要 Next.js 工程（next.config 里 output: 'export'）；" >&2
+  echo "[build_web] 当前 ops_agent/static/ 保持上次构建产物，后端与接口不受影响。" >&2
   exit 1
 fi
 

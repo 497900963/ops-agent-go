@@ -22,22 +22,27 @@
 ## 更新
 
 ```bash
-# 本地构建
+# 本地构建：先出前端静态产物，再打 wheel
+./scripts/build_web.sh
 uv build
 
-# 上传 wheel 和 SHA256SUMS 到服务器
-scp dist/ops_agent-0.1.0-py3-none-any.whl dist/SHA256SUMS oracle:/tmp/
+# 上传 wheel 和部署脚本到服务器
+scp dist/ops_agent-0.1.0-py3-none-any.whl deploy/install.sh oracle:/tmp/
 
-# 服务器上替换静态包并升级服务
+# 服务器上替换公开 wheel、刷新校验和，再升级 systemd 服务
 ssh oracle
-sudo cp /tmp/ops_agent-0.1.0-py3-none-any.whl /var/www/ops-agent/download/
-sudo cp /tmp/SHA256SUMS /var/www/ops-agent/download/
-sudo bash /tmp/ops-agent-stage/deploy/install.sh \
-  --wheel /var/www/ops-agent/download/ops_agent-0.1.0-py3-none-any.whl \
-  --host 127.0.0.1 --port 8000
+sudo install -m 644 /tmp/ops_agent-0.1.0-py3-none-any.whl \
+  /var/www/ops-agent/download/ops_agent-0.1.0-py3-none-any.whl
+cd /var/www/ops-agent/download
+sudo sh -c 'sha256sum ops_agent-0.1.0-py3-none-any.whl > SHA256SUMS'
+sudo bash /tmp/install.sh \
+  --wheel /tmp/ops_agent-0.1.0-py3-none-any.whl \
+  --host 127.0.0.1 --port 8000 --force
 ```
 
 升级时 `deploy/install.sh` 会保留已有数据库和管理员，不会重置密码。
+前端资源走根路径 `/_next/`，所以 Nginx 必须保留 `/_next/` 反代；
+页面本身在 `/ops-agent/`，API 仍在 `/opsapi/`。
 
 ## 管理员密码
 
