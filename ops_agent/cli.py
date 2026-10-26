@@ -1,7 +1,8 @@
 """ops-agent 命令行入口：建库、建号、起服务。
 
 - ``ops-agent init-db``    建库建表（7 张表 + WAL）
-- ``ops-agent create-user`` 管理员建号（唯一建号途径：没有注册接口、没有 OAuth）
+- ``ops-agent create-user`` 管理员建号（唯一建号途径：没有注册接口、没有 OAuth；
+  ``--role admin`` 建管理员，默认 member）
 - ``ops-agent init-age-key`` 生成凭证加密用的 age 密钥（私钥落 0600 文件，不进 db）
 - ``ops-agent credential-set`` 录入/轮换服务器凭证（age 加密后写 encrypted_blob）
 - ``ops-agent credential-test`` 解密凭证并用它真连一次 SSH（联调自检）
@@ -66,6 +67,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--db",
         default=None,
         help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    create_user.add_argument(
+        "--role",
+        choices=("admin", "member"),
+        default="member",
+        help="角色：admin=可管理 用户/租户/服务器/凭证；member=只读与排查（默认，最小权限）",
     )
     create_user.add_argument(
         "--password-stdin",
@@ -266,15 +273,23 @@ def create_user_command(
     tenant_id: int | None = None,
     db: str | None = None,
     password_stdin: bool = False,
+    role: str = "member",
 ) -> int:
-    """`ops-agent create-user`：管理员建号的唯一途径（没有注册接口、没有 OAuth）。"""
-    from .auth import hash_password
+    """`ops-agent create-user`：管理员建号的唯一途径（没有注册接口、没有 OAuth）。
+
+    ``role`` 只控制管理权限：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查。
+    默认 member（最小权限）；建管理员要显式 ``--role admin``——避免脚本里顺手多造一个管理员。
+    """
+    from .auth import ROLE_ADMIN, ROLE_MEMBER, count_admin_users, hash_password
     from .db import init_db
 
     username = (username or "").strip()
     if not username:
         print("[ops-agent] --username 不能为空", file=sys.stderr)
         return 2
+    # CLI 层 argparse 的 choices 已经把非法值拦在退出码 2；这里再把函数入参收敛到合法值域
+    # （这个函数也可能被程序直接调用），库里的 CHECK 是第三道。
+    role = ROLE_ADMIN if role == ROLE_ADMIN else ROLE_MEMBER
 
     password = _read_password(password_stdin)
     if not password:
@@ -284,13 +299,18 @@ def create_user_command(
     target = init_db(db_path(db))  # 幂等：库不存在时先建 7 张表
     con = sqlite3.connect(target)
     con.execute("PRAGMA foreign_keys=ON")
+    admins_after: int | None = None
     try:
         cur = con.execute(
-            "INSERT INTO users (username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?)",
-            (username, hash_password(password), tenant_id, _now_iso()),
+            "INSERT INTO users (username, password_hash, tenant_id, created_at, role) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (username, hash_password(password), tenant_id, _now_iso(), role),
         )
         con.commit()
         user_id = int(cur.lastrowid or 0)
+        if role != ROLE_ADMIN:
+            # 建的是 member，顺手看一眼库里还有没有 admin（「引导账号建成了 member」要当场提示）
+            admins_after = count_admin_users(con)
     except sqlite3.IntegrityError as exc:
         con.rollback()
         detail = str(exc)
@@ -302,7 +322,18 @@ def create_user_command(
     finally:
         con.close()
 
-    print(f"[ops-agent] 已建号：username={username} id={user_id} tenant_id={tenant_id}")
+    print(f"[ops-agent] 已建号：username={username} id={user_id} tenant_id={tenant_id} role={role}")
+    if role == ROLE_ADMIN:
+        print("[ops-agent] 注意：这是管理员账号，能增/改/删 用户/租户/服务器/凭证")
+    elif admins_after == 0:
+        # 库里一个 admin 都没有、这个号又是 member：典型场景是老安装器不带 --role 建第一个账号，
+        # 必须当场喊出来，别让人装完才发现进不了管理界面。
+        print(
+            "[ops-agent] 警告：库里还没有 admin 账号，这个 member 账号没有管理权限"
+            "（不能增/改/删 用户/租户/服务器/凭证）。\n"
+            "            第一个账号请用 --role admin 建：ops-agent create-user --role admin --username NAME",
+            file=sys.stderr,
+        )
     print(f"[ops-agent] 数据库：{target}")
     print("[ops-agent] 密码只以 PBKDF2-HMAC-SHA256 哈希落 users.password_hash，明文不落盘")
     return 0
@@ -627,7 +658,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "init-db":
         return init_db_command(args.db)
     if args.command == "create-user":
-        return create_user_command(args.username, args.tenant_id, args.db, args.password_stdin)
+        return create_user_command(
+            args.username,
+            args.tenant_id,
+            args.db,
+            args.password_stdin,
+            role=args.role,
+        )
     if args.command == "collect":
         return collect_command(args.db, args.timeout, tenant_id=args.tenant_id)
     if args.command == "kb-ingest":

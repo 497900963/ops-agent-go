@@ -9,12 +9,15 @@ CREATE TABLE IF NOT EXISTS tenants(
 );
 
 -- 用户（登录用；账号由管理员建，不做注册/OAuth）
+-- role 只控制管理权限：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力；
+-- 新号默认 member，老库迁移时把已有账号置 admin（实际建表/迁移在 ops_agent/db.py）。
 CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY,
     username TEXT UNIQUE,
     password_hash TEXT,
     tenant_id INTEGER REFERENCES tenants(id),
-    created_at TEXT
+    created_at TEXT,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member'))
 );
 
 -- 服务器（客户的机器）

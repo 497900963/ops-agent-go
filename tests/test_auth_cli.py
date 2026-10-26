@@ -47,7 +47,8 @@ def _user(db_file: Path, username: str):
     con.row_factory = sqlite3.Row
     try:
         return con.execute(
-            "SELECT id, username, password_hash, tenant_id FROM users WHERE username = ?", (username,)
+            "SELECT id, username, password_hash, tenant_id, role FROM users WHERE username = ?",
+            (username,),
         ).fetchone()
     finally:
         con.close()
@@ -72,6 +73,7 @@ def test_create_user_writes_hash_and_can_login(env: Path):
     row = _user(env, "carol")
     assert row is not None
     assert row["tenant_id"] == 1
+    assert row["role"] == "member"  # 不传 --role 就是 member（最小权限）
     assert "carol-password" not in row["password_hash"]
     assert row["password_hash"].startswith("pbkdf2_sha256$")
     assert auth.verify_password("carol-password", row["password_hash"])
@@ -80,7 +82,7 @@ def test_create_user_writes_hash_and_can_login(env: Path):
     with TestClient(create_app()) as client:
         resp = client.post("/opsapi/auth/login", json={"username": "carol", "password": "carol-password"})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["user"] == {"id": row["id"], "username": "carol", "tenant_id": 1}
+        assert resp.json()["user"] == {"id": row["id"], "username": "carol", "tenant_id": 1, "role": "member"}
         assert client.get("/opsapi/auth/me").status_code == 200
 
 
@@ -127,3 +129,66 @@ def test_cli_help_lists_create_user():
     out = _run("--help")
     assert out.returncode == 0, out.stderr
     assert "create-user" in out.stdout
+
+
+def test_create_user_help_lists_the_role_choices():
+    out = _run("create-user", "--help")
+    assert out.returncode == 0, out.stderr
+    assert "{admin,member}" in out.stdout
+
+
+def test_create_user_defaults_to_member_and_warns_when_the_db_has_no_admin(env: Path):
+    """库里一个 admin 都没有时建 member 要当场提示——老安装器不带 --role 就会踩到这个。"""
+    out = _run(
+        "create-user",
+        "--username",
+        "henry",
+        "--tenant-id",
+        "1",
+        "--db",
+        str(env),
+        "--password-stdin",
+        stdin="henry-pw\n",
+    )
+    assert out.returncode == 0, out.stderr
+    assert _user(env, "henry")["role"] == "member"
+    assert "role=member" in out.stdout
+    assert "还没有 admin 账号" in out.stderr  # 警告走 stderr，不污染管道里的 stdout
+    assert "--role admin" in out.stderr
+
+
+def test_create_user_role_admin_creates_admin(env: Path):
+    out = _run(
+        "create-user",
+        "--username",
+        "ivy",
+        "--tenant-id",
+        "1",
+        "--db",
+        str(env),
+        "--role",
+        "admin",
+        "--password-stdin",
+        stdin="ivy-pw\n",
+    )
+    assert out.returncode == 0, out.stderr
+    assert _user(env, "ivy")["role"] == "admin"
+    assert "role=admin" in out.stdout
+    assert "还没有 admin 账号" not in out.stderr
+
+
+def test_create_user_rejects_unknown_role(env: Path):
+    out = _run(
+        "create-user",
+        "--username",
+        "jack",
+        "--db",
+        str(env),
+        "--role",
+        "owner",
+        "--password-stdin",
+        stdin="jack-pw\n",
+    )
+    assert out.returncode == 2
+    assert "invalid choice" in out.stderr
+    assert _user(env, "jack") is None  # 没建号，也没有半成品行

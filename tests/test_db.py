@@ -23,9 +23,11 @@ from ops_agent import db, vector
 from ops_agent.config import db_path as config_db_path
 
 # 文档 §表结构 —— 字段名与顺序，逐字对照
+# users.role 排在最后：ALTER TABLE ADD COLUMN 补列只会追加到末尾，这样老库迁移后的
+# 列顺序和新建库完全一致（见 test_migration_keeps_the_fresh_column_order）。
 EXPECTED_COLUMNS: dict[str, list[str]] = {
     "tenants": ["id", "name", "created_at"],
-    "users": ["id", "username", "password_hash", "tenant_id", "created_at"],
+    "users": ["id", "username", "password_hash", "tenant_id", "created_at", "role"],
     "servers": ["id", "tenant_id", "name", "host", "port", "ssh_user", "created_at"],
     "credentials": ["id", "tenant_id", "server_id", "encrypted_blob", "created_at"],
     "tasks": [
@@ -188,6 +190,154 @@ def test_init_db_creates_parent_dirs(tmp_path: Path):
     nested = tmp_path / "a" / "b" / "ops-agent.db"
     assert db.init_db(nested) == nested
     assert nested.is_file()
+
+
+# ---------- users.role：默认 member、CHECK 拒非法值、老库升级补列并把已有账号置 admin ----------
+
+
+#: 升级前的老库 DDL（users 没有 role 列）——升级路径就是用这种库来验的。
+LEGACY_USERS_DDL = """
+CREATE TABLE IF NOT EXISTS tenants(
+    id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT,
+    tenant_id INTEGER REFERENCES tenants(id), created_at TEXT);
+"""
+
+
+def _make_legacy_db(path: Path) -> Path:
+    """造一个「没有 users.role 的旧版本库」，里面有两个迁移前手工建的账号。"""
+    con = sqlite3.connect(path)
+    try:
+        con.executescript(LEGACY_USERS_DDL)
+        con.execute("PRAGMA foreign_keys=ON")
+        con.executemany(
+            "INSERT INTO tenants(id, name, created_at) VALUES (?, ?, ?)",
+            [(1, "acme", "2026-10-01T00:00:00+00:00"), (2, "globex", "2026-10-01T00:00:00+00:00")],
+        )
+        con.executemany(
+            "INSERT INTO users(id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, "alice", "pbkdf2_sha256$600000$c2FsdA$ZGlnZXN0", 1, "2026-10-01T00:00:00+00:00"),
+                (2, "bob", "pbkdf2_sha256$600000$c2FsdA$ZGlnZXN0", 2, "2026-10-02T00:00:00+00:00"),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+    return path
+
+
+def _roles(path: Path) -> dict[str, str]:
+    con = _connect(path)
+    try:
+        return {row["username"]: row["role"] for row in con.execute("SELECT username, role FROM users")}
+    finally:
+        con.close()
+
+
+def test_migration_adds_role_and_promotes_existing_users_to_admin(tmp_path: Path):
+    """老库升级：补 role 列，迁移前建的号全部视同管理员。"""
+    legacy = _make_legacy_db(tmp_path / "legacy.db")
+    db.init_db(legacy)
+    assert _roles(legacy) == {"alice": "admin", "bob": "admin"}
+    # 迁移时顺手把缺的表和索引补齐，库是完整的，不是只加了一列
+    con = _connect(legacy)
+    try:
+        assert _tables(con) == set(EXPECTED_COLUMNS) | {"kb_chunks"}
+    finally:
+        con.close()
+
+
+def test_migration_keeps_the_fresh_column_order(tmp_path: Path):
+    """ADD COLUMN 只会追加到末尾，所以 role 的声明位置必须让两种库长得一样。"""
+    legacy = _make_legacy_db(tmp_path / "legacy.db")
+    db.init_db(legacy)
+    fresh = db.init_db(tmp_path / "fresh.db")
+
+    def columns(path: Path) -> list[str]:
+        con = _connect(path)
+        try:
+            return [row["name"] for row in con.execute("PRAGMA table_info(users)")]
+        finally:
+            con.close()
+
+    assert columns(legacy) == columns(fresh) == EXPECTED_COLUMNS["users"]
+
+
+def test_migration_is_idempotent_and_never_demotes_member(tmp_path: Path):
+    """重复 init-db 是幂等检查，不是重新授权：迁移后再建的 member 不会被升回 admin。"""
+    legacy = _make_legacy_db(tmp_path / "legacy.db")
+    db.init_db(legacy)
+    con = sqlite3.connect(legacy)
+    try:
+        con.execute("INSERT INTO users(username, role) VALUES ('newbie', 'member')")
+        con.commit()
+    finally:
+        con.close()
+
+    db.init_db(legacy)
+    db.init_db(legacy)
+    assert _roles(legacy) == {"alice": "admin", "bob": "admin", "newbie": "member"}
+
+
+def test_migration_on_an_empty_users_table_keeps_new_users_as_member(tmp_path: Path):
+    """老库里一个账号都还没建时升级：补出 role 列，之后新建的号仍然是默认 member。"""
+    legacy = tmp_path / "legacy.db"
+    con = sqlite3.connect(legacy)
+    try:
+        con.executescript(LEGACY_USERS_DDL)
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        con.commit()
+    finally:
+        con.close()
+
+    db.init_db(legacy)
+
+    con = _connect(legacy)
+    try:
+        assert "role" in {row["name"] for row in con.execute("PRAGMA table_info(users)")}
+        con.execute("INSERT INTO users(username) VALUES ('first')")
+        con.commit()
+        assert con.execute("SELECT role FROM users WHERE username = 'first'").fetchone()[0] == "member"
+    finally:
+        con.close()
+
+
+def test_users_role_defaults_to_member(fresh_db: Path):
+    con = _connect(fresh_db)
+    try:
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 't')")
+        con.execute("INSERT INTO users(username, tenant_id) VALUES ('alice', 1)")
+        con.commit()
+        assert con.execute("SELECT role FROM users WHERE username = 'alice'").fetchone()[0] == "member"
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("bad_role", ["owner", "ADMIN", "Admin", "admin2", "", " root"])
+def test_users_role_check_rejects_unknown_values(fresh_db: Path, bad_role: str):
+    """值域在库级兜住：接口层漏了校验也写不进来。"""
+    con = _connect(fresh_db)
+    try:
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 't')")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("INSERT INTO users(username, tenant_id, role) VALUES (?, ?, ?)", ("alice", 1, bad_role))
+        assert con.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_migrated_table_also_enforces_the_role_check(tmp_path: Path):
+    """ALTER TABLE 补出来的 CHECK 是真生效的，不是只在 CREATE TABLE 里有。"""
+    legacy = _make_legacy_db(tmp_path / "legacy.db")
+    db.init_db(legacy)
+    con = _connect(legacy)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("INSERT INTO users(username, role) VALUES ('intruder', 'owner')")
+    finally:
+        con.close()
 
 
 # ---------- 租户索引（隔离靠应用层 WHERE，索引让 WHERE 走得到）----------

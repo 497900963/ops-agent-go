@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -42,13 +44,13 @@ def app_env(tmp_path, monkeypatch):
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
             [(1, "acme", _now()), (2, "globex", _now())],
         )
-        con.execute(
-            "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (1, "alice", auth.hash_password(PASSWORD), 1, _now()),
-        )
-        con.execute(
-            "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
-            (2, "bob", auth.hash_password("bob-password"), 2, _now()),
+        con.executemany(
+            "INSERT INTO users (id, username, password_hash, tenant_id, created_at, role) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, "alice", auth.hash_password(PASSWORD), 1, _now(), "admin"),
+                (2, "bob", auth.hash_password("bob-password"), 2, _now(), "member"),
+            ],
         )
         con.commit()
     finally:
@@ -119,7 +121,7 @@ def test_needs_rehash_flags_weak_or_unknown_hash():
 def test_login_sets_session_cookie_and_db_keeps_only_hash(client, app_env):
     resp = _login(client)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["user"] == {"id": 1, "username": "alice", "tenant_id": 1}
+    assert resp.json()["user"] == {"id": 1, "username": "alice", "tenant_id": 1, "role": "admin"}
 
     cookie = resp.headers["set-cookie"]
     assert "ops_session=" in cookie
@@ -137,7 +139,7 @@ def test_login_sets_session_cookie_and_db_keeps_only_hash(client, app_env):
 
     me = client.get("/opsapi/auth/me")
     assert me.status_code == 200
-    assert me.json()["user"] == {"id": 1, "username": "alice", "tenant_id": 1}
+    assert me.json()["user"] == {"id": 1, "username": "alice", "tenant_id": 1, "role": "admin"}
 
 
 def test_login_wrong_password_is_401_without_cookie(client):
@@ -209,6 +211,81 @@ def test_tenant_id_comes_from_the_session_not_the_client(client):
     me = client.get("/opsapi/auth/me", params={"tenant_id": 1})
     assert me.status_code == 200
     assert me.json()["user"]["tenant_id"] == 2
+
+
+# ---------------------------------------------------------- 角色以库里为准（不进 cookie）
+
+
+def _signed_cookie(user_id: int, username: str, tenant_id: int, **extra_fields) -> str:
+    """用服务器自己的签名密钥签一个带额外字段的 cookie。
+
+    故意连密钥都用真的：想证明的是「payload 里的 role 字段服务端根本不看」，
+    连签名都对的情况下它也不该被当成授权凭据。
+    """
+    now = int(time.time())
+    payload = {
+        "v": 1,
+        "uid": user_id,
+        "uname": username,
+        "tid": tenant_id,
+        "jti": secrets.token_urlsafe(16),
+        "iat": now,
+        "exp": now + 3600,
+        **extra_fields,
+    }
+    body = auth._b64e(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    return f"{auth.TOKEN_VERSION}.{body}.{auth._b64e(auth._sign(body))}"
+
+
+def _cookie_claims(token: str) -> dict:
+    """解出 cookie 签名体里的字段（验角色有没有偷偷落进 cookie）。"""
+    return json.loads(auth._b64d(token.split(".")[1]).decode("utf-8"))
+
+
+def test_role_comes_from_the_database_not_from_a_forged_cookie(client):
+    """member 在 cookie 里塞 role=admin（签名都对）也不会变成管理员。"""
+    forged = _signed_cookie(2, "bob", 2, **{"role": "admin"})
+    victim = TestClient(create_app())
+    victim.cookies.set(auth.COOKIE_NAME, forged)
+
+    me = victim.get("/opsapi/auth/me")
+    assert me.status_code == 200
+    assert me.json()["user"] == {"id": 2, "username": "bob", "tenant_id": 2, "role": "member"}
+
+
+def test_login_cookie_carries_no_role_claim(client):
+    """cookie 里不新增可伪造字段：签名体只有身份与有效期，角色一律回库取。"""
+    assert _login(client).status_code == 200
+    claims = _cookie_claims(client.cookies.get(auth.COOKIE_NAME))
+    assert set(claims) == {"v", "uid", "uname", "tid", "jti", "iat", "exp"}
+    assert "role" not in claims
+    from_db = auth.find_user_by_id(1)
+    assert from_db is not None and from_db.role == "admin"  # 角色在库里，不在 cookie 里
+
+
+def test_role_cannot_be_overridden_by_query_param(client):
+    assert _login(client, "bob", "bob-password").status_code == 200
+    me = client.get("/opsapi/auth/me", params={"role": "admin"})
+    assert me.status_code == 200
+    assert me.json()["user"]["role"] == "member"
+
+
+def test_role_change_in_the_database_takes_effect_without_relogin(client, app_env):
+    """降级不用等会话过期：改库里的 role，同一个 cookie 下一次请求就失去管理权限。"""
+    assert _login(client).status_code == 200
+    assert client.get("/opsapi/auth/me").json()["user"]["role"] == "admin"
+
+    con = sqlite3.connect(app_env["db"])
+    try:
+        con.execute("UPDATE users SET role = 'member' WHERE id = 1")
+        con.commit()
+    finally:
+        con.close()
+
+    me = client.get("/opsapi/auth/me")  # 没有重新登录，还是原来那个 cookie
+    assert me.status_code == 200
+    assert me.json()["user"]["role"] == auth.ROLE_MEMBER
+    assert auth.is_admin(auth.SessionUser(user_id=1, username="alice", tenant_id=1, role="member")) is False
 
 
 # ------------------------------------------------------- 未登录访问 /opsapi/* → 401

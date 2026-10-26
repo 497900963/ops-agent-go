@@ -24,9 +24,14 @@ CREATE TABLE IF NOT EXISTS tenants(
     id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
 
 -- 用户（登录用；账号由管理员建，不做注册/OAuth）
+-- role 只控制「管理权限」：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力
+-- （用户 2026-10-26 定）。值域由 CHECK 在库级兜住；新号默认 member，老库迁移时把已有账号置 admin
+-- （迁移前建的号都是运维手工建的，视同管理员）。role 排在最后，是为了让 ALTER TABLE ADD COLUMN
+-- 补出来的老库和新库的列顺序完全一致（tests/test_db.py 逐字断言列顺序）。
 CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT,
-    tenant_id INTEGER REFERENCES tenants(id), created_at TEXT);
+    tenant_id INTEGER REFERENCES tenants(id), created_at TEXT,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')));
 
 -- 服务器（客户的机器）
 CREATE TABLE IF NOT EXISTS servers(
@@ -86,10 +91,52 @@ def _resolve(path: str | Path | None) -> Path:
     return Path(path).expanduser() if path is not None else config.db_path()
 
 
-def init_db(path: str | Path | None = None) -> Path:
-    """建库建表；WAL 模式 + audit_logs 的 append-only 触发器。
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    """表当前的列名集合（老库升级用：CREATE TABLE IF NOT EXISTS 不会改已有表的列）。
 
-    可重复执行（IF NOT EXISTS），重复执行不丢数据。
+    ``init_db`` 的连接没设 row_factory，按序号取第 2 列（cid, name, type, ...）。
+    """
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate_users_role(con: sqlite3.Connection) -> bool:
+    """老库升级 users.role：列不存在就 ALTER TABLE 补，并把已有账号全部置为 admin。
+
+    - 迁移前建的号都是运维手工建的，没有角色概念，一律视同管理员（运维自己建的号给自己降级
+      没有意义，而且会顺手把自己锁在门外）；
+    - 迁移之后新建的号走 DEFAULT 'member'，不受这一步影响；
+    - 列已存在时什么都不做（幂等），所以重复 init-db 不会把 member 又升回 admin。
+      CHECK 约束无法对已有表追加，列已存在但缺 CHECK 的半成品库不做重建（那会重写整张表）。
+
+    返回 True 表示这次真的补了列（老库升级）；init-db 以后可以把这个信号打进日志，
+    让运维知道「我这次升级顺手把老账号都置成了 admin」。
+    """
+    if "role" in _columns(con, "users"):
+        return False
+    # 加列和回填必须原子：SQLite 的 DDL 不自己开事务，补了列而 UPDATE 没落盘的话，
+    # 下次 init-db 看到列已存在就跳过回填，所有老账号会停在默认 member（把自己锁在门外）。
+    own_transaction = not con.in_transaction
+    if own_transaction:
+        con.execute("BEGIN IMMEDIATE")
+    try:
+        con.execute(
+            "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member' "
+            "CHECK (role IN ('admin', 'member'))"
+        )
+        con.execute("UPDATE users SET role = 'admin'")
+    except BaseException:
+        if own_transaction:
+            con.execute("ROLLBACK")
+        raise
+    if own_transaction:
+        con.execute("COMMIT")
+    return True
+
+
+def init_db(path: str | Path | None = None) -> Path:
+    """建库建表 + 老库列迁移；WAL 模式 + audit_logs 的 append-only 触发器。
+
+    可重复执行（IF NOT EXISTS + 只补缺的列），重复执行不丢数据、也不改已有账号的角色。
     """
     p = _resolve(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -99,6 +146,8 @@ def init_db(path: str | Path | None = None) -> Path:
         if str(mode).lower() != "wal":
             raise RuntimeError(f"无法开启 WAL 模式：{p}（journal_mode={mode}）")
         con.executescript(SCHEMA_SQL)
+        # 老库升级：IF NOT EXISTS 不会给已有表补列，role 得靠 ALTER TABLE 补出来
+        _migrate_users_role(con)
         # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
         # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
         # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。

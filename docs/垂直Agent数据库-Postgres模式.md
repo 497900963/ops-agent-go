@@ -21,11 +21,34 @@
 | 租户隔离 | 应用层 `WHERE` | RLS 数据库层强制 |
 | 备份 | 文件拷贝 | pg_dump + WAL 归档 |
 
+## 表结构差异（2026-10-26 补）
+
+表名、列名、外键、`CHECK` 口径都和 SQLite 模式一致，只有类型写法不同。`users` 的
+Postgres 写法（其余表同理，逐表照抄 SQLite 模式的 §表结构）：
+
+```sql
+CREATE TABLE users(
+    id            BIGSERIAL PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    tenant_id     BIGINT REFERENCES tenants(id),
+    created_at    TIMESTAMPTZ NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member'))
+);
+```
+
+- `role` 只有 `admin` / `member`，控制的是**管理权限**（增/改/删 用户 / 租户 / 服务器 /
+  凭证）；总览 / 审计 / 排查对 member 一样开放。值域由库级 `CHECK` 兜住，应用层判定用
+  `require_admin`（非 admin → 403）。
+- 角色**不写进 JWT**：和 `tenant_id` 同一口径，每次请求回库确认，改库即时生效。
+- SQLite 老库升级时已有账号会被置为 `admin`（见姊妹文档 §角色与迁移），导表脚本按原值搬
+  `role` 即可，不要在这一步再改这一列。
+
 ## 迁移路径（SQLite → Postgres）
 
 1. 表结构一致，导表脚本直迁（`sqlite3 .dump` 转 pg 兼容，或写 Python 迁移脚本）；
 2. 向量重建：embedding 不变，sqlite-vec 数据重写入 pgvector 建 HNSW 索引；
-3. `users` 表加密码哈希字段，session → JWT 平滑过渡；
+3. `users` 表加密码哈希字段与 `role`（角色只控制管理权限，不进 token），session → JWT 平滑过渡；
 4. 审计日志历史数据一次性导入。
 
 ## 运维

@@ -15,6 +15,9 @@
    **不进 db**：库表严格按文档 7 张，不额外加 sessions 表。
 4. 每次请求都回库确认账号仍存在，并把 ``tenant_id`` 以库里的值为准——管理员删号
    或改租户立即生效，会话不会带着旧租户继续用（租户隔离卡的依据）。
+5. 角色（``users.role``：admin / member）同样**不进 cookie**：签名体是可被复制的文本，
+   塞进去就等于把授权凭据写进 cookie。角色每次请求回库确认，和 ``tenant_id`` 同一口径；
+   管理类接口用 :func:`require_admin` 拦（member → 403，不是 401）。
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -44,6 +47,10 @@ __all__ = [
     "COOKIE_NAME",
     "SESSION_TTL_SECONDS",
     "PBKDF2_ITERATIONS",
+    "ROLE_ADMIN",
+    "ROLE_MEMBER",
+    "ROLES",
+    "FORBIDDEN_DETAIL",
     "DatabaseUnavailable",
     "SessionUser",
     "Session",
@@ -60,6 +67,10 @@ __all__ = [
     "set_session_cookie",
     "clear_session_cookie",
     "current_user",
+    "is_admin",
+    "require_admin",
+    "count_admin_users",
+    "guard_last_admin",
     "install_auth",
     "reset_caches",
 ]
@@ -95,6 +106,31 @@ PUBLIC_API_PATHS = frozenset(
 
 class DatabaseUnavailable(RuntimeError):
     """库文件/表还没准备好（没跑 ``ops-agent init-db``）。对外是 503，不是 401。"""
+
+
+# ------------------------------------------------------------------------ 角色
+#
+# 角色只控制「管理权限」（用户 2026-10-26 定）：admin 能增/改/删 用户 / 租户 / 服务器 /
+# 凭证；member 保留全部只读与排查能力（总览、审计、发起/审批/看报告）。
+# 值域的库级兜底是 users.role 的 CHECK 约束（ops_agent/db.py），这里只是接口层的同一口径。
+
+
+ROLE_ADMIN = "admin"
+ROLE_MEMBER = "member"
+ROLES = frozenset({ROLE_ADMIN, ROLE_MEMBER})
+
+#: 403 的固定文案：不区分「你没登录 / 你是 member / 你想干什么」，也不回显角色名——
+#: 权限判定结果本身就是最小泄露面（已登录但无权限才走这个，未登录由 current_user 回 401）。
+FORBIDDEN_DETAIL = "需要管理员权限"
+
+
+def _normalize_role(value: object) -> str:
+    """把库里读到的角色收敛成合法值：陌生值一律按 member 算（最小权限，不误升级）。
+
+    正常情况库里的 CHECK 约束已经挡住非法值，这里是第二道兜底——比如手工改库、
+    或迁到别的引擎后约束口径不一致时，宁可把权限收紧，也不要放过。
+    """
+    return ROLE_ADMIN if value == ROLE_ADMIN else ROLE_MEMBER
 
 
 # --------------------------------------------------------------------- 密码哈希
@@ -170,11 +206,15 @@ def dummy_password_hash() -> str:
 
 @dataclass(frozen=True)
 class SessionUser:
-    """登录用户：``tenant_id`` 由服务端给出，业务接口不接受前端传入（租户隔离卡）。"""
+    """登录用户：``tenant_id`` / ``role`` 都由服务端给出，业务接口不接受前端传入。
+
+    ``role`` 缺省 ``member``：没有从库里确认过角色（或手工构造）时按最小权限算。
+    """
 
     user_id: int
     username: str
     tenant_id: int | None
+    role: str = ROLE_MEMBER
 
 
 @dataclass(frozen=True)
@@ -185,10 +225,13 @@ class Session:
     jti: str
     issued_at: int
     expires_at: int
+    # cookie 里没有角色字段（避免可伪造的授权凭据），这里是未确认前的下限值；
+    # 真实角色由 authenticate() 回库后覆盖，读 cookie 本身拿不到 admin。
+    role: str = ROLE_MEMBER
 
     @property
     def user(self) -> SessionUser:
-        return SessionUser(self.user_id, self.username, self.tenant_id)
+        return SessionUser(self.user_id, self.username, self.tenant_id, self.role)
 
 
 def session_ttl() -> int:
@@ -316,9 +359,15 @@ def create_session(
     username: str,
     tenant_id: int | None,
     *,
+    role: str = ROLE_MEMBER,
     ttl_seconds: int | None = None,
 ) -> tuple[str, Session]:
-    """签发会话：返回 (cookie 值, Session)。签名覆盖版本 + payload，改一个字节就失效。"""
+    """签发会话：返回 (cookie 值, Session)。签名覆盖版本 + payload，改一个字节就失效。
+
+    ``role`` 只用来填返回的 Session 对象（登录响应里的 ``user.role`` 要给前端渲染用），
+    **不写进签名体**：cookie 里没有角色字段，授权凭据不落 cookie；每次请求仍由
+    :func:`authenticate` 回库确认。
+    """
     now = int(time.time())
     ttl = session_ttl() if ttl_seconds is None else int(ttl_seconds)
     expires_at = now + ttl
@@ -341,6 +390,7 @@ def create_session(
         jti=jti,
         issued_at=now,
         expires_at=expires_at,
+        role=_normalize_role(role),
     )
     return token, session
 
@@ -388,6 +438,7 @@ def read_session(token: str | None) -> Session | None:
         jti=jti,
         issued_at=issued_at,
         expires_at=expires_at,
+        role=ROLE_MEMBER,  # 只验了签名，还没回库确认角色；authenticate() 会用库里的值覆盖
     )
 
 
@@ -403,45 +454,69 @@ def _read_connection() -> sqlite3.Connection:
         raise DatabaseUnavailable(f"数据库不存在：{config.db_path()}（先执行 ops-agent init-db）") from exc
 
 
+def _users_table_error(exc: sqlite3.OperationalError) -> DatabaseUnavailable:
+    """users 表读不到的统一报错（503，不是 401）。
+
+    升级后忘记跑 ``ops-agent init-db`` 的老库没有 ``users.role`` 列，登录会报
+    ``no such column: role``——直接提示补列的动作，别让人对着 503 猜。
+    """
+    message = f"users 表不可用：{exc}"
+    if "role" in str(exc):
+        message = f"{message}（升级后请运行 ops-agent init-db 补 users.role 列）"
+    return DatabaseUnavailable(message)
+
+
 def find_user_by_username(username: str) -> sqlite3.Row | None:
-    """登录用：取 id / username / password_hash / tenant_id。"""
+    """登录用：取 id / username / password_hash / tenant_id / role。"""
     try:
         con = _read_connection()
     except DatabaseUnavailable:
         raise
     try:
         return con.execute(
-            "SELECT id, username, password_hash, tenant_id FROM users WHERE username = ?",
+            "SELECT id, username, password_hash, tenant_id, role FROM users WHERE username = ?",
             (username,),
         ).fetchone()
     except sqlite3.OperationalError as exc:
-        raise DatabaseUnavailable(f"users 表不可用：{exc}") from exc
+        raise _users_table_error(exc) from exc
     finally:
         con.close()
 
 
 def find_user_by_id(user_id: int) -> SessionUser | None:
-    """会话里的账号每次回库确认：删号立即失效，tenant_id 以库里为准。"""
+    """会话里的账号每次回库确认：删号立即失效，tenant_id / role 都以库里为准。
+
+    角色不在 cookie 里，改库里的 role 下次请求就生效——降级立即收回管理权限，
+    不需要等会话过期（和 tenant_id 同一口径）。
+    """
     try:
         con = _read_connection()
     except DatabaseUnavailable:
         raise
     try:
         row = con.execute(
-            "SELECT id, username, tenant_id FROM users WHERE id = ?",
+            "SELECT id, username, tenant_id, role FROM users WHERE id = ?",
             (int(user_id),),
         ).fetchone()
     except sqlite3.OperationalError as exc:
-        raise DatabaseUnavailable(f"users 表不可用：{exc}") from exc
+        raise _users_table_error(exc) from exc
     finally:
         con.close()
     if row is None:
         return None
-    return SessionUser(user_id=int(row["id"]), username=row["username"], tenant_id=row["tenant_id"])
+    return SessionUser(
+        user_id=int(row["id"]),
+        username=row["username"],
+        tenant_id=row["tenant_id"],
+        role=_normalize_role(row["role"]),
+    )
 
 
 def authenticate(token: str | None) -> Session | None:
-    """cookie → 有效会话（验签、过期、撤销、账号存在），否则 None。"""
+    """cookie → 有效会话（验签、过期、撤销、账号存在），否则 None。
+
+    账号、tenant_id、role 全部以库里的值为准（cookie 里不带 role），改库即时生效。
+    """
     session = read_session(token)
     if session is None:
         return None
@@ -455,6 +530,7 @@ def authenticate(token: str | None) -> Session | None:
         jti=session.jti,
         issued_at=session.issued_at,
         expires_at=session.expires_at,
+        role=user.role,
     )
 
 
@@ -489,11 +565,63 @@ def clear_session_cookie(response: Response) -> None:
 
 
 def current_user(request: Request) -> SessionUser:
-    """业务接口用：``Depends(current_user)`` 拿到会话里的用户（含 tenant_id）。"""
+    """业务接口用：``Depends(current_user)`` 拿到会话里的用户（含 tenant_id / role）。"""
     user = getattr(request.state, "user", None)
     if user is None:
         raise HTTPException(status_code=401, detail="未登录：请先 POST /opsapi/auth/login")
     return user
+
+
+def is_admin(user: SessionUser) -> bool:
+    """是否管理员：只有 admin 算数，其它值（含空白、陌生值）一律按 member。"""
+    return user.role == ROLE_ADMIN
+
+
+def require_admin(user: SessionUser = Depends(current_user)) -> SessionUser:
+    """管理类接口的守卫：``Depends(require_admin)``，非 admin 一律 403。
+
+    权限矩阵（用户 2026-10-26 定，本卡只实现判定）：
+    - 加：服务器/凭证/用户/租户 的增、改、删；
+    - 不加：总览、审计日志、智能排查（发起、审批、看报告）等只读与排查能力。
+
+    403 而不是 401：用户已经登录，是权限不足。detail 用固定文案，不回显角色名，
+    避免把权限结构当探测面；响应体也只有这一个字段，看不出账号是否存在。
+    """
+    if not is_admin(user):
+        raise HTTPException(status_code=403, detail=FORBIDDEN_DETAIL)
+    return user
+
+
+def count_admin_users(con: sqlite3.Connection) -> int:
+    """库里 admin 账号的数量（只读；给管理后台和「最后一个 admin」保护用）。"""
+    row = con.execute("SELECT COUNT(*) FROM users WHERE role = ?", (ROLE_ADMIN,)).fetchone()
+    return int(row[0])
+
+
+def guard_last_admin(con: sqlite3.Connection, user_id: int, *, action: str = "变更") -> None:
+    """改账号前的最后一道保险：库里只剩这一个 admin 时，禁止降级/删除它（409）。
+
+    管理员清零之后系统就没有任何账号能改配置了，只能进库手工修——那是运维事故而不是
+    功能，所以在接口层直接拦。非 admin 账号直接放行：动它不会让 admin 清零。
+
+    ``con`` 只读也行（只发 SELECT）。``action`` 写「降级」/「删除」，拼进 409 的原因说明。
+    """
+    # 按序号取（row[0] / row[1]）：sqlite3.Row 和裸 tuple 都支持，调用方有没有设
+    # row_factory 都能用（cli.py 的建号连接就没设）。
+    row = con.execute("SELECT username, role FROM users WHERE id = ?", (int(user_id),)).fetchone()
+    if row is None or _normalize_role(row[1]) != ROLE_ADMIN:
+        return
+    if count_admin_users(con) <= 1:
+        username = row[0]
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"不能{action}管理员账号 {username}：库里只剩这一个 admin，"
+                f"操作后系统就没有管理员可登录了。"
+                f"请先再建一个管理员（ops-agent create-user --role admin），"
+                f"或者把该账号保持为 admin。"
+            ),
+        )
 
 
 def _unauthorized() -> JSONResponse:

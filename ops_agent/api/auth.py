@@ -21,8 +21,17 @@ class LoginRequest(BaseModel):
 
 
 def _user_payload(user: auth.SessionUser) -> dict[str, object]:
-    """只回 id / username / tenant_id；password_hash 永不出现在任何响应里。"""
-    return {"id": user.user_id, "username": user.username, "tenant_id": user.tenant_id}
+    """只回 id / username / tenant_id / role；password_hash 永不出现在任何响应里。
+
+    ``role`` 是页面决定「管理入口显示不显示」的依据（成员视角只读）；
+    权限判定在接口层由 ``auth.require_admin`` 兜住，前端只做展示。
+    """
+    return {
+        "id": user.user_id,
+        "username": user.username,
+        "tenant_id": user.tenant_id,
+        "role": user.role,
+    }
 
 
 @router.post("/login", summary="登录：校验 users.password_hash，成功下发 session cookie")
@@ -40,6 +49,7 @@ def login(payload: LoginRequest, response: Response) -> dict[str, object]:
         user_id=int(row["id"]),
         username=row["username"],
         tenant_id=row["tenant_id"],
+        role=row["role"],  # 只用于登录响应的 user.role；不写进 cookie（可伪造的授权凭据）
     )
     auth.set_session_cookie(response, token, session.expires_at)
     return {"user": _user_payload(session.user), "expires_at": auth.utc_iso(session.expires_at)}

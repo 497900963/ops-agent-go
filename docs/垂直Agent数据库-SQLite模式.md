@@ -16,8 +16,10 @@
 tenants(id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
 
 -- 用户（登录用；账号由管理员建，不做注册/OAuth）
+-- role 只控制「管理权限」：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力
 users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT,
-      tenant_id INTEGER REFERENCES tenants(id), created_at TEXT);
+      tenant_id INTEGER REFERENCES tenants(id), created_at TEXT,
+      role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')));
 
 -- 服务器（客户的机器）
 servers(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
@@ -46,6 +48,24 @@ audit_logs(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
 -- CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
 ```
+
+## 角色与迁移（2026-10-26 用户确认）
+
+`users.role` 只控制**管理权限**，不影响只读与排查能力：
+
+| 动作 | admin | member |
+|---|---|---|
+| 总览 / 审计 / 排查（发起、审批、看报告） | ✅ | ✅ |
+| 服务器 / 凭证 / 用户 / 租户 增·改·删 | ✅ | ❌ 403 |
+
+- **角色不进 session cookie**（签名体是可复制的文本，塞进去等于把授权凭据写进 cookie）。
+  和 `tenant_id` 同一口径：每次请求回库确认，改库即时生效。
+- 新号默认 `member`；建管理员用 `ops-agent create-user --role admin`。
+- **老库升级**：`ops-agent init-db` 幂等迁移，`users` 缺 `role` 列就
+  `ALTER TABLE ADD COLUMN`，并把**已存在的账号全部置为 `admin`**（迁移前建的号都是运维手工建的，
+  视同管理员；不能把它们默默降成 member 把运维锁在门外）。迁移之后新建的号仍是 `member`，
+  重复 `init-db` 不会把 member 又升回去。
+- **最后一个 admin 不能降级或删除**：管理员清零后系统就没有账号能改配置了，接口层直接 409。
 
 ## 运维
 
