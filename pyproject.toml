@@ -35,6 +35,9 @@ packages = ["ops_agent"]
 include = [
     "ops_agent",
     "scripts",
+    "deploy",
+    "install.sh",
+    "install.ps1",
     "README.md",
     "docs",
 ]

@@ -2,7 +2,85 @@
 
 运维垂直 Agent：界面 + 知识库 + 排查执行能力。MVP 走 SQLite 模式，前后端合一、单进程部署。
 
-## 三步跑起来（干净环境）
+## 一键安装（macOS / Linux / WSL / Windows）
+
+当前部署在 Oracle 服务器：
+
+- 页面：`https://wworacle.ccwu.cc:8443/ops-agent/`
+- API 文档：`https://wworacle.ccwu.cc:8443/opsapi/docs`
+
+macOS / Linux / WSL：
+
+```bash
+curl -fsSL https://wworacle.ccwu.cc:8443/ops-agent/install.sh | bash
+```
+
+Windows PowerShell：
+
+```powershell
+irm https://wworacle.ccwu.cc:8443/ops-agent/install.ps1 | iex
+```
+
+> 443 端口已被服务器上的 Xray 占用，所以 ops-agent 走 8443；80 端口的
+> `/ops-agent/` 会自动 301 到 8443。GitHub Release 地址只有在仓库公开时才可匿名下载。
+
+安装器会：缺 `uv` 就装 `uv` → `uv tool install` 最新 wheel → `init-db` →
+创建 `admin` 用户。密码默认在终端交互输入两次；也可以提前用
+`OPS_AGENT_ADMIN_PASSWORD` 注入。页面（`ops_agent/static`）随 wheel 分发，
+运行期不需要 Node。装完直接：
+
+```bash
+ops-agent serve
+```
+
+然后打开 `http://127.0.0.1:8000`。已有 `admin` 不会重置密码；没有终端且没设
+`OPS_AGENT_ADMIN_PASSWORD` 时安装器会跳过创建，并打印手动 `create-user` 命令。
+`create-user` 不传 `--tenant-id` 时用户没有租户；要租户隔离，先按下文建 `tenants`
+再传 `--tenant-id 1`，或安装时设置 `OPS_AGENT_ADMIN_TENANT_ID=1`。
+
+说明：
+
+- 这个安装器只装 **用户级 CLI**，不自动启动、不注册 systemd/launchd；Linux 服务器常驻仍用
+  [deploy/install.sh](deploy/install.sh)。
+- 非交互创建 admin（密码会进环境变量，适合 CI；不要写进 shell history）：
+  `curl -fsSL https://.../install.sh | OPS_AGENT_ADMIN_PASSWORD='...' bash`。
+  Windows：先 `$env:OPS_AGENT_ADMIN_PASSWORD="..."`，再 `irm .../install.ps1 | iex`。
+- 不想自动建号：Unix 加 `--no-admin`，或设置 `OPS_AGENT_NO_ADMIN=1`；Windows 设置
+  `$env:OPS_AGENT_NO_ADMIN="1"`。
+- 发布 `v*` tag 时 `.github/workflows/release.yml` 会构建 wheel、生成 `SHA256SUMS`，
+  并把 `install.sh` / `install.ps1` 一起上传到 GitHub Release。首次使用先推 tag
+  （`git tag v0.1.0 && git push origin v0.1.0`），等 Actions 完成后
+  `releases/latest/download/...` 才可用。
+- 换成自己的域名时，把两个脚本放到 `https://你的域名/ops-agent/install.sh` 和
+  `/ops-agent/install.ps1` 即可；wheel 在别处时用 `OPS_AGENT_BASE_URL` + `OPS_AGENT_VERSION`
+  覆盖下载地址。
+- release 还没发布时，可以先用本地 wheel 测试：
+  `OPS_AGENT_WHEEL=dist/ops_agent-0.1.0-py3-none-any.whl bash install.sh --no-init`。
+- 当前仓库没有 `web/` 时 `/` 是占位页；有前端工程时先 `./scripts/build_web.sh` 再 `uv build`，
+  静态产物会随 wheel 分发。
+
+自己的域名入口（把两个脚本放到对应路径即可）：
+
+```text
+# macOS / Linux / WSL
+curl -fsSL https://你的域名/ops-agent/install.sh | bash
+
+# Windows PowerShell
+irm https://你的域名/ops-agent/install.ps1 | iex
+```
+
+不想走 GitHub API（或网络受限）时固定版本：
+
+```bash
+curl -fsSL https://你的域名/ops-agent/install.sh | OPS_AGENT_VERSION=0.1.0 bash
+# wheel 也自托管时再加：
+# curl -fsSL https://你的域名/ops-agent/install.sh | \
+#   OPS_AGENT_BASE_URL=https://你的域名/ops-agent OPS_AGENT_VERSION=0.1.0 bash
+```
+
+Windows 对应：`$env:OPS_AGENT_VERSION="0.1.0"; irm https://你的域名/ops-agent/install.ps1 | iex`。
+
+## 手动安装（不走安装器）
 
 ```bash
 uv venv .venv && source .venv/bin/activate     # 干净环境先建虚拟环境
@@ -16,6 +94,9 @@ ops-agent init-db
 # 3) 起服务（一个 uvicorn 进程：/ 出页面，/opsapi/ 出接口）
 ops-agent serve                                # 默认 http://127.0.0.1:8000/
 ```
+
+开发态（改代码即时生效）用 `uv pip install -e ".[dev]"`；只想跑构建好的包用
+`uv tool install ./dist/ops_agent-0.1.0-py3-none-any.whl`。
 
 冒烟检查：
 
@@ -146,28 +227,20 @@ ops-agent init-db                              # 备份是 journal_mode=DELETE�
 ops-agent serve
 ```
 
-### 一条命令安装（仓库自带的安装器）
+### 安装器一览（都随仓库分发）
 
-`deploy/` 下是发布用的脚本，不用自己拼命令：
-
-| 文件 | 用途 |
+| 用途 | 文件 |
 |---|---|
-| `deploy/install.sh` | **服务器**：装到 `/opt/ops-agent` + 建 `opsagent` 用户 + systemd 单元 + `/etc/ops-agent/ops-agent.env`，重复执行即升级（保留 db / 管理员） |
-| `deploy/install-user.sh` | **个人电脑**：`uv tool install` 装 CLI 到 `~/.local/bin`，不 sudo、不注册服务；`--base-url` 可指向自托管 wheel 目录（配 `SHA256SUMS` 校验） |
-| `deploy/install.ps1` | Windows 同 `install-user.sh` |
-| `deploy/public-entry.sh` | 公开安装入口：固定 wheel 下载地址后转调 `install-user.sh`（`curl … \| bash` 用） |
-| `deploy/nginx/ops-agent.conf` | 反代片段：页面在 `/ops-agent/`、接口在 `/opsapi/`、安装包在 `/ops-agent/download/` |
+| 个人电脑 / 开发机（不 sudo、不注册服务） | `install.sh`（Unix）、`install.ps1`（Windows） |
+| 服务器常驻（`/opt/ops-agent` + `opsagent` 用户 + systemd） | `deploy/install.sh` |
+| Oracle 上的公开入口（`curl … \| bash`）+ Nginx 反代片段 | `deploy/oracle/` |
+| 安装器细节、环境变量、非交互建号 | `deploy/README.md` |
 
 ```bash
-# 服务器
-sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
-# 个人电脑（本地 wheel）
-./deploy/install-user.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
-# 个人电脑（自托管目录，需同时放 SHA256SUMS）
-./deploy/install-user.sh --base-url https://example.com/ops-agent/download --version 0.1.0
+uv build
+sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl   # 服务器
+./install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl               # 个人电脑
 ```
-
-> `install-user.sh` 会顺带 `init-db` 并在租户存在时自动建管理员；密码只走 `OPS_AGENT_ADMIN_PASSWORD` 或终端提示，不进命令行。
 
 ### 常驻运行（systemd，可选）
 
@@ -274,6 +347,34 @@ cd web && npm run dev     # 本地调页面（接口仍需 ops-agent serve 在 8
   UTC 的 `since` / `until` 闭区间再传），列头 `title` 里保留 UTC 原文。
 - 租户隔离：`tenant_id` 只从会话取，接口不接受前端传入；会话未绑定租户直接 400。
 - 服务器下拉的数据随列表返回（`servers` 字段：本租户 `servers` + 审计里出现过但已删的 id）。
+
+## 服务器部署（SQLite + systemd，一条命令）
+
+Oracle 实机部署、8443 Nginx 反代和静态安装包位置见
+[deploy/oracle/README.md](deploy/oracle/README.md)。
+
+```bash
+uv build
+sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
+```
+
+默认监听 `0.0.0.0:8000`（HTTP，无证书），自动建库、建租户/管理员、注册 systemd 服务并做健康检查。
+详见 [deploy/README.md](deploy/README.md)。
+
+macOS/Windows 本地开发不需要 systemd，直接用 `uv` 跑：
+
+```bash
+# 临时运行（类似 npx；create-user 会自动 init-db）
+uvx --from ./dist/ops_agent-0.1.0-py3-none-any.whl ops-agent create-user --username admin
+uvx --from ./dist/ops_agent-0.1.0-py3-none-any.whl ops-agent serve
+
+# 或全局安装
+uv tool install ./dist/ops_agent-0.1.0-py3-none-any.whl
+ops-agent create-user --username admin
+ops-agent serve
+```
+
+要开机自启：macOS 用 launchd，Windows 用计划任务/NSSM；要三平台同一条命令，建议用 Docker Compose（仓库目前还没内置 Dockerfile，需要的话可以补）。
 
 ## 登录与会话（账号由管理员建）
 
