@@ -1,0 +1,216 @@
+# ops-agent 用户级安装器：Windows PowerShell。
+#
+# 用法：
+#   irm https://.../install.ps1 | iex
+#   $env:OPS_AGENT_VERSION="0.1.0"; irm https://.../install.ps1 | iex
+#   $env:OPS_AGENT_ADMIN_PASSWORD="..."; irm https://.../install.ps1 | iex
+#
+# 说明：
+# - 只装 CLI（uv tool install），不注册 Windows 服务；开机自启可用计划任务/NSSM。
+# - 页面（ops_agent/static）随 wheel 分发，运行期不需要 Node。
+# - 默认装到 %USERPROFILE%\.local\bin，不要求管理员权限；数据默认在 %USERPROFILE%\.ops-agent。
+# - 默认创建 admin 用户；不设 OPS_AGENT_ADMIN_PASSWORD 时用安全提示输入两次密码。
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$Repo = $env:OPS_AGENT_REPO
+if ([string]::IsNullOrWhiteSpace($Repo)) { $Repo = "497900963/ops-agent" }
+
+$Version = $env:OPS_AGENT_VERSION
+$BaseUrl = $env:OPS_AGENT_BASE_URL
+$Wheel = $env:OPS_AGENT_WHEEL
+$NoInit = $env:OPS_AGENT_NO_INIT -eq "1"
+$NoAdmin = $env:OPS_AGENT_NO_ADMIN -eq "1"
+$AdminUser = $env:OPS_AGENT_ADMIN_USER
+if ([string]::IsNullOrWhiteSpace($AdminUser)) { $AdminUser = "admin" }
+$AdminPassword = $env:OPS_AGENT_ADMIN_PASSWORD
+$AdminTenantId = $env:OPS_AGENT_ADMIN_TENANT_ID
+$AdminDone = $false
+$InitOk = $false
+
+# 密码只走 stdin，不留在环境里给后续子进程继承。
+Remove-Item Env:\OPS_AGENT_ADMIN_PASSWORD -ErrorAction SilentlyContinue
+
+function Info([string]$Message) { Write-Host "[ops-agent] $Message" -ForegroundColor Cyan }
+function Warn([string]$Message) { Write-Warning "[ops-agent] $Message" }
+function Fail([string]$Message) { throw "[ops-agent] $Message" }
+
+function ConvertFrom-SecureStringPlain {
+    param([System.Security.SecureString]$Secure)
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try {
+        return [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $Version = $Version.TrimStart([char[]]"v")
+}
+
+$Tmp = Join-Path $env:TEMP ("ops-agent-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $Tmp -Force | Out-Null
+
+try {
+    if ([string]::IsNullOrWhiteSpace($Wheel)) {
+        if ([string]::IsNullOrWhiteSpace($Version)) {
+            if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
+                Fail "使用 OPS_AGENT_BASE_URL 时需要同时设置 OPS_AGENT_VERSION"
+            }
+            Info "解析最新 release..."
+            try {
+                $release = Invoke-RestMethod `
+                    -Uri "https://api.github.com/repos/$Repo/releases/latest" `
+                    -Headers @{ "User-Agent" = "ops-agent-installer" } `
+                    -TimeoutSec 20
+            } catch {
+                Fail "无法读取 GitHub release；请先发布 tag（如 v0.1.0），或设置 `$env:OPS_AGENT_VERSION"
+            }
+            if ($null -eq $release -or [string]::IsNullOrWhiteSpace($release.tag_name)) {
+                Fail "release 没有 tag_name；请设置 `$env:OPS_AGENT_VERSION"
+            }
+            $Version = $release.tag_name.TrimStart([char[]]"v")
+        }
+
+        if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+            $BaseUrl = "https://github.com/$Repo/releases/download/v$Version"
+        }
+        $BaseUrl = $BaseUrl.TrimEnd([char[]]"/")
+        $WheelName = "ops_agent-$Version-py3-none-any.whl"
+        $WheelPath = Join-Path $Tmp $WheelName
+        $SumsPath = Join-Path $Tmp "SHA256SUMS"
+
+        Info "下载 $WheelName ..."
+        try {
+            Invoke-WebRequest -Uri "$BaseUrl/$WheelName" -OutFile $WheelPath -UseBasicParsing -TimeoutSec 120
+            Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath -UseBasicParsing -TimeoutSec 30
+        } catch {
+            Fail "下载失败：${BaseUrl}；请检查版本/地址"
+        }
+
+        $pattern = "[ *]" + [regex]::Escape($WheelName) + "$"
+        $line = Get-Content $SumsPath | Where-Object { $_ -match $pattern } | Select-Object -First 1
+        if (-not $line) { Fail "SHA256SUMS 里没有 $WheelName" }
+
+        $expected = (($line -split '\s+')[0]).ToLowerInvariant()
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $WheelPath).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) { Fail "wheel SHA256 校验失败" }
+    } else {
+        $WheelPath = (Resolve-Path $Wheel).Path
+    }
+
+    $WheelName = [System.IO.Path]::GetFileName($WheelPath)
+    $Cache = $env:OPS_AGENT_CACHE
+    if ([string]::IsNullOrWhiteSpace($Cache)) {
+        $Cache = Join-Path $env:USERPROFILE ".cache\ops-agent"
+    }
+    New-Item -ItemType Directory -Path $Cache -Force | Out-Null
+    $CachedWheel = Join-Path $Cache $WheelName
+    if ($WheelPath -ne $CachedWheel) {
+        Copy-Item -Path $WheelPath -Destination $CachedWheel -Force
+    }
+    $WheelPath = $CachedWheel
+
+    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+        Info "安装 uv..."
+        $uvInstaller = Invoke-RestMethod -Uri "https://astral.sh/uv/install.ps1" -TimeoutSec 30
+        Invoke-Expression ($uvInstaller -join "`n")
+        $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+    }
+    if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+        Fail "uv 安装失败；请手动安装 https://docs.astral.sh/uv/"
+    }
+
+    Info "安装 ops-agent..."
+    & uv tool install --force $WheelPath
+    if ($LASTEXITCODE -ne 0) { Fail "uv tool install 失败" }
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+
+    if (Get-Command ops-agent -ErrorAction SilentlyContinue) {
+        & ops-agent --version
+        if (-not $NoInit) {
+            & ops-agent init-db
+            if ($LASTEXITCODE -ne 0) { Fail "init-db 失败" }
+            $InitOk = $true
+        }
+    } else {
+        Warn "ops-agent 不在 PATH；请把 $env:USERPROFILE\.local\bin 加入 PATH"
+    }
+
+    if ($InitOk -and -not $NoAdmin) {
+        $ToolDir = & uv tool dir
+        if ([string]::IsNullOrWhiteSpace($ToolDir)) {
+            Warn "无法定位 uv tool 目录，跳过 admin 创建"
+        } else {
+            $ToolPy = Join-Path $ToolDir "ops-agent\Scripts\python.exe"
+            if (-not (Test-Path $ToolPy)) {
+                Warn "找不到安装环境的 Python：${ToolPy}；跳过 admin 创建"
+            } else {
+                $DbPath = & $ToolPy -c "from ops_agent.config import db_path; print(db_path())"
+                if ([string]::IsNullOrWhiteSpace($DbPath)) {
+                    Warn "无法解析数据库路径，跳过 admin 创建"
+                } else {
+                    $checkScript = 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); row=con.execute("SELECT 1 FROM users WHERE username=?", (sys.argv[2],)).fetchone(); print("1" if row else "0"); con.close()'
+                    $AdminExists = & $ToolPy -c $checkScript $DbPath $AdminUser
+                    if ($AdminExists -eq "1") {
+                        Info "管理员已存在，跳过：${AdminUser}（不会重置密码）"
+                        $AdminDone = $true
+                    } else {
+                        $createArgs = @("-m", "ops_agent.cli", "create-user", "--username", $AdminUser, "--db", $DbPath, "--password-stdin")
+                        if (-not [string]::IsNullOrWhiteSpace($AdminTenantId)) {
+                            $createArgs += @("--tenant-id", $AdminTenantId)
+                        }
+                        if (-not [string]::IsNullOrEmpty($AdminPassword)) {
+                            Info "创建管理员：$AdminUser"
+                            $AdminPassword | & $ToolPy @createArgs
+                            if ($LASTEXITCODE -eq 0) { $AdminDone = $true } else { Warn "管理员创建失败；请手动执行 create-user" }
+                            $AdminPassword = $null
+                        } else {
+                            try {
+                                $secure1 = Read-Host "设置 $AdminUser 密码" -AsSecureString
+                                $secure2 = Read-Host "再输一次" -AsSecureString
+                                $plain1 = ConvertFrom-SecureStringPlain $secure1
+                                $plain2 = ConvertFrom-SecureStringPlain $secure2
+                                if ([string]::IsNullOrEmpty($plain1)) {
+                                    Warn "密码为空，跳过 admin 创建"
+                                } elseif ($plain1 -cne $plain2) {
+                                    Warn "两次密码不一致，跳过 admin 创建"
+                                } else {
+                                    Info "创建管理员：$AdminUser"
+                                    $plain1 | & $ToolPy @createArgs
+                                    if ($LASTEXITCODE -eq 0) { $AdminDone = $true } else { Warn "管理员创建失败；请手动执行 create-user" }
+                                }
+                                $plain1 = $null
+                                $plain2 = $null
+                            } catch {
+                                Warn "无法交互输入密码；请设置 OPS_AGENT_ADMIN_PASSWORD 或手动执行 create-user"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Write-Host ""
+    Write-Host "安装完成。"
+    Write-Host "然后打开 http://127.0.0.1:8000"
+    if ($AdminDone) {
+        Write-Host "管理员：$AdminUser 已就绪（已有账号不会重置密码）"
+        Write-Host "下一步："
+        Write-Host "  ops-agent serve"
+    } else {
+        $AdminCmd = "ops-agent create-user --username $AdminUser"
+        if (-not [string]::IsNullOrWhiteSpace($AdminTenantId)) {
+            $AdminCmd += " --tenant-id $AdminTenantId"
+        }
+        Write-Host "下一步："
+        Write-Host "  $AdminCmd"
+        Write-Host "  ops-agent serve"
+    }
+} finally {
+    if (Test-Path $Tmp) {
+        Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+    }
+}

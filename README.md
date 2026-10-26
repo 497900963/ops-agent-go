@@ -146,6 +146,29 @@ ops-agent init-db                              # 备份是 journal_mode=DELETE�
 ops-agent serve
 ```
 
+### 一条命令安装（仓库自带的安装器）
+
+`deploy/` 下是发布用的脚本，不用自己拼命令：
+
+| 文件 | 用途 |
+|---|---|
+| `deploy/install.sh` | **服务器**：装到 `/opt/ops-agent` + 建 `opsagent` 用户 + systemd 单元 + `/etc/ops-agent/ops-agent.env`，重复执行即升级（保留 db / 管理员） |
+| `deploy/install-user.sh` | **个人电脑**：`uv tool install` 装 CLI 到 `~/.local/bin`，不 sudo、不注册服务；`--base-url` 可指向自托管 wheel 目录（配 `SHA256SUMS` 校验） |
+| `deploy/install.ps1` | Windows 同 `install-user.sh` |
+| `deploy/public-entry.sh` | 公开安装入口：固定 wheel 下载地址后转调 `install-user.sh`（`curl … \| bash` 用） |
+| `deploy/nginx/ops-agent.conf` | 反代片段：页面在 `/ops-agent/`、接口在 `/opsapi/`、安装包在 `/ops-agent/download/` |
+
+```bash
+# 服务器
+sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
+# 个人电脑（本地 wheel）
+./deploy/install-user.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
+# 个人电脑（自托管目录，需同时放 SHA256SUMS）
+./deploy/install-user.sh --base-url https://example.com/ops-agent/download --version 0.1.0
+```
+
+> `install-user.sh` 会顺带 `init-db` 并在租户存在时自动建管理员；密码只走 `OPS_AGENT_ADMIN_PASSWORD` 或终端提示，不进命令行。
+
 ### 常驻运行（systemd，可选）
 
 ```ini

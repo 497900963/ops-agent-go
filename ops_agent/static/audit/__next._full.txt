@@ -1,30 +1,31 @@
 1:"$Sreact.fragment"
-2:"/_next/static/chunks/0umf92h1sb77c.js"
-3:I[39756,["$2"],"default"]
-4:I[37457,["$2"],"default"]
-5:"/_next/static/chunks/2n5qeheznvl4u.js"
-6:I[22016,["$2","$5"],""]
-8:"/_next/static/chunks/2k5_bk3v4cmpc.js"
-9:I[42724,["$2","$8"],"Brand"]
-a:I[42724,["$2","$8"],"SideNav"]
-b:I[42724,["$2","$8"],"TabBar"]
-f:"/_next/static/chunks/3d6tf9lnogghr.js"
-10:I[92986,["$2","$8","$f"],"default"]
-11:I[97367,["$2"],"OutletBoundary"]
-12:"$Sreact.suspense"
-14:"ViewportBoundary"
-15:I[97367,["$2"],"$14"]
-17:"MetadataBoundary"
-18:I[97367,["$2"],"$17"]
-1a:I[68027,["$2"],"default",1]
-:HL["/_next/static/chunks/26lbcwwh2cphp.css","style"]
+2:"/_next/static/chunks/3b3nq-x-hg-ie.js"
+3:I[91753,["$2"],"BootScreen"]
+4:I[39756,["$2"],"default"]
+5:I[37457,["$2"],"default"]
+6:"/_next/static/chunks/2n5qeheznvl4u.js"
+7:I[22016,["$2","$6"],""]
+9:"/_next/static/chunks/3piyq9b723rch.js"
+a:I[42724,["$2","$9"],"Brand"]
+b:I[42724,["$2","$9"],"SideNav"]
+c:I[42724,["$2","$9"],"TabBar"]
+10:"/_next/static/chunks/3d6tf9lnogghr.js"
+11:I[92986,["$2","$9","$10"],"default"]
+12:I[97367,["$2"],"OutletBoundary"]
+13:"$Sreact.suspense"
+15:"ViewportBoundary"
+16:I[97367,["$2"],"$15"]
+18:"MetadataBoundary"
+19:I[97367,["$2"],"$18"]
+1b:I[68027,["$2"],"default",1]
+:HL["/_next/static/chunks/1b-vw2s9pb8uv.css","style"]
 :HL["/_next/static/chunks/2gl9n0-chcfip.css","style"]
-d:X
-e:[["children",{"s":"__PAGE__","h":512,"d":{"r":["$","$1","c",{"children":[["$","$L10",null,{}],[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/2gl9n0-chcfip.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/3d6tf9lnogghr.js","async":true,"nonce":"$undefined"}]],["$","$L11",null,{"children":["$","$12",null,{"name":"Next.MetadataOutlet","children":"$@13"}]}]]}],"p":false,"v":null}}]]
-c:[["children",{"s":"audit","h":512,"d":{"r":["$","$1","c",{"children":[null,["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":"$undefined","forbidden":"$undefined","unauthorized":"$undefined"}]]}],"p":false,"v":"$d"},"c":"$Qe"}]]
-7:[["children",{"s":"(app)","h":512,"d":{"r":["$","$1","c",{"children":[[["$","script","script-0",{"src":"/_next/static/chunks/2k5_bk3v4cmpc.js","async":true,"nonce":"$undefined"}]],["$","div",null,{"className":"shell","children":[["$","aside",null,{"className":"sidebar","children":[["$","$L9",null,{}],["$","$La",null,{}],["$","div",null,{"className":"sidebar-foot","children":[["$","span",null,{"children":"页面 Next.js static export"}],["$","span",null,{"children":"接口 /opsapi · 同一进程"}]]}]]}],["$","div",null,{"className":"main","children":[["$","header",null,{"className":"topbar","children":["$","$L9",null,{}]}],["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L6",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}],["$","$Lb",null,{}]]}]]}]]}],"p":false,"v":null},"c":"$Qc"}]]
-0:{"P":null,"c":["","audit",""],"q":"","i":false,"t":{"t":{"s":"","h":528,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/26lbcwwh2cphp.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/0umf92h1sb77c.js","async":true,"nonce":"$undefined"}]],["$","html",null,{"lang":"zh-CN","children":["$","body",null,{"children":["$","$L3",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L4",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L6",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}]}]}]]}],"p":false,"v":null},"c":"$Q7"},"h":{"r":["$","$1","h",{"children":[null,["$","$L15",null,{"children":"$L16"}],["$","$L18",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$12",null,{"name":"Next.Metadata","children":"$L19"}]}],null]}],null]}],"p":false,"v":null}},"m":"$undefined","G":["$1a",[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/26lbcwwh2cphp.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}]]],"S":true,"r":"$undefined","s":"$undefined","a":"$undefined","l":"$undefined","p":"$undefined","d":"$undefined","b":"9OQOgL2g8GygCqRxn3rRM"}
-d:C
-16:[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}],["$","meta","2",{"name":"theme-color","content":"#0a0d12"}],["$","meta","3",{"name":"color-scheme","content":"dark"}]]
-13:null
-19:[["$","title","0",{"children":"审计日志 · ops-agent"}],["$","meta","1",{"name":"description","content":"运维垂直 Agent：总览、智能排查、审计日志。"}],["$","meta","2",{"name":"application-name","content":"ops-agent"}]]
+e:X
+f:[["children",{"s":"__PAGE__","h":512,"d":{"r":["$","$1","c",{"children":[["$","$L11",null,{}],[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/2gl9n0-chcfip.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/3d6tf9lnogghr.js","async":true,"nonce":"$undefined"}]],["$","$L12",null,{"children":["$","$13",null,{"name":"Next.MetadataOutlet","children":"$@14"}]}]]}],"p":false,"v":null}}]]
+d:[["children",{"s":"audit","h":512,"d":{"r":["$","$1","c",{"children":[null,["$","$L4",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L5",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":"$undefined","forbidden":"$undefined","unauthorized":"$undefined"}]]}],"p":false,"v":"$e"},"c":"$Qf"}]]
+8:[["children",{"s":"(app)","h":512,"d":{"r":["$","$1","c",{"children":[[["$","script","script-0",{"src":"/_next/static/chunks/3piyq9b723rch.js","async":true,"nonce":"$undefined"}]],["$","div",null,{"className":"shell","children":[["$","aside",null,{"className":"sidebar","children":[["$","$La",null,{}],["$","$Lb",null,{}],["$","div",null,{"className":"sidebar-foot","children":[["$","span",null,{"children":"页面 Next.js static export"}],["$","span",null,{"children":"接口 /opsapi · 同一进程"}]]}]]}],["$","div",null,{"className":"main","children":[["$","header",null,{"className":"topbar","children":["$","$La",null,{}]}],["$","$L4",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L5",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L7",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}],["$","$Lc",null,{}]]}]]}]]}],"p":false,"v":null},"c":"$Qd"}]]
+0:{"P":null,"c":["","audit",""],"q":"","i":false,"t":{"t":{"s":"","h":528,"d":{"r":["$","$1","c",{"children":[[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/1b-vw2s9pb8uv.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}],["$","script","script-0",{"src":"/_next/static/chunks/3b3nq-x-hg-ie.js","async":true,"nonce":"$undefined"}]],["$","html",null,{"lang":"zh-CN","children":["$","body",null,{"children":[["$","$L3",null,{}],["$","$L4",null,{"parallelRouterKey":"children","error":"$undefined","errorStyles":"$undefined","errorScripts":"$undefined","template":["$","$L5",null,{}],"templateStyles":"$undefined","templateScripts":"$undefined","notFound":[["$","div",null,{"className":"auth-wrap","children":["$","div",null,{"className":"card auth-card","children":[["$","h1",null,{"className":"auth-title","children":"页面不存在"}],["$","p",null,{"className":"auth-sub","children":"链接可能已经变了，回总览看看。"}],["$","$L7",null,{"className":"btn","href":"/","children":"回到总览"}]]}]}],[]],"forbidden":"$undefined","unauthorized":"$undefined"}]]}]}]]}],"p":false,"v":null},"c":"$Q8"},"h":{"r":["$","$1","h",{"children":[null,["$","$L16",null,{"children":"$L17"}],["$","$L19",null,{"children":[["$","div",null,{"hidden":true,"children":["$","$13",null,{"name":"Next.Metadata","children":"$L1a"}]}],null]}],null]}],"p":false,"v":null}},"m":"$undefined","G":["$1b",[["$","link","0",{"rel":"stylesheet","href":"/_next/static/chunks/1b-vw2s9pb8uv.css","precedence":"next","crossOrigin":"$undefined","nonce":"$undefined"}]]],"S":true,"r":"$undefined","s":"$undefined","a":"$undefined","l":"$undefined","p":"$undefined","d":"$undefined","b":"EY_oEND7Z2MQ8JtP62jnG"}
+e:C
+17:[["$","meta","0",{"charSet":"utf-8"}],["$","meta","1",{"name":"viewport","content":"width=device-width, initial-scale=1"}],["$","meta","2",{"name":"theme-color","content":"#0a0d12"}],["$","meta","3",{"name":"color-scheme","content":"dark"}]]
+14:null
+1a:[["$","title","0",{"children":"审计日志 · ops-agent"}],["$","meta","1",{"name":"description","content":"运维垂直 Agent：总览、智能排查、审计日志。"}],["$","meta","2",{"name":"application-name","content":"ops-agent"}]]

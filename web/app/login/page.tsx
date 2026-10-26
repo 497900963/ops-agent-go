@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { apiFetch, ApiError, type SessionUser } from "@/lib/api";
+import { LogoMark } from "@/components/Logo";
 
 /**
  * 登录页：账号由管理员建（ops-agent create-user），没有注册/OAuth。
@@ -37,9 +38,7 @@ export default function LoginPage() {
     <div className="auth-wrap">
       <form className="card auth-card" onSubmit={onSubmit}>
         <div className="brand" style={{ padding: 0 }}>
-          <span className="brand-mark" aria-hidden="true">
-            OA
-          </span>
+          <LogoMark />
           <span>
             <span className="brand-name">ops-agent</span>
             <br />

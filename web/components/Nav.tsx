@@ -9,6 +9,8 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
+import { LogoMark } from "./Logo";
+
 export type NavItem = { href: string; label: string; icon: string };
 
 export const NAV_ITEMS: NavItem[] = [
@@ -26,9 +28,7 @@ function isActive(pathname: string | null, href: string): boolean {
 export function Brand() {
   return (
     <div className="brand">
-      <span className="brand-mark" aria-hidden="true">
-        OA
-      </span>
+      <LogoMark />
       <span>
         <span className="brand-name">ops-agent</span>
         <br />

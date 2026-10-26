@@ -1,5 +1,7 @@
 import type { Metadata, Viewport } from "next";
 
+import { BootScreen } from "@/components/BootScreen";
+
 import "./globals.css";
 
 /**
@@ -25,7 +27,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="zh-CN">
-      <body>{children}</body>
+      <body>
+        <BootScreen />
+        {children}
+      </body>
     </html>
   );
 }

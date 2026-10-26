@@ -1,0 +1,8 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "include": ["ops_agent", "tests", "scripts"],
+  "exclude": ["**/__pycache__", ".venv", "dist", "web/node_modules", "ops_agent/static"],
+  "typeCheckingMode": "basic",
+  "reportMissingImports": "warning"
+}
