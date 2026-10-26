@@ -188,7 +188,7 @@ function StatCard({
   hint: string;
 }) {
   return (
-    <article className={`stat tone-${tone}`}>
+    <article className={`stat-card tone-${tone}`}>
       <div className="stat-top">
         <span className="stat-icon">
           <Icon name={icon} size={18} />
@@ -197,7 +197,7 @@ function StatCard({
       </div>
       <strong className={`stat-value ${muted ? "is-muted" : ""}`}>{value}</strong>
       <span className="stat-label">{label}</span>
-      <span className="stat-hint">{hint}</span>
+      <span className="stat-note stat-hint">{hint}</span>
     </article>
   );
 }

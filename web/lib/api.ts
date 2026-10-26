@@ -13,7 +13,16 @@ export class ApiError extends Error {
   }
 }
 
-export type SessionUser = { id: number; username: string; tenant_id: number | null };
+/**
+ * 会话用户。``role`` 是「管理入口显示不显示」的唯一依据（后端 `/opsapi/auth/me` 下发，
+ * 前端不自己判断权限等级，避免页面与后端漂移）。
+ */
+export type SessionUser = {
+  id: number;
+  username: string;
+  tenant_id: number | null;
+  role: "admin" | "member";
+};
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`/opsapi${path}`, {

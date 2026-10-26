@@ -1,26 +1,35 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { usePathname, useRouter } from "next/navigation";
-
-import { Brand, SideNav, TabBar } from "@/components/Nav";
-import { Icon } from "@/components/Icon";
-import { apiFetch, type SessionUser } from "@/lib/api";
-
 /**
  * 应用外壳：桌面左侧固定导航，窄屏（860px 断点）切顶部栏 + 底部标签栏。
- * 页面与接口同源：页面在 `/`、`/diagnose/`、`/audit/`，数据全走 `/opsapi/`。
+ * 页面与接口同源：6 条路由 `/` · `/servers/` · `/users/` · `/tenants/` · `/diagnose/` ·
+ * `/audit/`，数据全走 `/opsapi/`。
  *
  * 壳上只放两样轻数据，都不做业务判断：
  * - 顶栏健康药丸：`GET /opsapi/health`（公开接口，未登录也能看到控制面是否可达）；
- * - 侧栏账号卡：`GET /opsapi/auth/me`（用户名 / 租户来自会话，租户不接受前端传入）。
+ * - 侧栏账号卡：`GET /opsapi/auth/me`（用户名 / 租户 / 角色 都由后端下发）。
  * 两者失败都不影响页面主体，只显示「检测中 / 会话同步中」。
+ *
+ * 管理入口的显示与进入都靠 ``user.role``：非 admin 用户看不到 ``/servers`` ``/users``
+ * ``/tenants`` 的导航项，直接 URL 访问这三条路由会被 {@link ForbiddenPage} 拦成 403 页
+ * （不是白屏，不是重定向）。前端**不**自己做权限判断——判定逻辑在导航过滤和这一处
+ * 显式 403 上，后端 require_admin 是同一口径的库级兜底。
  */
+
+import { useCallback, useEffect, useState } from "react";
+import { usePathname, useRouter } from "next/navigation";
+
+import { Brand, SideNav, TabBar, NAV_ITEMS } from "@/components/Nav";
+import { Icon } from "@/components/Icon";
+import { apiFetch, type SessionUser } from "@/lib/api";
 
 type Health = { status: string; service: string; version: string };
 
 /** 各路由的顶栏眉标（与导航定义同源） */
 const KICKERS: Array<{ prefix: string; kicker: string; title: string }> = [
+  { prefix: "/servers/", kicker: "SERVER FLEET", title: "服务器" },
+  { prefix: "/users/", kicker: "USERS", title: "用户" },
+  { prefix: "/tenants/", kicker: "TENANTS", title: "租户" },
   { prefix: "/diagnose/", kicker: "SMART DIAGNOSE", title: "智能排查" },
   { prefix: "/audit/", kicker: "AUDIT TRAIL", title: "审计日志" },
 ];
@@ -155,9 +164,62 @@ function TopBarRight() {
   );
 }
 
+/**
+ * 403 页：非 admin 直接访问管理入口时显示。文案与后端 FORBIDDEN_DETAIL 同一口径，
+ * 不透露具体角色名。
+ */
+function ForbiddenPage({ title }: { title: string }) {
+  return (
+    <main className="page">
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>403 · 没有管理权限</h3>
+            <p>「{title}」是管理入口，只有管理员账号能进。</p>
+          </div>
+          <span className="mini-tag">FORBIDDEN</span>
+        </div>
+        <div className="empty">
+          <span className="empty-icon">
+            <Icon name="lock" size={22} />
+          </span>
+          <h4 className="empty-title">当前账号不是管理员</h4>
+          <p className="empty-desc">
+            让管理员在 <code>/users/</code> 里把你的角色改成 admin，然后重新登录。
+            后端返回的原始原因是：<code>需要管理员权限</code>。
+          </p>
+        </div>
+      </section>
+    </main>
+  );
+}
+
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/";
+  const router = useRouter();
   const [navOpen, setNavOpen] = useState(false);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [meLoading, setMeLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ user: SessionUser }>("/auth/me")
+      .then((body) => {
+        if (!cancelled) setUser(body.user);
+      })
+      .catch((err) => {
+        // 未登录 / 会话过期 → 跳登录（401 是唯一预期分支，其他错误留在当前页不白屏）
+        if (err instanceof Error && "status" in err && (err as { status: number }).status === 401) {
+          if (!cancelled) router.replace("/login/");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setMeLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
 
   useEffect(() => {
     if (!navOpen) return;
@@ -168,16 +230,23 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [navOpen]);
 
+  const isAdmin = user?.role === "admin";
+  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+
   const meta =
-    KICKERS.find((item) => pathname.startsWith(item.prefix)) ??
-    KICKERS.find((item) => item.prefix === "/diagnose/") ?? {
+    KICKERS.find((item) => pathname.startsWith(item.prefix)) ?? {
       prefix: "/",
       kicker: "SYSTEM OVERVIEW",
       title: "总览",
     };
 
+  // 管理入口的显式 403：非 admin 访问 /servers /users /tenants 直接看 403 页（不是白屏）
+  const adminRoutePrefixes = NAV_ITEMS.filter((i) => i.adminOnly).map((i) => i.href);
+  const currentIsAdminRoute = adminRoutePrefixes.some((href) => pathname.startsWith(href));
+  const showForbidden = !meLoading && user !== null && currentIsAdminRoute && !isAdmin;
+
   return (
-    <div className="shell">
+    <div className="app-shell">
       <aside className={`sidebar ${navOpen ? "is-open" : ""}`}>
         <div className="sidebar-top">
           <Brand />
@@ -193,7 +262,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
         <TenantCard />
 
-        <SideNav />
+        <SideNav visibleItems={visibleItems} />
 
         <div className="sidebar-bottom">
           <div className="sidebar-note">
@@ -236,8 +305,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </div>
           <TopBarRight />
         </header>
-        <div className="page-content">{children}</div>
-        <TabBar />
+        <div className="page-content">
+          {showForbidden ? <ForbiddenPage title={meta.title} /> : children}
+        </div>
+        <TabBar visibleItems={visibleItems} />
       </div>
     </div>
   );
