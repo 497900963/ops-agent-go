@@ -18,9 +18,9 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, metrics
-from .api import router as api_router
+from .api import build_router
 from .auth import install_auth
-from .config import static_dir
+from .config import mode, static_dir
 
 logger = logging.getLogger("ops_agent.app")
 
@@ -28,9 +28,28 @@ logger = logging.getLogger("ops_agent.app")
 STATIC_DIR = static_dir()
 
 
+def _ensure_engine_checkpoint_table() -> None:
+    """把排查引擎的检查点表建到业务库里（看板卡 t_d1a8bbce）。
+
+    检查点落在现有库的一张 ``engine_checkpoints`` 表里，不进 ``db.init_db()`` 的建表清单——
+    所以只能在应用启动时装。这里懒导入 ``ops_agent.engine``：它带 langgraph，启动路径上
+    不想为它多付一次导入成本；库文件还没建（没跑 init-db）就安静跳过，等业务接口第一次
+    写库时按原有口径报错。
+    """
+    try:
+        from .engine import checkpoint  # 懒导入：langgraph 只在用到引擎时才加载
+    except ImportError:
+        return
+    try:
+        checkpoint.ensure_schema()
+    except FileNotFoundError:
+        logger.info("数据库文件不存在，跳过排查引擎检查点表创建（先 ops-agent init-db）")
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """启动时挂上定时采集线程，退出时干净停掉（daemon 线程，超时不等）。"""
+    _ensure_engine_checkpoint_table()
     scheduler = metrics.CollectionScheduler()
     application.state.collect_scheduler = scheduler
     if scheduler.start():
@@ -59,7 +78,10 @@ def create_app() -> FastAPI:
     # 全局登录守卫：/opsapi/* 除 health / login / 接口文档外，没有有效 session cookie 一律 401
     install_auth(app)
 
-    app.include_router(api_router)
+    # 路由集合按 mode 装配（卡 t_c57b1a0a）：单机版不注册用户/角色管理。
+    # OPS_AGENT_MODE 取值非法时 config.mode() 在这里直接抛 ModeError——启动即报错，
+    # 不静默降级成任意一条产品线。
+    app.include_router(build_router(mode()))
 
     if (STATIC_DIR / "index.html").is_file():
         # 挂在最后：/opsapi/* 先由路由匹配，其余全部交给静态产物

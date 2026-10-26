@@ -14,22 +14,37 @@
  * ``/tenants`` 的导航项，直接 URL 访问这三条路由会被 {@link ForbiddenPage} 拦成 403 页
  * （不是白屏，不是重定向）。前端**不**自己做权限判断——判定逻辑在导航过滤和这一处
  * 显式 403 上，后端 require_admin 是同一口径的库级兜底。
+ *
+ * 产品线开关（卡 t_c57b1a0a）：`/auth/me` 多返回一个 `mode`，壳上据此做两件事——
+ * - `mode === "single"` 时导航不显示服务器版专属条目（`serverOnly`，对应后端没注册的
+ *   `/opsapi/users*` / `/opsapi/roles*`），直接改 URL 进来由 {@link ModeUnavailablePage}
+ *   给出 404 页；
+ * - 「租户」在单机版显示为「客户」（导航项、顶栏眉标、侧栏空间卡同一口径）。
  */
 
 import { useCallback, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 
-import { Brand, SideNav, TabBar, NAV_ITEMS } from "@/components/Nav";
+import { Brand, SideNav, TabBar, NAV_ITEMS, visibleNavItems } from "@/components/Nav";
 import { Icon } from "@/components/Icon";
-import { apiFetch, type SessionUser } from "@/lib/api";
+import {
+  apiFetch,
+  authMe,
+  DEFAULT_MODE,
+  type AuthMe,
+  type OpsMode,
+  type SessionUser,
+} from "@/lib/api";
 
 type Health = { status: string; service: string; version: string };
 
-/** 各路由的顶栏眉标（与导航定义同源） */
-const KICKERS: Array<{ prefix: string; kicker: string; title: string }> = [
+type Kicker = { prefix: string; kicker: string; title: string; singleTitle?: string };
+
+/** 各路由的顶栏眉标（与导航定义同源）；`singleTitle` 是单机版叫法 */
+const KICKERS: Kicker[] = [
   { prefix: "/servers/", kicker: "SERVER FLEET", title: "服务器" },
   { prefix: "/users/", kicker: "USERS", title: "用户" },
-  { prefix: "/tenants/", kicker: "TENANTS", title: "租户" },
+  { prefix: "/tenants/", kicker: "TENANTS", title: "租户", singleTitle: "客户" },
   { prefix: "/diagnose/", kicker: "SMART DIAGNOSE", title: "智能排查" },
   { prefix: "/audit/", kicker: "AUDIT TRAIL", title: "审计日志" },
 ];
@@ -39,27 +54,16 @@ function initialsOf(username: string): string {
 }
 
 /** 侧栏「当前空间」：租户 id 来自会话，未登录时不显示具体编号 */
-function TenantCard() {
-  const [user, setUser] = useState<SessionUser | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    apiFetch<{ user: SessionUser }>("/auth/me")
-      .then((body) => {
-        if (!cancelled) setUser(body.user);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+function TenantCard({ user, mode }: { user: SessionUser | null; mode: OpsMode }) {
+  // 同一列数据在两条产品线里叫法不同：单机版把「租户」叫「客户」
+  const scopeWord = mode === "single" ? "客户" : "租户";
 
   return (
     <div className="tenant-card">
       <span className="tenant-orb" aria-hidden="true" />
       <div>
         <small>当前空间</small>
-        <strong>{user ? `租户 #${user.tenant_id ?? "—"}` : "会话同步中"}</strong>
+        <strong>{user ? `${scopeWord} #${user.tenant_id ?? "—"}` : "会话同步中"}</strong>
       </div>
       <span className="tenant-status" aria-hidden="true" />
     </div>
@@ -105,9 +109,10 @@ function TopBarRight() {
   useEffect(() => {
     let cancelled = false;
     void loadHealth();
-    apiFetch<{ user: SessionUser }>("/auth/me")
+    // 只取用户（头像用）；mode 由外层 AppLayout 持有，这里不重复存
+    authMe()
       .then((body) => {
-        if (!cancelled) setUser(body.user);
+        if (!cancelled && body) setUser(body.user);
       })
       .catch(() => undefined);
     return () => {
@@ -194,18 +199,54 @@ function ForbiddenPage({ title }: { title: string }) {
   );
 }
 
+/**
+ * 404 页：单机版访问只属于服务器版的入口（卡 t_c57b1a0a）。
+ * 后端这些路由压根没注册（`/opsapi/users*` 返回 404，不是 403），前端也不给导航项，
+ * 直接改 URL 进来的用户至少能看见一句人话，而不是接口报 404 的空白。
+ */
+function ModeUnavailablePage({ title }: { title: string }) {
+  return (
+    <main className="page">
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h3>404 · 本部署没有「{title}」</h3>
+            <p>当前是单机版（OPS_AGENT_MODE=single），这个入口只在服务器版提供。</p>
+          </div>
+          <span className="mini-tag">SINGLE MODE</span>
+        </div>
+        <div className="empty">
+          <span className="empty-icon">
+            <Icon name="lock" size={22} />
+          </span>
+          <h4 className="empty-title">单机版不注册用户与角色管理</h4>
+          <p className="empty-desc">
+            单机版只有一个内置账号，没有用户列表与角色可管；后端也没有注册
+            <code>/opsapi/users*</code>、<code>/opsapi/roles*</code> 这些路由。
+            多用户、角色与授权在服务器版（内网部署一套）里提供。
+          </p>
+        </div>
+      </section>
+    </main>
+  );
+}
+
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/";
   const router = useRouter();
   const [navOpen, setNavOpen] = useState(false);
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
   const [meLoading, setMeLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    apiFetch<{ user: SessionUser }>("/auth/me")
+    authMe()
       .then((body) => {
-        if (!cancelled) setUser(body.user);
+        if (!cancelled && body) {
+          setUser(body.user);
+          setMode(body.mode);
+        }
       })
       .catch((err) => {
         // 未登录 / 会话过期 → 跳登录（401 是唯一预期分支，其他错误留在当前页不白屏）
@@ -231,7 +272,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, [navOpen]);
 
   const isAdmin = user?.role === "admin";
-  const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+  const visibleItems = visibleNavItems(NAV_ITEMS, { isAdmin, mode });
 
   const meta =
     KICKERS.find((item) => pathname.startsWith(item.prefix)) ?? {
@@ -240,10 +281,19 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       title: "总览",
     };
 
+  // 页面文案跟产品线走：单机版把「租户」叫「客户」
+  const pageTitle =
+    mode === "single" && meta.singleTitle ? meta.singleTitle : meta.title;
+
   // 管理入口的显式 403：非 admin 访问 /servers /users /tenants 直接看 403 页（不是白屏）
   const adminRoutePrefixes = NAV_ITEMS.filter((i) => i.adminOnly).map((i) => i.href);
   const currentIsAdminRoute = adminRoutePrefixes.some((href) => pathname.startsWith(href));
   const showForbidden = !meLoading && user !== null && currentIsAdminRoute && !isAdmin;
+
+  // 服务器版专属入口在单机版里的显式 404（后端也没注册这些路由）
+  const serverOnlyPrefixes = NAV_ITEMS.filter((i) => i.serverOnly).map((i) => i.href);
+  const currentIsServerOnly = serverOnlyPrefixes.some((href) => pathname.startsWith(href));
+  const showModeUnavailable = mode === "single" && currentIsServerOnly;
 
   return (
     <div className="app-shell">
@@ -260,7 +310,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </button>
         </div>
 
-        <TenantCard />
+        <TenantCard user={user} mode={mode} />
 
         <SideNav visibleItems={visibleItems} />
 
@@ -301,12 +351,18 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </button>
           <div className="topbar-title">
             <span>{meta.kicker}</span>
-            <h1>{meta.title}</h1>
+            <h1>{pageTitle}</h1>
           </div>
           <TopBarRight />
         </header>
         <div className="page-content">
-          {showForbidden ? <ForbiddenPage title={meta.title} /> : children}
+          {showForbidden ? (
+            <ForbiddenPage title={pageTitle} />
+          ) : showModeUnavailable ? (
+            <ModeUnavailablePage title={pageTitle} />
+          ) : (
+            children
+          )}
         </div>
         <TabBar visibleItems={visibleItems} />
       </div>

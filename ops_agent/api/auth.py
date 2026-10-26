@@ -10,7 +10,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .. import auth
+from .. import auth, config
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -25,12 +25,16 @@ def _user_payload(user: auth.SessionUser) -> dict[str, object]:
 
     ``role`` 是页面决定「管理入口显示不显示」的依据（成员视角只读）；
     权限判定在接口层由 ``auth.require_admin`` 兜住，前端只做展示。
+
+    值走 ``auth.effective_role``（卡 t_c57b1a0a）：单机版登录即 admin，回 ``admin``；
+    服务器版原样回 ``users.role``。登录与 ``/me`` 用同一个取值，不会一处说 member、
+    一处说 admin。
     """
     return {
         "id": user.user_id,
         "username": user.username,
         "tenant_id": user.tenant_id,
-        "role": user.role,
+        "role": auth.effective_role(user),
     }
 
 
@@ -68,4 +72,10 @@ def logout(request: Request) -> Response:
 
 @router.get("/me", summary="当前登录用户（tenant_id 取自会话，不接受前端传入）")
 def me(user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, object]:
-    return {"user": _user_payload(user)}
+    """当前会话 + 产品线：前端按 ``mode`` 过滤导航与文案，按 ``user.role`` 决定管理入口。
+
+    比别的接口多一个顶层 ``mode`` 字段（卡 t_c57b1a0a）：静态导出的前端页面在构建期
+    不知道部署的是哪条产品线，只能运行时从会话接口拿——这也是导航过滤的唯一数据源。
+    未登录仍是 401（全局中间件），``mode`` 不会泄漏给匿名请求。
+    """
+    return {"mode": config.mode(), "user": _user_payload(user)}

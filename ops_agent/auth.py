@@ -18,6 +18,19 @@
 5. 角色（``users.role``：admin / member）同样**不进 cookie**：签名体是可被复制的文本，
    塞进去就等于把授权凭据写进 cookie。角色每次请求回库确认，和 ``tenant_id`` 同一口径；
    管理类接口用 :func:`require_admin` 拦（member → 403，不是 401）。
+
+mode 开关（看板卡 t_c57b1a0a，取值见 :func:`ops_agent.config.mode`）：
+
+- ``single``（默认，单机版）：**没有用户/角色管理**，登录即视为 admin。放行的依据
+  只有 :func:`current_user` 这一道（未登录在它那里已经 401），所以
+  :func:`require_admin` 的 single 分支和 server 分支**分开写**——single 不复用
+  :func:`is_admin` 的库角色判定，``users.role`` 的默认值 member 在单机版不代表权限。
+- ``server``：按 ``users.role`` 真判，member 一律 403。
+- 作用域租户（:func:`scope_tenant_id`）：single 固定全局一行 ``tenant_id=0``，
+  server 取会话租户。会话自身的 ``tenant_id`` 不变，服务器 / 知识库 / 任务的
+  租户隔离仍按它过滤。
+- 服务器可见范围（:func:`server_visibility_scope`）：single 不按角色过滤；
+  server 预留 ``role_servers`` 过滤的钩子，本卡先全放，下一卡接。
 """
 
 from __future__ import annotations
@@ -69,6 +82,9 @@ __all__ = [
     "current_user",
     "is_admin",
     "require_admin",
+    "effective_role",
+    "scope_tenant_id",
+    "server_visibility_scope",
     "count_admin_users",
     "guard_last_admin",
     "install_auth",
@@ -577,12 +593,19 @@ def is_admin(user: SessionUser) -> bool:
     return user.role == ROLE_ADMIN
 
 
-def require_admin(user: SessionUser = Depends(current_user)) -> SessionUser:
-    """管理类接口的守卫：``Depends(require_admin)``，非 admin 一律 403。
+def _admin_check_single(user: SessionUser) -> SessionUser:
+    """single 模式（单机版）的管理判定：**登录即视为 admin**。
 
-    权限矩阵（用户 2026-10-26 定，本卡只实现判定）：
-    - 加：服务器/凭证/用户/租户 的增、改、删；
-    - 不加：总览、审计日志、智能排查（发起、审批、看报告）等只读与排查能力。
+    放行依据只有 :func:`current_user` 这一道——未登录在它那里已经 401 了，所以这里
+    拿到的 ``user`` 一定是有效会话（账号仍存在、tenant_id / role 都以库里为准）。
+    单机版没有用户管理与角色概念，``users.role`` 的库默认值 member 不代表权限，
+    因此这里**不复用** server 分支的 :func:`is_admin` 判定，两条路径各自独立。
+    """
+    return user
+
+
+def _admin_check_server(user: SessionUser) -> SessionUser:
+    """server 模式（内网部署版）的管理判定：按 ``users.role`` 真判，非 admin 403。
 
     403 而不是 401：用户已经登录，是权限不足。detail 用固定文案，不回显角色名，
     避免把权限结构当探测面；响应体也只有这一个字段，看不出账号是否存在。
@@ -590,6 +613,79 @@ def require_admin(user: SessionUser = Depends(current_user)) -> SessionUser:
     if not is_admin(user):
         raise HTTPException(status_code=403, detail=FORBIDDEN_DETAIL)
     return user
+
+
+def require_admin(user: SessionUser = Depends(current_user)) -> SessionUser:
+    """管理类接口的守卫：``Depends(require_admin)``，按 mode 分两条路径判定。
+
+    权限矩阵（用户 2026-10-26 定，本卡只实现判定）：
+    - 加：服务器/凭证/用户/租户 的增、改、删；
+    - 不加：总览、审计日志、智能排查（发起、审批、看报告）等只读与排查能力。
+
+    mode 分叉（卡 t_c57b1a0a）：
+    - ``single`` → :func:`_admin_check_single`：登录即 admin，不再看 ``users.role``；
+    - ``server`` → :func:`_admin_check_server`：按 ``users.role`` 真判，member 403。
+
+    两个分支都不做「未登录」判断——那道在 :func:`current_user` 里，
+    所以两条路径的未登录行为一致（401），只有「已登录但无权限」的分歧。
+    """
+    if config.mode() == config.MODE_SINGLE:
+        return _admin_check_single(user)
+    return _admin_check_server(user)
+
+
+def effective_role(user: SessionUser) -> str:
+    """对外给出的角色值（``/auth/me``、登录响应的 ``user.role``）：前端渲染用。
+
+    - ``single``：登录即 admin，一律回 ``admin``——单机版没有 member 视角，
+      页面不该因为库里残留的默认值 member 而把管理入口藏起来；
+    - ``server``：原样回 ``users.role``（库里已是合法值，见 :func:`_normalize_role`）。
+
+    这只影响**展示**；真正的判定仍在 :func:`require_admin`，前端拿到 admin
+    也只是能看见入口，接口层照样拦。
+    """
+    if config.mode() == config.MODE_SINGLE:
+        return ROLE_ADMIN
+    return user.role
+
+
+def scope_tenant_id(user: SessionUser) -> int:
+    """作用域租户 id：single 固定全局一行（``tenant_id=0``），server 取会话租户。
+
+    模型配置等「按作用域存一份」的资源（``tenant_models``）取作用域时用这个函数，
+    **不要直接读 ``user.tenant_id``**：单机版只有全局一份模型配置，固定挂在
+    ``tenant_id=0`` 这一行上，跟会话属于哪个客户无关；服务器版是每个租户各配一套，
+    作用域就是会话租户。
+
+    会话自身的 ``tenant_id`` 不受影响——服务器 / 凭证 / 知识库 / 任务的租户隔离
+    仍按会话租户过滤，这条口径不变。
+    """
+    if config.mode() == config.MODE_SINGLE:
+        return config.GLOBAL_TENANT_ID
+    if user.tenant_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "当前账号未绑定租户（tenant_id 为空），不能操作模型配置；"
+                "请管理员用 ops-agent create-user --tenant-id 指定租户"
+            ),
+        )
+    return int(user.tenant_id)
+
+
+def server_visibility_scope(user: SessionUser) -> list[int] | None:
+    """服务器列表 / 详情的角色授权钩子：返回 ``None`` = 全部可见。
+
+    - ``single``：没有角色，**不按角色过滤**，``None``。
+    - ``server``：本卡先全放（``None``）；下一卡在这里按 ``role_servers`` 查当前账号
+      被授权的 server_id 列表返回——空列表表示「一台都看不到」，与 ``None``
+      （不过滤）语义区分开。接线点在 ``ops_agent/api/servers.py`` 的列表与详情，
+      收窄时要按会话租户 + 授权列表双条件拼 ``WHERE``，不要裸查。
+    """
+    if config.mode() == config.MODE_SINGLE:
+        return None  # 单机版没有角色，不按角色过滤
+    # server：role_servers 过滤下一卡接；本卡按卡面要求先全放
+    return None
 
 
 def count_admin_users(con: sqlite3.Connection) -> int:

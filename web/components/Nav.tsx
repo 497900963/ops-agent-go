@@ -4,8 +4,13 @@
  * 应用外壳的导航：桌面左侧栏 / 窄屏底部标签栏共用同一份定义（6 条路由，不合并成单页）。
  *
  * 页面对照：总览 / · 服务器 /servers · 用户 /users · 租户 /tenants · 智能排查 /diagnose ·
- * 审计日志 /audit。后三项只对 admin 显示（SessionUser.role 由后端下发，前端不自己判定），
- * member 直接访问 → 403 页（见 (app)/layout.tsx 的 AdminOnlyGuard）。
+ * 审计日志 /audit。
+ *
+ * 显隐由两个维度决定，两个值都由后端下发（前端不自己判定）：
+ * - `SessionUser.role`：只对 admin 显示的条目（`adminOnly`），member 直接访问 → 403 页；
+ * - `/auth/me` 的 `mode`（卡 t_c57b1a0a）：`serverOnly` 的条目只在服务器版显示。
+ *   单机版后端根本不注册 `/opsapi/users*` / `/opsapi/roles*`，访问是 404——导航里
+ *   连入口都不该给；「租户」在单机版叫「客户」（`singleLabel`）。
  *
  * 视觉沿用上游 7442c5a 控制台：`.nav-item` = icon 方块 + 双行文案 + 激活态渐变底 +
  * 右侧小圆点（`.nav-active-mark`）。
@@ -13,6 +18,8 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+
+import { type OpsMode } from "@/lib/api";
 
 import { LogoMark } from "./Logo";
 import { Icon, type IconName } from "./Icon";
@@ -22,17 +29,57 @@ export type NavItem = {
   label: string;
   hint: string;
   icon: IconName;
+  /** 只有管理员能看到（后端同一口径的 `require_admin` 兜底，直接访问是 403 页） */
   adminOnly?: boolean;
+  /** 只有服务器版（`mode === "server"`）显示：单机版没有用户/角色，后端也不注册路由 */
+  serverOnly?: boolean;
+  /** 单机版下的文案：同一张表在两条产品线里叫法不同（租户 → 客户） */
+  singleLabel?: string;
 };
 
 export const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "总览", hint: "机器与告警", icon: "grid" },
   { href: "/servers/", label: "服务器", hint: "纳管与凭证", icon: "server" },
-  { href: "/users/", label: "用户", hint: "角色与租户", icon: "user", adminOnly: true },
-  { href: "/tenants/", label: "租户", hint: "空间与计数", icon: "book", adminOnly: true },
+  {
+    href: "/users/",
+    label: "用户",
+    hint: "角色与租户",
+    icon: "user",
+    adminOnly: true,
+    serverOnly: true,
+  },
+  {
+    href: "/tenants/",
+    label: "租户",
+    singleLabel: "客户",
+    hint: "空间与计数",
+    icon: "book",
+    adminOnly: true,
+  },
   { href: "/diagnose/", label: "智能排查", hint: "对话与执行", icon: "spark" },
   { href: "/audit/", label: "审计日志", hint: "谁做了什么", icon: "shield", adminOnly: true },
 ];
+
+/** 导航过滤的上下文：两个值都来自 `/opsapi/auth/me`，前端不自己推断。 */
+export type NavContext = {
+  isAdmin: boolean;
+  mode: OpsMode;
+};
+
+/**
+ * 按 mode + 角色过滤导航，并把单机版文案换过来。
+ * `serverOnly` 与 `adminOnly` 是两道独立的门，顺序无关（都是 AND）。
+ */
+export function visibleNavItems(items: NavItem[], ctx: NavContext): NavItem[] {
+  return items
+    .filter((item) => !item.adminOnly || ctx.isAdmin)
+    .filter((item) => !item.serverOnly || ctx.mode === "server")
+    .map((item) =>
+      item.singleLabel && ctx.mode === "single"
+        ? { ...item, label: item.singleLabel }
+        : item
+    );
+}
 
 function isActive(pathname: string | null, href: string): boolean {
   const path = pathname ?? "/";

@@ -18,6 +18,70 @@ DEFAULT_DATA_DIR = Path.home() / ".ops-agent"
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_STATIC_DIR = PACKAGE_DIR / "static"
 
+# ------------------------------------------------------------------ mode 开关
+#
+# 两条产品线共用一个代码库、一个 git 分支，只靠 ``OPS_AGENT_MODE`` 区分
+# （用户 2026-10-26 定，看板卡 t_c57b1a0a）：
+#
+# - ``single``（默认）：运维装在自己电脑上的单机版——有登录（一个内置账号）、
+#   无用户管理、无角色、模型全局一份、客户（租户）用于分组；
+#   不注册 ``/opsapi/users*`` / ``/opsapi/roles*``（访问是 404，不是 403）。
+# - ``server``：客户内网部署一套（Docker）——多用户 + 角色 + 角色→服务器授权 +
+#   每租户模型，路由全部注册。
+#
+# 本文件只负责「取值」：读取、校验、给常量。按 mode 分叉的判定都写在
+# ``ops_agent.auth``（require_admin / 作用域租户 / 服务器可见范围）和
+# ``ops_agent.api``（路由注册）里，这里不做任何业务判断。
+
+
+MODE_ENV = "OPS_AGENT_MODE"
+MODE_SINGLE = "single"
+MODE_SERVER = "server"
+MODE_DEFAULT = MODE_SINGLE
+MODES = frozenset({MODE_SINGLE, MODE_SERVER})
+
+#: single 模式下的「全局作用域」租户 id：模型配置等「全局一份」的资源固定挂这一行。
+#: server 模式不用它——作用域取当前会话租户（见 ``auth.scope_tenant_id``）。
+GLOBAL_TENANT_ID = 0
+
+
+class ModeError(ValueError):
+    """``OPS_AGENT_MODE`` 取值非法：只接受 single / server。
+
+    启动即报错，**不静默降级**：拼错一个值最常见的后果是「想用 server 却拿到了
+    single」——内网部署悄悄丢掉用户/角色管理而不自知，比当场起不来危险得多。
+    """
+
+
+def normalize_mode(value: str | os.PathLike[str] | None = None) -> str:
+    """把 mode 取值收敛成 single / server。
+
+    ``None`` / 空串 / 纯空白 = 未设置，按 :data:`MODE_DEFAULT`（single）处理；
+    其它任何值（含大小写不符，如 ``Server`` / ``SINGLE``）抛 :class:`ModeError`——
+    取值只认文档里的两个字面值，不给「差不多就行」的余地。
+    """
+    if value is None:
+        return MODE_DEFAULT
+    text = os.fspath(value).strip() if not isinstance(value, str) else value.strip()
+    if not text:
+        return MODE_DEFAULT
+    if text not in MODES:
+        raise ModeError(
+            f"{MODE_ENV}={text!r} 不合法：只接受 "
+            f"{' / '.join(sorted(MODES))}（不设置时按 {MODE_DEFAULT} 处理）"
+        )
+    return text
+
+
+def mode() -> str:
+    """产品线开关：读 ``OPS_AGENT_MODE``，只接受 single / server，缺省 single。
+
+    每次调用都重新读环境变量（不缓存）：测试可以逐个用例切换 mode，
+    进程内改 ``OPS_AGENT_MODE`` 也立刻生效，不会出现「启动时读了一次就定型」。
+    非法值抛 :class:`ModeError`，由调用方在启动路径上直接让进程起不来。
+    """
+    return normalize_mode(os.environ.get(MODE_ENV))
+
 
 def data_dir() -> Path:
     """db 所在目录；默认 ~/.ops-agent。"""
