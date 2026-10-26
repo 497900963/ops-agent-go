@@ -1,0 +1,524 @@
+"""SQLite 后端实现（卡 t_04f83b09：把原来散在 ``ops_agent/db.py`` 与 ``api/*.py`` 里的
+sqlite3 直连收进来）。
+
+单一文件、零安装、WAL 模式（docs/垂直Agent数据库-SQLite模式.md §运维）——
+运维电脑（``single`` 形态）就用这条后端。建表 DDL、老库迁移、连接助手、以及
+接口层原来直接拼的那几条 SQL 都在这里。
+
+行为口径与搬家前**逐字节一致**：
+
+- 库文件不存在时 ``connect_writable`` / ``connect_readonly`` 直接抛
+  ``FileNotFoundError``（不让 sqlite3 顺手建出空库，否则报的是「no such table」而不是
+  「先跑 init-db」）；
+- 显式路径不做 ``resolve``（``init_db`` 返回什么就给什么），只有真正连库时才 resolve
+  （错误文案要能对上绝对路径）；
+- WAL 开不起来抛 ``RuntimeError`` 并带上实际拿到的 ``journal_mode``。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from .base import (
+    AuditLogRepository,
+    ConstraintViolation,
+    Cursor,
+    DataError,
+    Dialect,
+    Params,
+    SQLITE_DIALECT,
+    Store,
+    StoreConnection,
+    TaskRepository,
+    Unavailable,
+)
+
+#: 文档 §表结构，逐字对应。kb_chunks 是 vec0 虚拟表（要装载 sqlite-vec），
+#: DDL 在 ops_agent.kb 的 KB_SCHEMA_SQL，由 init_db 一并创建。
+SCHEMA_SQL = """
+-- 租户（多租户隔离键，MVP 阶段一个租户也建表）
+CREATE TABLE IF NOT EXISTS tenants(
+    id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
+
+-- 用户（登录用；账号由管理员建，不做注册/OAuth）
+-- role 只控制「管理权限」：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力
+-- （用户 2026-10-26 定）。值域由 CHECK 在库级兜住；新号默认 member，老库迁移时把已有账号置 admin
+-- （迁移前建的号都是运维手工建的，视同管理员）。role 排在最后，是为了让 ALTER TABLE ADD COLUMN
+-- 补出来的老库和新库的列顺序完全一致（tests/test_db.py 逐字断言列顺序）。
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT,
+    tenant_id INTEGER REFERENCES tenants(id), created_at TEXT,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')));
+
+-- 服务器（客户的机器）
+CREATE TABLE IF NOT EXISTS servers(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT, host TEXT, port INTEGER DEFAULT 22,
+    ssh_user TEXT, created_at TEXT);
+
+-- 凭证（加密存储，age 加密后的 blob，不存明文）
+CREATE TABLE IF NOT EXISTS credentials(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    encrypted_blob BLOB, created_at TEXT);
+
+-- 任务（一次排查 = 一条 task）
+-- server_id = 起始机器（客户发起时选的那台，可为 NULL = 客户级排查，由 agent 自己决定去哪台查）
+CREATE TABLE IF NOT EXISTS tasks(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id), user_id INTEGER REFERENCES users(id),
+    title TEXT, status TEXT, created_at TEXT, finished_at TEXT);
+
+-- 执行步骤（前端时间线的数据源）
+-- server_id：这条步骤**实际**在哪台机器上跑的（看板卡 t_3e93b993：一次任务可以跨多台机器）。
+-- NULL = 客户级/未绑定具体机器（知识库检索、机器清单、排查报告这类不属于任何一台机器的步骤）。
+-- 追加在列尾：ALTER TABLE ADD COLUMN 只会加到末尾，这样老库迁移后的列顺序与新库完全一致
+-- （tests/test_db.py 逐字断言列顺序）。
+CREATE TABLE IF NOT EXISTS task_steps(
+    id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES tasks(id),
+    seq INTEGER, action TEXT, command TEXT, output TEXT, created_at TEXT,
+    server_id INTEGER REFERENCES servers(id));
+
+-- 审计日志（append-only，只插不改；差异化卖点的落地）
+CREATE TABLE IF NOT EXISTS audit_logs(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    user_id INTEGER, server_id INTEGER,
+    command TEXT, result TEXT, created_at TEXT);
+
+-- 模型配置（每租户一套：一个租户绑定一个模型，用户 2026-10-26 定）
+-- tenant_id 是主键，1:1 由主键本身保证；protocol 只有两种，CHECK 在库级兜住值域。
+-- api_key_blob 是 age 密文（ops_agent.crypto），库里没有明文密钥；
+-- updated_by 不做外键——更新人账号被删后配置还得能读。
+CREATE TABLE IF NOT EXISTS tenant_models(
+    tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
+    protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+    base_url TEXT NOT NULL, model TEXT NOT NULL,
+    api_key_blob BLOB NOT NULL,
+    max_tokens INTEGER, temperature REAL,
+    updated_at TEXT, updated_by INTEGER);
+
+-- 租户隔离在应用层 WHERE（docs/垂直Agent数据库-SQLite模式.md），每条业务查询都带
+-- tenant_id，所以每张多租户表都要有租户索引，否则每个请求都是全表扫：
+-- servers / tasks 按租户过滤，tasks / credentials 再叠 server_id；
+-- tenant_models 的 tenant_id 本身就是主键（每租户一套配置），主键自带索引，不再另建。
+-- 索引定义与 schema.sql 参考文件保持一份口径（tests/test_db.py 有漂移检查）。
+CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
+CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created
+    ON audit_logs(tenant_id, created_at);
+
+-- 筛选走 (server_id, created_at)，不加列、只加索引。
+CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time
+    ON audit_logs(server_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_time
+    ON audit_logs(created_at);
+"""
+
+
+def _scalar(con: StoreConnection, sql: str, params: Params | None = None) -> Any:
+    """取单值（``SELECT COUNT(*)`` 这类）：这类查询永远返回一行，取不到就是查询本身坏了。"""
+    row = con.execute(sql, params).fetchone()
+    assert row is not None, f"查询没有返回行：{sql}"
+    return row[0]
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set[str]:
+    """表当前的列名集合（老库升级用：CREATE TABLE IF NOT EXISTS 不会改已有表的列）。
+
+    ``init_db`` 的连接没设 row_factory，按序号取第 2 列（cid, name, type, ...）。
+    """
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate_users_role(con: StoreConnection) -> bool:
+    """老库升级 users.role：列不存在就 ALTER TABLE 补，并把已有账号全部置为 admin。
+
+    - 迁移前建的号都是运维手工建的，没有角色概念，一律视同管理员（运维自己建的号给自己降级
+      没有意义，而且会顺手把自己锁在门外）；
+    - 迁移之后新建的号走 DEFAULT 'member'，不受这一步影响；
+    - 列已存在时什么都不做（幂等），所以重复 init-db 不会把 member 又升回 admin。
+      CHECK 约束无法对已有表追加，列已存在但缺 CHECK 的半成品库不做重建（那会重写整张表）。
+
+    返回 True 表示这次真的补了列（老库升级）；init-db 以后可以把这个信号打进日志，
+    让运维知道「我这次升级顺手把老账号都置成了 admin」。
+    """
+    if "role" in _columns(con.raw(), "users"):
+        return False
+    # 加列和回填必须原子：SQLite 的 DDL 不自己开事务，补了列而 UPDATE 没落盘的话，
+    # 下次 init-db 看到列已存在就跳过回填，所有老账号会停在默认 member（把自己锁在门外）。
+    own_transaction = not con.in_transaction
+    if own_transaction:
+        con.execute(con.dialect.begin_statement)
+    try:
+        con.execute(
+            "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member' "
+            "CHECK (role IN ('admin', 'member'))"
+        )
+        con.execute("UPDATE users SET role = 'admin'")
+    except BaseException:
+        if own_transaction:
+            con.execute(con.dialect.rollback_statement)
+        raise
+    if own_transaction:
+        con.execute(con.dialect.commit_statement)
+    return True
+
+
+def _migrate_task_steps_server_id(con: StoreConnection) -> bool:
+    """老库升级 ``task_steps.server_id``：列不存在就 ``ALTER TABLE ADD COLUMN`` 补出来。
+
+    跨机器排查（看板卡 t_3e93b993）之后，一条步骤要记「在哪台机器上跑的」：
+    - **只补列、不回填**：老步骤的执行机器无从考证，一律留 ``NULL``（= 未指定/客户级），
+      历史时间线照旧可读，不编造一个「都在起始机器上跑的」假事实；
+    - **不加约束、不重建表**：列必须可空（客户级步骤与历史步骤都是 NULL），
+      重建整张表会动几千条时间线记录，只为加一列不值得；
+    - 列已存在时什么都不做（幂等），重复 ``init-db`` 不动数据。
+
+    返回 True 表示这次真的补了列（老库升级），口径与 :func:`_migrate_users_role` 一致。
+    """
+    if "server_id" in _columns(con.raw(), "task_steps"):
+        return False
+    con.execute("ALTER TABLE task_steps ADD COLUMN server_id INTEGER REFERENCES servers(id)")
+    return True
+
+
+# ---------------------------------------------------------------------- 连接
+
+
+class SqliteConnection(StoreConnection):
+    """sqlite3 连接的方言无关外壳。
+
+    做两件事：把 SQL 里的 ``?`` 按方言重写（SQLite 上是恒等变换）、把 sqlite3 的异常
+    翻译成 :class:`StoreError` 家族。**文案不改**（409 / 503 的 detail 依赖它）。
+
+    其余属性原样转发（``in_transaction`` / ``row_factory`` / ``cursor`` …），
+    这样还没搬走的模块拿到的也能当普通 sqlite3 连接用。
+    """
+
+    dialect: Dialect
+
+    def __init__(self, conn: sqlite3.Connection, dialect: Dialect = SQLITE_DIALECT) -> None:
+        self._conn = conn
+        self.dialect = dialect
+
+    # ---- DBAPI 语义 ----
+
+    def execute(self, sql: str, params: Params | None = None) -> Cursor:
+        return self._execute(self._conn.execute, self.dialect.rewrite_placeholders(sql), params)
+
+    def executemany(self, sql: str, params: Any) -> Cursor:
+        return self._execute(self._conn.executemany, self.dialect.rewrite_placeholders(sql), params)
+
+    def executescript(self, script: str) -> Cursor:
+        # 多语句 DDL 脚本：不做占位符重写，失败就原样抛 sqlite3 的异常
+        return self._conn.executescript(script)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def raw(self) -> sqlite3.Connection:
+        return self._conn
+
+    def _execute(self, fn: Any, sql: str, params: Params | None) -> Cursor:
+        try:
+            # params 为 None 时**不能**显式传参：sqlite3 会把 None 当成一个参数值（NULL），
+            # 报「parameters are of unsupported type」而不是正常执行。
+            return fn(sql) if params is None else fn(sql, params)
+        except sqlite3.IntegrityError as exc:
+            raise ConstraintViolation(str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            raise Unavailable(str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise DataError(str(exc)) from exc
+
+    def __getattr__(self, name: str) -> Any:
+        """转发给底层 sqlite3 连接：本外壳没有这个属性时才走这里。"""
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+
+# ---------------------------------------------------------------------- 后端
+
+
+class SqliteStore(Store):
+    """SQLite 文件后端。``db_path`` 就是库文件路径（不做 resolve，见模块注释）。"""
+
+    dialect: Dialect = SQLITE_DIALECT
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path).expanduser()
+
+    # ---- 连接 ----
+
+    def connect_readonly(self) -> StoreConnection:
+        """只读连接：URI ``mode=ro``，任何写操作在 SQLite 层就被拒绝。"""
+        p = self.db_path.resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"数据库不存在：{p}（先执行 ops-agent init-db）")
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        return SqliteConnection(con)
+
+    def connect_writable(self) -> StoreConnection:
+        """读写连接：WAL（文档 §运维）+ 外键约束 + 行按列名取值。
+
+        自动提交模式（``isolation_level=None``）：单条写立即落盘；需要多条语句原子生效时
+        用 :meth:`StoreConnection.transaction`。
+        """
+        p = self.db_path.resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"数据库不存在：{p}（先执行 ops-agent init-db）")
+        con = sqlite3.connect(p, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA foreign_keys=ON")  # 文档 §表结构 的 REFERENCES 真正生效
+        return SqliteConnection(con)
+
+    # ---- 建库 / 迁移 ----
+
+    def init_db(self) -> Path:
+        """建库建表 + 老库列迁移；WAL 模式 + audit_logs 的 append-only 触发器。
+
+        可重复执行（IF NOT EXISTS + 只补缺的列），重复执行不丢数据、也不改已有账号的角色。
+        """
+        p = self.db_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        con = SqliteConnection(sqlite3.connect(p))
+        try:
+            mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(mode).lower() != "wal":
+                raise RuntimeError(f"无法开启 WAL 模式：{p}（journal_mode={mode}）")
+            con.executescript(SCHEMA_SQL)
+            # 老库升级：IF NOT EXISTS 不会给已有表补列，靠 ALTER TABLE 补出来
+            _migrate_users_role(con)
+            _migrate_task_steps_server_id(con)  # 跨机器排查：task_steps.server_id
+            # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
+            # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
+            # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。
+            self.ensure_append_only(con)
+            # 知识库向量表（文档 §表结构 kb_chunks）：vec0 虚拟表要装载 sqlite-vec，
+            # DDL 只有一份，在 ops_agent.kb.KB_SCHEMA_SQL。
+            from .. import vector
+            from ..kb import ensure_schema as ensure_kb_schema
+
+            vector.load_extension(con.raw())
+            ensure_kb_schema(con.raw())
+            con.commit()
+        finally:
+            con.close()
+        return p
+
+    def ensure_append_only(self, con: StoreConnection) -> None:
+        """append-only 兜底：BEFORE UPDATE / DELETE 触发器。
+
+        触发器定义只有一份，在 :mod:`ops_agent.audit`——这里只是安装入口。
+        Postgres 后端换成 RLS / 触发器（下一卡），接口层不需要知道差别。
+        """
+        from ..audit import ensure_schema as ensure_audit_schema
+
+        ensure_audit_schema(con.raw())
+
+    # ---- 仓储 ----
+
+    @property
+    def audit_logs(self) -> AuditLogRepository:
+        return SqliteAuditLogRepository()
+
+    @property
+    def tasks(self) -> TaskRepository:
+        return SqliteTaskRepository()
+
+
+# ------------------------------------------------------------------------ 仓储
+
+
+#: 审计列表字段（与页面列一一对应：操作人 / 时间 / 服务器 / 命令 / 结果）
+#: 和下面的 JOIN 从 ``api/audit_logs.py`` 原样搬来，文本逐字节不变。
+SELECT_COLUMNS = """
+    a.id            AS id,
+    a.created_at    AS created_at,
+    a.user_id       AS user_id,
+    u.username      AS username,
+    a.server_id     AS server_id,
+    s.name          AS server_name,
+    s.host          AS server_host,
+    a.command       AS command,
+    a.result        AS result
+"""
+
+FROM_JOINS = """
+    FROM audit_logs a
+    LEFT JOIN users u   ON u.id = a.user_id
+    LEFT JOIN servers s ON s.id = a.server_id
+"""
+
+
+class SqliteAuditLogRepository(AuditLogRepository):
+    """审计日志仓储（SQLite）。
+
+    写路径只有一条 INSERT；读路径全部带 ``tenant_id``（多租户隔离）。
+    这里没有 UPDATE / DELETE 方法，``tests/test_audit_append_only.py`` 的静态扫描也守着。
+    """
+
+    @staticmethod
+    def _where(
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        since: str | None,
+        until: str | None,
+    ) -> tuple[str, list[Any]]:
+        clauses = ["a.tenant_id = ?"]
+        params: list[Any] = [int(tenant_id)]
+        if server_id is not None:
+            clauses.append("a.server_id = ?")
+            params.append(int(server_id))
+        if since is not None:
+            clauses.append("a.created_at >= ?")
+            params.append(since)
+        if until is not None:
+            clauses.append("a.created_at <= ?")
+            params.append(until)
+        return " AND ".join(clauses), params
+
+    def append(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int | None,
+        command: str,
+        user_id: int | None = None,
+        server_id: int | None = None,
+        result: str | None = None,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tenant_id, user_id, server_id, command, result, created_at),
+        )
+        return int(cur.lastrowid or 0)
+
+    def count(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> int:
+        where, params = self._where(tenant_id=tenant_id, server_id=server_id, since=since, until=until)
+        return int(_scalar(con, f"SELECT COUNT(*) {FROM_JOINS} WHERE {where}", params))
+
+    def list_page(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int,
+        offset: int,
+    ) -> list[dict[str, Any]]:
+        where, params = self._where(tenant_id=tenant_id, server_id=server_id, since=since, until=until)
+        rows = con.execute(
+            f"SELECT {SELECT_COLUMNS} {FROM_JOINS} WHERE {where} "
+            "ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?",
+            [*params, int(limit), int(offset)],
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def server_options(
+        self, con: StoreConnection, *, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            """
+            SELECT s.id AS id, s.name AS name, s.host AS host
+            FROM servers s
+            WHERE s.tenant_id = ?
+            ORDER BY s.name, s.id
+            """,
+            (int(tenant_id),),
+        ).fetchall()
+        options = [dict(row) for row in rows]
+        known = {row["id"] for row in options}
+        for row in con.execute(
+            "SELECT DISTINCT server_id FROM audit_logs "
+            "WHERE tenant_id = ? AND server_id IS NOT NULL ORDER BY server_id",
+            (int(tenant_id),),
+        ):
+            if row["server_id"] not in known:
+                options.append({"id": int(row["server_id"]), "name": None, "host": None})
+        return options
+
+
+class SqliteTaskRepository(TaskRepository):
+    """任务仓储（SQLite）：任务列表页 + 「发起排查」两条路径。
+
+    全部查询带 ``tenant_id``；跨租户的 id 与不存在的 id 一样返回空。
+    """
+
+    def count(self, con: StoreConnection, *, tenant_id: int) -> int:
+        return int(_scalar(con, "SELECT COUNT(*) FROM tasks WHERE tenant_id = ?", (tenant_id,)))
+
+    def list_page(
+        self, con: StoreConnection, *, tenant_id: int, limit: int, offset: int
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            """
+            SELECT t.id, t.title, t.status, t.created_at, t.finished_at,
+                   s.name AS server_name, s.host AS server_host
+            FROM tasks t
+            LEFT JOIN servers s ON s.id = t.server_id
+            WHERE t.tenant_id = ?
+            ORDER BY t.created_at DESC, t.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (tenant_id, int(limit), int(offset)),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_per_tenant(self, con: StoreConnection) -> dict[int, str | None]:
+        rows = con.execute(
+            "SELECT tenant_id, MAX(created_at) FROM tasks GROUP BY tenant_id"
+        ).fetchall()
+        return {int(row[0]): (row[1] if row[1] else None) for row in rows}
+
+    def find_server(
+        self, con: StoreConnection, *, tenant_id: int, server_id: int
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            "SELECT id, name, host, port, ssh_user FROM servers WHERE id = ? AND tenant_id = ?",
+            (int(server_id), tenant_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+        user_id: int,
+        title: str,
+        status: str,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO tasks (tenant_id, server_id, user_id, title, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (tenant_id, int(server_id), int(user_id), title, status, created_at),
+        )
+        return int(cur.lastrowid or 0)
