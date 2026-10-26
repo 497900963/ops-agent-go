@@ -4,17 +4,25 @@
 
 ## 一键安装（macOS / Linux / WSL / Windows）
 
+当前部署在 Oracle 服务器：
+
+- 页面：`https://wworacle.ccwu.cc:8443/ops-agent/`
+- API 文档：`https://wworacle.ccwu.cc:8443/opsapi/docs`
+
 macOS / Linux / WSL：
 
 ```bash
-curl -fsSL https://github.com/497900963/ops-agent/releases/latest/download/install.sh | bash
+curl -fsSL https://wworacle.ccwu.cc:8443/ops-agent/install.sh | bash
 ```
 
 Windows PowerShell：
 
 ```powershell
-irm https://github.com/497900963/ops-agent/releases/latest/download/install.ps1 | iex
+irm https://wworacle.ccwu.cc:8443/ops-agent/install.ps1 | iex
 ```
+
+> 443 端口已被服务器上的 Xray 占用，所以 ops-agent 走 8443；80 端口的
+> `/ops-agent/` 会自动 301 到 8443。GitHub Release 地址只有在仓库公开时才可匿名下载。
 
 安装器会：缺 `uv` 就装 `uv` → `uv tool install` 最新 wheel → `init-db` →
 创建 `admin` 用户。密码默认在终端交互输入两次；也可以提前用
@@ -107,6 +115,9 @@ ops-agent serve                 # 默认 127.0.0.1:8000
 ```
 
 ## 服务器部署（SQLite + systemd，一条命令）
+
+Oracle 实机部署、8443 Nginx 反代和静态安装包位置见
+[deploy/oracle/README.md](deploy/oracle/README.md)。
 
 ```bash
 uv build

@@ -17,8 +17,8 @@ printf 'pw\n' | .venv/bin/ops-agent create-user --username admin --tenant-id 1 -
 .venv/bin/ops-agent serve --reload
 
 # 用户级一键安装（macOS/Linux/WSL/Windows；uv tool，不注册服务）
-curl -fsSL https://github.com/497900963/ops-agent/releases/latest/download/install.sh | bash
-# Windows PowerShell: irm .../install.ps1 | iex
+curl -fsSL https://wworacle.ccwu.cc:8443/ops-agent/install.sh | bash
+# Windows PowerShell: irm https://wworacle.ccwu.cc:8443/ops-agent/install.ps1 | iex
 
 # 服务器一条命令部署（systemd + SQLite；默认 0.0.0.0:8000 HTTP）
 sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
