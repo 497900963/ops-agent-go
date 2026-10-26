@@ -81,8 +81,10 @@ CREATE TABLE IF NOT EXISTS audit_logs(
     created_at TEXT
 );
 
--- 模型配置（每租户一套：一个租户绑定一个模型；api_key 只以 age 密文进库）
+-- 模型配置（**历史遗留，保留不动**：每租户一套，一个租户绑定一个模型）
 -- tenant_id 是主键，1:1 由主键保证；protocol 值域由 CHECK 兜住。
+-- 已被下面的 ``model_configs`` 取代，但**这张表不删**：DROP TABLE 对已部署的库不可逆，
+-- 清表得单独一张卡确认没有数据再做；运行时也没有任何读写方了（只有历史 tests 直接 INSERT）。
 CREATE TABLE IF NOT EXISTS tenant_models(
     tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
     protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
@@ -94,6 +96,29 @@ CREATE TABLE IF NOT EXISTS tenant_models(
     updated_at TEXT,
     updated_by INTEGER
 );
+
+-- 模型配置（全局可配多个，同一时刻只有 enabled = 1 的那条生效；api_key 只以 age 密文进库）
+-- **不按租户划分**：单机版与服务器版都是「一套系统一个模型池」，所以没有 tenant_id。
+-- protocol 值域由 CHECK 兜住；「最多一条生效」由下面的部分唯一索引在库级兜住。
+-- 实际建表在 ops_agent/store/sqlite.py 的 SCHEMA_SQL，这里只是参考。
+CREATE TABLE IF NOT EXISTS model_configs(
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    api_key_blob BLOB NOT NULL,
+    max_tokens INTEGER,
+    temperature REAL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    created_at TEXT,
+    updated_at TEXT,
+    updated_by INTEGER
+);
+
+-- 同一时刻最多一条启用：部分唯一索引（SQLite / Postgres 都支持）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_model_configs_enabled
+    ON model_configs(enabled) WHERE enabled = 1;
 
 -- 角色→服务器授权（用户 2026-10-26 定：服务器版按角色授权，不按人）
 -- admin 隐含全部服务器，**不写进这张表**（否则每加一台机器都要补一次授权）；

@@ -71,6 +71,12 @@ def init_db(path: str | Path | None = None) -> Path:
 #
 # 两段都幂等：列已存在就什么都不做，重复 ``init-db`` 不动数据。新列一律追加在表尾，
 # 保证迁移后的老库与新建库的列顺序逐字一致（tests/test_db.py 逐字断言列顺序）。
+#
+# 新增的表（卡 t_576eed46 的 ``model_configs`` + 部分唯一索引 ``ux_model_configs_enabled``）
+# 不需要迁移，只需要 DDL 幂等：``CREATE TABLE / CREATE UNIQUE INDEX IF NOT EXISTS``
+# 对已存在的对象是 no-op，所以老库上重复 ``init-db`` 不报错也不重复建。
+# 老库里的 ``tenant_models``（按租户 1:1 的旧模型配置表）**保留原样不删也不回填**——
+# DROP TABLE 对已部署的库不可逆，清表得单独一张卡确认没有数据再做。
 
 
 def connect_readonly(path: str | Path | None = None):

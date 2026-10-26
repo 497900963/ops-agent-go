@@ -27,6 +27,7 @@ from .base import (
     Cursor,
     DataError,
     Dialect,
+    ModelConfigRepository,
     Params,
     SQLITE_DIALECT,
     Store,
@@ -87,10 +88,12 @@ CREATE TABLE IF NOT EXISTS audit_logs(
     user_id INTEGER, server_id INTEGER,
     command TEXT, result TEXT, created_at TEXT);
 
--- 模型配置（每租户一套：一个租户绑定一个模型，用户 2026-10-26 定）
+-- 模型配置（**历史遗留，保留不动**：每租户一套，一个租户绑定一个模型，用户 2026-10-26 定）
 -- tenant_id 是主键，1:1 由主键本身保证；protocol 只有两种，CHECK 在库级兜住值域。
 -- api_key_blob 是 age 密文（ops_agent.crypto），库里没有明文密钥；
 -- updated_by 不做外键——更新人账号被删后配置还得能读。
+-- 已被下面的 ``model_configs`` 取代，但**这张表不删**：DROP TABLE 对已部署的库不可逆，
+-- 清表得单独一张卡确认没有数据再做；运行时也没有任何读写方了（只有历史 tests 直接 INSERT）。
 CREATE TABLE IF NOT EXISTS tenant_models(
     tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
     protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
@@ -99,10 +102,37 @@ CREATE TABLE IF NOT EXISTS tenant_models(
     max_tokens INTEGER, temperature REAL,
     updated_at TEXT, updated_by INTEGER);
 
+-- 模型配置（全局可配多个，同一时刻只有 enabled = 1 的那条生效；用户 2026-10-26 定）
+-- **不按租户划分**：单机版与服务器版都是「一套系统一个模型池」，所以这张表没有
+-- tenant_id（也没有 RLS），启用状态对所有租户可见。
+-- protocol 只有两种，CHECK 在库级兜住值域；api_key_blob 是 age 密文
+-- （ops_agent.crypto），库里没有明文密钥；updated_by 不做外键——更新人账号被删后
+-- 配置还得能读。
+-- 「同一时刻最多一条生效」由下面的**部分唯一索引**在库级兜住：部分索引只收录
+-- enabled = 1 的行，所以最多只能插进一条——并发启用两条时后到的那条会撞索引，
+-- 事务回滚，不会出现两条 enabled = 1（应用层的让位 UPDATE 只是让常见路径更顺）。
+CREATE TABLE IF NOT EXISTS model_configs(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+    protocol TEXT NOT NULL CHECK (protocol IN ('anthropic', 'openai')),
+    base_url TEXT NOT NULL, model TEXT NOT NULL,
+    api_key_blob BLOB NOT NULL,
+    max_tokens INTEGER, temperature REAL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    created_at TEXT, updated_at TEXT, updated_by INTEGER);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_model_configs_enabled
+    ON model_configs(enabled) WHERE enabled = 1;
+
+-- 这张表取代了早先的 ``tenant_models``（按租户 1:1 一套配置）：产品形态改成
+-- 「一套系统一个模型池、可配多个、启用哪个用哪个」，配置不再有租户归属。
+-- 老库里的 ``tenant_models`` **保留原样、不回填也不删**：它从来没有过运行时写入方
+-- （历史上只有 tests 直接 INSERT），所以不会有真实数据需要迁；而且新旧主键模型不同
+-- （tenant_id → name + enabled），回填得给每行编个名字、还得猜该启用哪条，
+-- 那是静默替客户换模型，比留着一张没人读的表危险。
+
 -- 租户隔离在应用层 WHERE（docs/垂直Agent数据库-SQLite模式.md），每条业务查询都带
 -- tenant_id，所以每张多租户表都要有租户索引，否则每个请求都是全表扫：
--- servers / tasks 按租户过滤，tasks / credentials 再叠 server_id；
--- tenant_models 的 tenant_id 本身就是主键（每租户一套配置），主键自带索引，不再另建。
+-- servers / tasks 按租户过滤，tasks / credentials 再叠 server_id。
+-- model_configs 不是多租户表（没有 tenant_id），不需要租户索引。
 -- 索引定义与 schema.sql 参考文件保持一份口径（tests/test_db.py 有漂移检查）。
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
@@ -338,6 +368,10 @@ class SqliteStore(Store):
     def tasks(self) -> TaskRepository:
         return SqliteTaskRepository()
 
+    @property
+    def model_configs(self) -> ModelConfigRepository:
+        return SqliteModelConfigRepository()
+
 
 # ------------------------------------------------------------------------ 仓储
 
@@ -530,3 +564,166 @@ class SqliteTaskRepository(TaskRepository):
             ),
         )
         return int(cur.lastrowid or 0)
+
+
+class SqliteModelConfigRepository(ModelConfigRepository):
+    """模型池仓储（SQLite）：全局一份模型池，``model_configs`` 没有 tenant_id。
+
+    所有查询都不带 ``tenant_id``——这张表是系统级配置（单机版与服务器版同口径），
+    按租户过滤反而会让不同租户各看一份，违背「一套系统一个模型池」的设计。
+    """
+
+    #: 元信息查询的列。**带 ``api_key_blob`` 是刻意的**：``api_key_set`` 与
+    #: ``api_key_fingerprint`` 只能从密文算出来，而密文在内存里只活到序列化那一刻
+    #: ——:func:`ops_agent.model_config.to_meta` 按白名单出参，这个字段出不去。
+    _META_COLUMNS = (
+        "id",
+        "name",
+        "protocol",
+        "base_url",
+        "model",
+        "max_tokens",
+        "temperature",
+        "enabled",
+        "created_at",
+        "updated_at",
+        "updated_by",
+        "api_key_blob",
+    )
+
+    def _meta_select(self) -> str:
+        return "SELECT " + ", ".join(self._META_COLUMNS) + " FROM model_configs"
+
+    def list_model_configs(self, con: StoreConnection) -> list[dict[str, Any]]:
+        """全部配置（含密文）：启用中的排最前，其次按名字。"""
+        rows = con.execute(
+            self._meta_select() + " ORDER BY enabled DESC, name ASC, id ASC"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_model_config(self, con: StoreConnection, *, config_id: int) -> dict[str, Any] | None:
+        """按 id 取整行（**含密文**）：只有需要解密发请求的调用方才用。"""
+        row = con.execute(
+            "SELECT id, name, protocol, base_url, model, api_key_blob, max_tokens, temperature, "
+            "enabled, created_at, updated_at, updated_by "
+            "FROM model_configs WHERE id = ?",
+            (int(config_id),),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def find_by_name(self, con: StoreConnection, *, name: str) -> int | None:
+        row = con.execute(
+            "SELECT id FROM model_configs WHERE name = ?", (name,)
+        ).fetchone()
+        return int(row[0]) if row is not None else None
+
+    def insert_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        api_key_blob: bytes,
+        max_tokens: int | None,
+        temperature: float | None,
+        enabled: bool,
+        created_at: str,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> int:
+        """新增一条配置，返回新行 id。
+
+        ``name`` 撞表级 UNIQUE、``enabled`` 撞部分唯一索引时都抛
+        :class:`ConstraintViolation`（对外 409）——名字冲突的语义判定在
+        :meth:`ModelConfigRepository.create_model_config` 里做，这里只负责执行。
+        """
+        cur = con.execute(
+            "INSERT INTO model_configs "
+            "(name, protocol, base_url, model, api_key_blob, max_tokens, temperature, "
+            "enabled, created_at, updated_at, updated_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                name,
+                protocol,
+                base_url,
+                model,
+                bytes(api_key_blob),
+                max_tokens,
+                temperature,
+                1 if enabled else 0,
+                created_at,
+                updated_at,
+                updated_by,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update_fields(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        api_key_blob: bytes,
+        max_tokens: int | None,
+        temperature: float | None,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> bool:
+        """改参数与密钥密文；``enabled`` 不在 SET 里——启用状态只有 activate/deactivate 能改。"""
+        cur = con.execute(
+            "UPDATE model_configs SET name = ?, protocol = ?, base_url = ?, model = ?, "
+            "api_key_blob = ?, max_tokens = ?, temperature = ?, updated_at = ?, updated_by = ? "
+            "WHERE id = ?",
+            (
+                name,
+                protocol,
+                base_url,
+                model,
+                bytes(api_key_blob),
+                max_tokens,
+                temperature,
+                updated_at,
+                updated_by,
+                int(config_id),
+            ),
+        )
+        return cur.rowcount > 0
+
+    def deactivate_all(
+        self, con: StoreConnection, *, except_id: int, updated_at: str, updated_by: int | None
+    ) -> None:
+        """让位：把当前生效那条（如果不在 ``except_id`` 里）置 0。"""
+        con.execute(
+            "UPDATE model_configs SET enabled = 0, updated_at = ?, updated_by = ? "
+            "WHERE enabled = 1 AND id != ?",
+            (updated_at, updated_by, int(except_id)),
+        )
+
+    def set_enabled(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        enabled: bool,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> bool:
+        cur = con.execute(
+            "UPDATE model_configs SET enabled = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+            (1 if enabled else 0, updated_at, updated_by, int(config_id)),
+        )
+        return cur.rowcount > 0
+
+    def delete_model_config(self, con: StoreConnection, *, config_id: int) -> bool:
+        cur = con.execute("DELETE FROM model_configs WHERE id = ?", (int(config_id),))
+        return cur.rowcount > 0
+
+    def active_id(self, con: StoreConnection) -> int | None:
+        row = con.execute("SELECT id FROM model_configs WHERE enabled = 1").fetchone()
+        return int(row[0]) if row is not None else None

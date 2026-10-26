@@ -10,7 +10,8 @@
 - 方言差异的唯一集中地 :class:`Dialect`——占位符（``?`` vs ``%s``）、事务与 Savepoint 语法、
   时间列类型（``TEXT`` vs ``TIMESTAMPTZ``）、``CHECK`` 与 ``RETURNING`` 的可用性；
 - 接口：:class:`StoreConnection`（连接 + 语义事务方法）、:class:`Store`（一种后端）、
-  :class:`AuditLogRepository` / :class:`TaskRepository`（仓储，只暴露语义方法）；
+  :class:`AuditLogRepository` / :class:`TaskRepository` / :class:`ModelConfigRepository`
+  （仓储，只暴露语义方法）；
 - 连接工厂：``OPS_AGENT_DB_URL`` 选后端（``sqlite:///path`` / ``postgresql://...``），
   未设置回落 ``OPS_AGENT_DB``（原有口径，见 :func:`ops_agent.config.db_path`）。
 
@@ -21,6 +22,7 @@ SQLite 实现在 :mod:`ops_agent.store.sqlite`。``postgresql://`` 本卡**尚�
 
 from __future__ import annotations
 
+import enum
 import os
 import sqlite3
 from abc import ABC, abstractmethod
@@ -63,6 +65,16 @@ class ConstraintViolation(DataError, sqlite3.IntegrityError):
     """唯一 / 外键 / CHECK / NOT NULL 约束冲突。
 
     文案与 sqlite3 原文逐字一致（:func:`ops_agent.api.*` 的 409 detail 依赖它）。
+    """
+
+
+class DuplicateName(ConstraintViolation):
+    """``name`` 唯一约束冲突：模型配置重复登记（对外 409）。
+
+    单独一个类型而不是复用 :class:`ConstraintViolation`：名字重复是调用方能自己修
+    的输入问题，而 ``enabled`` 的部分唯一索引冲突是并发竞争——两者都是 409，
+    但接口层的文案与「要不要提示重试」不一样，得让调用方能区分出来。
+    仍是 :class:`ConstraintViolation` 的子类，只 catch 基类的调用方一行都不用改。
     """
 
 
@@ -168,11 +180,16 @@ class Row(Protocol):
 
 @runtime_checkable
 class Cursor(Protocol):
-    """游标：仓储方法只用到这三个。"""
+    """游标：仓储方法只用到这几个。"""
 
     @property
     def lastrowid(self) -> int | None:
         """刚插入的自增 id（非 INSERT 查询为 None）。"""
+        ...
+
+    @property
+    def rowcount(self) -> int:
+        """上一条 DML 影响的行数（UPDATE / DELETE 用「有没有真的改到」判定 404）。"""
         ...
 
     def fetchone(self) -> Row | None: ...
@@ -376,6 +393,266 @@ class TaskRepository(ABC):
         """
 
 
+class ActivationResult(enum.Enum):
+    """:meth:`ModelConfigRepository.activate_model_config` 的返回值。
+
+    「同一时刻最多一条生效」是库级不变量（部分唯一索引），启用动作本身只可能两种结局：
+    生效，或目标根本不存在。并发竞争导致的 :class:`ConstraintViolation` 直接抛出去，
+    调用方应当重试，**不折进枚举**——折进来会被当成「启用失败」而悄悄丢掉。
+    """
+
+    ACTIVATED = "activated"  # 本条已生效（同事务里的让位 UPDATE 一并完成）
+    NOT_FOUND = "not_found"  # 这条配置不存在（对外 404）
+
+
+class ModelConfigRepository(ABC):
+    """模型池仓储（``model_configs``）：全局一份，**不按租户划分**。
+
+    这张表是系统级配置，表里没有 ``tenant_id``，因此这里也没有租户过滤——
+    单机版与服务器版都是「一套系统一个模型池」。
+
+    方法分两层，边界就是「有没有 SQL」：
+
+    - **语义方法**（业务层只调这些）：:meth:`list_model_configs` /
+      :meth:`get_model_config` / :meth:`get_enabled_model_config` /
+      :meth:`create_model_config` / :meth:`update_model_config` /
+      :meth:`activate_model_config` / :meth:`deactivate_model_config` /
+      :meth:`delete_model_config`。它们只做组合，不写 SQL，所以两条后端共用一份实现；
+    - **SQL 原语**（两条后端各自实现）：:meth:`find_by_name` /
+      :meth:`insert_model_config` / :meth:`update_fields` /
+      :meth:`deactivate_all` / :meth:`set_enabled` / :meth:`active_id`。
+
+    「同一时刻最多一条 ``enabled=1``」不是靠应用层逻辑保证的，而是靠库级
+    **部分唯一索引**（``ux_model_configs_enabled``）兜住：:meth:`activate_model_config`
+    的两条 UPDATE 在同一个事务里跑，事务内的自相让位（先全部置 0）保证索引里永远
+    只有一条候选行；并发请求里最多只有一条能提交成「生效」，撞索引时抛
+    :class:`ConstraintViolation`，调用方应当重试。
+    """
+
+    # ---- 语义方法：只组合，不写 SQL（两条后端共用一份实现）----
+
+    def get_enabled_model_config(self, con: StoreConnection) -> dict[str, Any] | None:
+        """当前生效那条的整行（**含密文**）；没有生效任何配置时返回 None（合法状态）。"""
+        active = self.active_id(con)
+        if active is None:
+            return None
+        return self.get_model_config(con, config_id=active)
+
+    def create_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        api_key_blob: bytes,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        enabled: bool = False,
+        created_at: str,
+        updated_at: str,
+        updated_by: int | None = None,
+    ) -> int:
+        """新增一条配置，返回新行 id。名字重复抛 :class:`DuplicateName`。
+
+        预检查把常见的「刚填重了」变成可识别的 :class:`DuplicateName`；并发下两个同名
+        请求只有一个能 INSERT，另一个拿到的是普通 :class:`ConstraintViolation`（仍是
+        409，只是没有语义类型）——它发生在预检查之后，无法在不破坏事务的前提下复查
+        （Postgres 的失败语句会把整个事务废掉）。
+        """
+        if self.find_by_name(con, name=name) is not None:
+            raise DuplicateName(f"UNIQUE constraint failed: model_configs.name")
+        return self.insert_model_config(
+            con,
+            name=name,
+            protocol=protocol,
+            base_url=base_url,
+            model=model,
+            api_key_blob=api_key_blob,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            enabled=enabled,
+            created_at=created_at,
+            updated_at=updated_at,
+            updated_by=updated_by,
+        )
+
+    def update_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        updated_at: str,
+        updated_by: int | None = None,
+        api_key_blob: bytes | None = None,
+    ) -> bool:
+        """改参数与（可选的）密钥密文，返回是否真的改了一行（False = id 不存在）。
+
+        ``api_key_blob`` 为 None 表示**保留原密文**：轮换参数不该顺手换密钥，
+        指纹也就不会变（管理员能确认「我没动过密钥」）。原密文也是空时返回 False，
+        不拿一个空 blob 去覆盖。
+
+        **没有 ``enabled`` 参数**——启用状态只有 :meth:`activate_model_config` /
+        :meth:`deactivate_model_config` 能改，这是刻意的（业务层想改也改不到）。
+        """
+        if api_key_blob is None:
+            existing = self.get_model_config(con, config_id=config_id)
+            if existing is None:
+                return False
+            api_key_blob = bytes(existing.get("api_key_blob") or b"")
+            if not api_key_blob:
+                return False
+        return self.update_fields(
+            con,
+            config_id=config_id,
+            name=name,
+            protocol=protocol,
+            base_url=base_url,
+            model=model,
+            api_key_blob=api_key_blob,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            updated_at=updated_at,
+            updated_by=updated_by,
+        )
+
+    def activate_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        updated_at: str,
+        updated_by: int | None = None,
+    ) -> ActivationResult:
+        """启用这条配置：**同一个事务里**先让位（所有其它行置 0）再置本条为 1。
+
+        两条 UPDATE 必须在同一个事务里——分两次提交会出现「两条同时生效」或
+        「一条都没生效」的空档，页面与引擎在那个空档里读到的是不一致的状态。
+        事务里先查一次存在性、UPDATE 再看 rowcount，两次都兜「并发下被删了」。
+        """
+        if self.get_model_config(con, config_id=config_id) is None:
+            return ActivationResult.NOT_FOUND
+        with con.transaction():
+            self.deactivate_all(
+                con, except_id=config_id, updated_at=updated_at, updated_by=updated_by
+            )
+            if not self.set_enabled(
+                con, config_id=config_id, enabled=True, updated_at=updated_at, updated_by=updated_by
+            ):
+                return ActivationResult.NOT_FOUND
+        return ActivationResult.ACTIVATED
+
+    def deactivate_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        updated_at: str,
+        updated_by: int | None = None,
+    ) -> bool:
+        """取消启用（允许），返回是否真的改了一行（False = id 不存在）。
+
+        之后就是「没有生效任何模型」的合法状态，调用方（页面、引擎）都得能处理空。
+        """
+        return self.set_enabled(
+            con, config_id=config_id, enabled=False, updated_at=updated_at, updated_by=updated_by
+        )
+
+    # ---- SQL 原语（两条后端各自实现）----
+
+    @abstractmethod
+    def list_model_configs(self, con: StoreConnection) -> list[dict[str, Any]]:
+        """全部配置行（**含密文**），启用中的排最前。
+
+        密文带出来是为了让 ``api_key_set`` / ``api_key_fingerprint`` 能算——它们只能
+        从密文算。序列化时由业务层按白名单出参，这个字段出不去。
+        """
+
+    @abstractmethod
+    def get_model_config(self, con: StoreConnection, *, config_id: int) -> dict[str, Any] | None:
+        """按 id 取一行（**含密文**）。不存在返回 None，不区分原因。"""
+
+    @abstractmethod
+    def find_by_name(self, con: StoreConnection, *, name: str) -> int | None:
+        """按名字找 id（名字唯一）：新建的 409 判定用。"""
+
+    @abstractmethod
+    def insert_model_config(
+        self,
+        con: StoreConnection,
+        *,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        api_key_blob: bytes,
+        max_tokens: int | None,
+        temperature: float | None,
+        enabled: bool,
+        created_at: str,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> int:
+        """真正执行 INSERT。``name`` 撞表级 UNIQUE、``enabled`` 撞部分唯一索引时抛
+        :class:`ConstraintViolation`（对外 409）。语义层入口请用
+        :meth:`create_model_config`（它把名字冲突认成 :class:`DuplicateName`）。"""
+
+    @abstractmethod
+    def update_fields(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        name: str,
+        protocol: str,
+        base_url: str,
+        model: str,
+        api_key_blob: bytes,
+        max_tokens: int | None,
+        temperature: float | None,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> bool:
+        """真正执行 UPDATE：改参数与密钥密文，``enabled`` 不在 SET 里。"""
+
+    @abstractmethod
+    def deactivate_all(
+        self, con: StoreConnection, *, except_id: int, updated_at: str, updated_by: int | None
+    ) -> None:
+        """把除 ``except_id`` 之外的所有行置 ``enabled=0``（启用前的让位步骤）。
+
+        ``WHERE enabled = 1`` 保证只碰当前生效的那一条，不会给已经停用的配置刷时间戳。
+        """
+
+    @abstractmethod
+    def set_enabled(
+        self,
+        con: StoreConnection,
+        *,
+        config_id: int,
+        enabled: bool,
+        updated_at: str,
+        updated_by: int | None,
+    ) -> bool:
+        """设置一条配置的启用状态。返回是否真的改了一行（False = id 不存在）。"""
+
+    @abstractmethod
+    def delete_model_config(self, con: StoreConnection, *, config_id: int) -> bool:
+        """删除一条配置。返回是否真的删了一行。删掉的如果是生效中那条，不挑替补。"""
+
+    @abstractmethod
+    def active_id(self, con: StoreConnection) -> int | None:
+        """当前生效中那条的 id；没有生效任何模型时返回 None（合法状态）。"""
+
+
+# ----
 # ------------------------------------------------------------------------ 后端接口
 
 
@@ -415,6 +692,10 @@ class Store(ABC):
     @property
     @abstractmethod
     def tasks(self) -> TaskRepository: ...
+
+    @property
+    @abstractmethod
+    def model_configs(self) -> ModelConfigRepository: ...
 
 
 # ---------------------------------------------------------------------- 连接工厂
