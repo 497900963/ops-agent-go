@@ -510,15 +510,23 @@ class SqliteTaskRepository(TaskRepository):
         con: StoreConnection,
         *,
         tenant_id: int,
-        server_id: int,
+        server_id: int | None,
         user_id: int,
         title: str,
         status: str,
         created_at: str,
     ) -> int:
+        """建一条任务。``server_id`` 为 ``None`` = 客户级排查（任务不绑起始机器）。"""
         cur = con.execute(
             "INSERT INTO tasks (tenant_id, server_id, user_id, title, status, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (tenant_id, int(server_id), int(user_id), title, status, created_at),
+            (
+                tenant_id,
+                int(server_id) if server_id is not None else None,
+                int(user_id),
+                title,
+                status,
+                created_at,
+            ),
         )
         return int(cur.lastrowid or 0)

@@ -39,13 +39,19 @@ credentials(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
             encrypted_blob BLOB, created_at TEXT);
 
 -- 任务（一次排查 = 一条 task）
+-- server_id = **起始机器**（客户发起排查时选的那台，可为 NULL = 客户级排查：一个租户 = 一个客户，
+-- 客户名下有多台机器，由 agent 自己决定去哪台查）。每条步骤实际跑在哪台机器上，看 task_steps.server_id。
 tasks(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
       server_id INTEGER REFERENCES servers(id), user_id INTEGER REFERENCES users(id),
       title TEXT, status TEXT, created_at TEXT, finished_at TEXT);
 
 -- 执行步骤（前端时间线的数据源）
+-- server_id = 这条步骤**实际**在哪台机器上跑的（看板卡 t_3e93b993：一次任务可以跨多台机器）。
+-- NULL = 客户级 / 未绑定具体机器（机器清单、知识库检索、排查计划与报告），历史步骤迁移后也是 NULL。
+-- 追加在列尾：ALTER TABLE ADD COLUMN 只加到末尾，老库迁移后的列顺序与新库逐字一致。
 task_steps(id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES tasks(id),
-           seq INTEGER, action TEXT, command TEXT, output TEXT, created_at TEXT);
+           seq INTEGER, action TEXT, command TEXT, output TEXT, created_at TEXT,
+           server_id INTEGER REFERENCES servers(id));
 
 -- 审计日志（append-only，只插不改；差异化卖点的落地）
 audit_logs(id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
@@ -112,6 +118,41 @@ CREATE UNIQUE INDEX ux_model_configs_enabled ON model_configs(enabled) WHERE ena
   视同管理员；不能把它们默默降成 member 把运维锁在门外）。迁移之后新建的号仍是 `member`，
   重复 `init-db` 不会把 member 又升回去。
 - **最后一个 admin 不能降级或删除**：管理员清零后系统就没有账号能改配置了，接口层直接 409。
+
+## 跨机器排查（task_steps.server_id，2026-10-26 用户确认，看板卡 t_3e93b993）
+
+一个租户 = 一个客户，客户名下有**多台服务器**（nginx 那台 + 后端那台 + 数据库那台）。排查要能
+把这些机器串起来，所以「机器」从任务级下沉到步骤级：
+
+- **任务绑定起始机器**：`tasks.server_id` 语义改为「客户发起排查时选的那台」，**可为 NULL** =
+  客户级排查（不绑机器，由 agent 用 `list_servers()` 自己决定去哪台查）。
+- **步骤绑定实际机器**：`task_steps.server_id` 记这条步骤**实际**在哪台机器上跑的。机器清单、
+  知识库检索、排查计划与报告不属于任何一台机器，一律 NULL。时间线按这一列分组显示，
+  每条步骤都能看到「服务器名 + host」。
+- **工具全部带机器**：`run_readonly(server_id, cmd)`、`read_file(server_id, path, n)`、
+  `propose_fix(server_id, cmd)`；`server_id` 为空时用任务绑定的起始机器，两者都没有就提示先调
+  `list_servers()`——不猜一台去跑（跨机器排查里猜错机器比不查更糟）。
+- **越界即拒**：工具层按 `servers.tenant_id` 校验 `server_id`，跨租户（或超出角色授权范围）一律
+  当「不存在」处理，只回 id、不回机器名 / host / 属于谁，与接口层同一个 404 口径。
+- **审批卡写清目标机器**：审批卡 / 审批结果 / 处置三步都记目标机器，正文带
+  「目标机器：名字（host）」——客户要知道批准的是哪台机器上的哪条命令。
+- **审计记实际执行的机器**：`audit_logs.server_id` 写真实执行的机器 id（不是任务的起始机器）。
+- **报告证据指回来源**：报告末尾的证据段按「机器 + 命令 + 输出片段」逐条列出；同名命令在多台
+  机器都跑过时，报告指标只取第一次出现的那台，所以证据段要提醒逐台结果以它为准。
+
+### 老库升级（init-db 幂等迁移）
+
+`CREATE TABLE IF NOT EXISTS` 不会给已有表补列，`ops-agent init-db` 里有一卡一段的迁移：
+
+- `users.role`（看板卡 t_2dec723c）：补列并把**已存在的账号全部置为 `admin`**；
+- `task_steps.server_id`（看板卡 t_3e93b993）：`ALTER TABLE ADD COLUMN` 补列，**只补列不回填**——
+  老步骤的执行机器无从考证，一律留 NULL（= 客户级 / 未指定），历史时间线照旧可读，
+  不编造一个「都在起始机器上跑的」假事实。历史时间线读机器时按动作类型兜底：检查 / 处置 /
+  审批卡 / 审批结果这几类一定在机器上跑，机器取任务绑定的起始机器；计划 / 报告 / 知识库查询
+  归到「客户级」那一组。
+
+两段都幂等：列已存在就什么都不做，重复 `init-db` 不动数据。新列一律**追加在表尾**，
+保证迁移后的老库与新建库的列顺序逐字一致（`tests/test_db.py` 逐字断言列顺序）。
 
 ## 模型配置（model_configs，2026-10-26 用户确认）
 

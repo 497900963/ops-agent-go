@@ -1,15 +1,19 @@
-"""排查引擎工具层：5 个工具 + 危险命令闸门 + 输出截断 + 时间线落库。
+"""排查引擎工具层：6 个工具 + 危险命令闸门 + 输出截断 + 时间线落库。
 
 依据：
 - docs/垂直Agent开发方案.md §排查引擎「工具集（就这几个，别膨胀）」：
   ``run_readonly`` / ``read_file`` / ``kb_search`` / ``propose_fix`` / ``finish``。
+- 看板卡 t_3e93b993：一个租户 = 一个客户 = **多台服务器**，工具全部带 ``server_id``
+  （`run_readonly` / `read_file` / `propose_fix`），并新增 ``list_servers()`` 让模型
+  先看清有哪些机器、哪些没凭证，再决定去哪台查。
 - §排查引擎「四条硬约束」：
   2. 上下文成本 —— 工具层统一截断输出（头 50 行 + 尾 200 行 + 总行数），细节按需定向取；
   3. 可测性 —— 工具是纯函数式的，参数显式、结果可断言；
   「边界」—— LLM 只能建议，``DANGEROUS_RULES`` 是硬闸门，模型无权跳过审批。
 
 硬边界（本模块的职责与不做什么）：
-1. **工具集严格 5 个**：``TOOLS`` 就是这个清单，多一个就说明有人在膨胀工具集。
+1. **工具集就是 ``TOOLS`` 这几个**：多一个就说明有人在膨胀工具集（看板卡 t_3e93b993
+   从 5 个加到 6 个，加的是 ``list_servers``——跨机器排查没有它，模型连有哪些机器都不知道）。
 2. **危险命令没有第二条执行路径**：``run_readonly`` / ``read_file`` 命中
    :data:`ops_agent.diagnose.DANGEROUS_RULES` 一律不执行，返回 ``requires_approval=True``
    让编排层转 ``propose_fix``；真正的执行只可能发生在 :meth:`Toolkit.propose_fix` 里
@@ -19,7 +23,9 @@
 4. **每一步都落库**：工具调用 + 结果摘要各成一条 ``task_steps``（seq 在 SQL 里取 MAX+1，
    包在 ``BEGIN IMMEDIATE`` 里，保证时间线严格递增、可回放）。
 5. **租户隔离**：``server_id`` 用 ``servers`` 表按 ``tenant_id`` 校验，跨租户一律当不存在
-   （不泄露存在性）；所有写库都带 ``tenant_id`` 条件。
+   （不泄露存在性；与接口层同一个 404 口径）；所有写库都带 ``tenant_id`` 条件。
+   工具签名里 ``server_id`` 一律在第一位，``None`` = 用任务绑定的起始机器
+   （看板卡 t_3e93b993：一次任务可以跨多台机器，步骤各自记实际机器）。
 6. **审计 append-only**：真实执行过的命令走 :func:`ops_agent.audit.record`（唯一写入口，
    本模块对 ``audit_logs`` 没有任何改/删语句）。审计写失败不阻断排查（SAVEPOINT 兜住）。
 7. **凭证明文不外泄**：凭证只从 ``credentials`` 取（age 密文 blob），本模块不解析、不打印；
@@ -36,12 +42,13 @@ import shlex
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
-from .. import audit, db, diagnose, servers, ssh
+from .. import audit, credentials, db, diagnose, metrics, servers, ssh
+from .report import attach_evidence as attach_report_evidence
 from ..diagnose import (
     APPROVAL_DECISIONS,
     APPROVAL_DECISION_LABELS,
@@ -85,18 +92,24 @@ __all__ = [
     "insert_step",
     "set_status",
     "record_audit",
+    "list_server_catalog",
+    "load_steps_with_server",
     "build_report_text",
+    "attach_report_evidence",
     "pending_approvals",
     "task_status",
 ]
 
-#: 工具清单（严格 5 个，顺序即文档表格里的顺序）。下一张卡接 LLM 时直接从这里生成 tool schema。
+#: 工具清单（顺序即 docs/垂直Agent开发方案.md §排查引擎 表格顺序，新增工具追加在末尾，
+#: 好让「加了一个工具」的 diff 一眼看得出来）。下一张卡接 LLM 时直接从这里生成 tool schema。
 TOOLS: tuple[tuple[str, str, str], ...] = (
     ("run_readonly", "server_id, cmd", "执行一条只读命令（命中危险规则一律不执行，转审批）"),
     ("read_file", "server_id, path, n", "读文件尾巴（等价 tail -n，同样过危险规则闸门）"),
     ("kb_search", "q", "查知识库：运维 SOP / 脚本库 / 脱敏案例（按租户隔离）"),
     ("propose_fix", "server_id, cmd", "提议动手：必挂审批卡，未批准不执行"),
     ("finish", "report", "收尾：把排查报告落成一条 report 步骤"),
+    # 看板卡 t_3e93b993：先看清有哪些机器再决定去哪台查（无参数；只回本租户）
+    ("list_servers", "", "列出本租户的服务器：机器名/host/有无凭证/最近采集时间"),
 )
 
 # ------------------------------------------------------------------ 截断 / 常量
@@ -188,7 +201,7 @@ def _now_iso() -> str:
 
 
 def _steps_columns() -> tuple[str, ...]:
-    return ("id", "task_id", "seq", "action", "command", "output", "created_at")
+    return ("id", "task_id", "seq", "action", "command", "output", "created_at", "server_id")
 
 
 def insert_step(
@@ -199,20 +212,26 @@ def insert_step(
     command: str | None,
     output: str | None,
     created_at: str | None = None,
+    server_id: int | None = None,
 ) -> dict[str, Any]:
     """追加一条 ``task_steps``，返回落库后的整行（含自增的 ``seq``）。
 
     ``seq`` 在同一条 INSERT 里取 ``MAX(seq)+1``，并把取号 + 写入包在 ``BEGIN IMMEDIATE`` 里：
     同一个任务只会被一次引擎运行驱动，但取号和写入之间不能有其他写进去（seq 撞号会让
     时间线乱序、SSE 的 ``Last-Event-ID`` 续传漏推步骤）。
+
+    ``server_id`` 是这条步骤**实际**跑的机器（看板卡 t_3e93b993）：跨机器排查里同一任务
+    的步骤会分散在多台机器上，时间线按它分组。``None`` = 客户级/未绑定具体机器
+    （知识库检索、机器清单、排查报告），老步骤迁移后也是 ``NULL``。
     """
     own_txn = not con.in_transaction
     if own_txn:
         con.execute("BEGIN IMMEDIATE")
     try:
         cur = con.execute(
-            "INSERT INTO task_steps (task_id, seq, action, command, output, created_at) "
-            "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), ?, ?, ?, ?)",
+            "INSERT INTO task_steps (task_id, seq, action, command, output, created_at, server_id) "
+            "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), "
+            "?, ?, ?, ?, ?)",
             (
                 int(task_id),
                 int(task_id),
@@ -220,6 +239,7 @@ def insert_step(
                 command,
                 _cap_stored(output or ""),
                 created_at or _now_iso(),
+                int(server_id) if server_id is not None else None,
             ),
         )
         if own_txn:
@@ -229,13 +249,36 @@ def insert_step(
             con.execute("ROLLBACK")
         raise
     row = con.execute(
-        "SELECT id, task_id, seq, action, command, output, created_at "
+        "SELECT id, task_id, seq, action, command, output, created_at, server_id "
         "FROM task_steps WHERE id = ?",
         (int(cur.lastrowid or 0),),
     ).fetchone()
     if row is None:  # pragma: no cover - 插入后立刻读不到只可能是库被换掉
         raise RuntimeError("task_steps 写入后读取失败")
     return dict(row)
+
+
+def load_steps_with_server(con: sqlite3.Connection, task_id: int, *, tenant_id: int) -> list[dict[str, Any]]:
+    """按 seq 顺序取步骤，并带上机器名与 host（时间线按机器分组 / 报告证据用它）。
+
+    与 :func:`ops_agent.diagnose.load_steps` 同口径（同样的列、同样的 ``ORDER BY seq, id``），
+    只是多带 ``server_id`` 与 JOIN 出来的 ``server_name`` / ``server_host``。JOIN 带
+    ``tenant_id`` 条件：步骤上的机器 id 必须在本租户内才算数，别的机会的机器名不往外说
+    （跨租户信息一个字都不泄露，和 :meth:`EngineContext.resolve_server` 同口径）。
+    """
+    rows = con.execute(
+        """
+        SELECT s.id, s.task_id, s.seq, s.action, s.command, s.output, s.created_at,
+               s.server_id, sv.name AS server_name, sv.host AS server_host
+        FROM task_steps s
+        LEFT JOIN servers sv
+               ON sv.id = s.server_id AND sv.tenant_id = ?
+        WHERE s.task_id = ?
+        ORDER BY s.seq, s.id
+        """,
+        (int(tenant_id), int(task_id)),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def set_status(
@@ -337,7 +380,10 @@ ExecutorProvider = Callable[[Mapping[str, Any]], ExecutorLike]
 class EngineContext:
     """一次排查引擎运行的上下文。
 
-    - ``server_id``：任务自己的目标机器（工具签名里的 ``server_id`` 为 ``None`` 时用这个）；
+    - ``server_id``：任务绑定的**起始机器**（工具签名里的 ``server_id`` 为 ``None`` 时用这个；
+      客户级排查为 ``None``，模型先用 ``list_servers()`` 看清有哪些机器再点名）；
+    - ``allowed_server_ids``：角色授权范围（卡 t_2dec723c 的「角色 → 服务器」）；``None`` =
+      不过滤（admin 隐含全部 / 单机版 / 还没接角色层），非 None 时只放行列表内的机器；
     - ``executor_provider`` / ``kb_search_fn`` / ``gate``：三个可注入点，测试不碰真 SSH、
       不下载 embedding 模型、也不需要真的走 ``Command(resume=...)``。
     """
@@ -347,6 +393,7 @@ class EngineContext:
     description: str = ""
     user_id: int | None = None
     server_id: int | None = None
+    allowed_server_ids: list[int] | None = None
     db_path: str | Any | None = None
     allow_writes: bool | None = None
     timeout: float | None = None
@@ -363,14 +410,25 @@ class EngineContext:
         return db.connect_writable(self.db_path)
 
     def resolve_server(self, server_id: int | None, con: sqlite3.Connection) -> dict[str, Any] | None:
-        """解析目标机器：``None`` → 任务自己的 server_id；跨租户 / 不存在 → ``None``。
+        """解析目标机器：``None`` → 任务绑定的起始机器；跨租户 / 越权 / 不存在 → ``None``。
 
-        跨租户一律当「不存在」：不返回错误码、不透露别的租户有这台机器。
+        跨租户一律当「不存在」：不返回错误码、不透露别的租户有这台机器、也不透露它属于谁。
+        取不到机器的 id（非数字、0、负数）一律当没有——别让一个畸形参数炸出异常栈。
         """
         target = server_id if server_id is not None else self.server_id
         if target is None:
             return None
-        return servers.get_server(con, tenant_id=int(self.tenant_id), server_id=int(target))
+        try:
+            wanted = int(target)
+        except (TypeError, ValueError):
+            return None
+        server = servers.get_server(con, tenant_id=int(self.tenant_id), server_id=wanted)
+        if server is None:
+            return None
+        if self.allowed_server_ids is not None and int(server["id"]) not in set(self.allowed_server_ids):
+            # 角色授权范围外的机器：与跨租户同一个「不存在」口径（admin 传 None 表示隐含全部）
+            return None
+        return server
 
     def executor_for(self, server: Mapping[str, Any]) -> ExecutorLike:
         """按服务器取执行器：注入的工厂优先，否则本机走 LocalExecutor、其余走 SshExecutor。"""
@@ -417,6 +475,104 @@ def kb_search_default(query: str, *, tenant_id: int, db: str | Any | None = None
     from .. import kb
 
     return list(kb.search(query, tenant_id=int(tenant_id), db=db))
+
+
+# ------------------------------------------------------------------ 机器清单（发现）
+
+
+#: 没有凭证时的状态文案（给模型看的取舍信号：这台机器连不上，别往它上面送命令）
+CREDENTIAL_YES = "已配置"
+CREDENTIAL_NO = "未配置"
+#: 最近采集时间为空的占位（与接口层同一口径的「—」）
+NO_TIME = "—"
+
+
+def list_server_catalog(
+    con: sqlite3.Connection, *, tenant_id: int, allowed_server_ids: list[int] | None = None
+) -> list[dict[str, Any]]:
+    """本租户的服务器清单：``id / name / host / 有无凭证 / 最近采集时间``。
+
+    - **只回本租户**：``servers`` 表按 ``tenant_id`` 过滤；``allowed_server_ids`` 非 None 时
+      再按角色授权范围收窄（口径与 :meth:`EngineContext.resolve_server` 一致）；
+    - **凭证只报「有没有」**：:func:`ops_agent.credentials.has_credential` 只数一行记录，
+      不解密、不打印——明文凭证既不该进工具输出，也不该进时间线（``task_steps.output``
+      是客户和审计都能看的）；
+    - **最近采集时间**读指标快照（``ops_agent.metrics``，不进 db），模型据此判断手上的
+      指标数据新不新；快照文件读不到就当「没有」，不报错。
+    """
+    scope = None if allowed_server_ids is None else {int(item) for item in allowed_server_ids}
+    rows = con.execute(
+        "SELECT id, name, host FROM servers WHERE tenant_id = ? ORDER BY id",
+        (int(tenant_id),),
+    ).fetchall()
+    entries: list[dict[str, Any]] = []
+    for row in rows:
+        server_id = int(row["id"])
+        if scope is not None and server_id not in scope:
+            continue
+        try:
+            has_credential = credentials.has_credential(
+                con, tenant_id=int(tenant_id), server_id=server_id
+            )
+        except sqlite3.Error:
+            has_credential = False
+        entries.append(
+            {
+                "id": server_id,
+                "name": str(row["name"] or "").strip() or f"服务器#{server_id}",
+                "host": str(row["host"] or "").strip() or NO_TIME,
+                "has_credential": bool(has_credential),
+                "credential_status": CREDENTIAL_YES if has_credential else CREDENTIAL_NO,
+                "last_collected_at": _last_collected_at(server_id),
+            }
+        )
+    return entries
+
+
+def _last_collected_at(server_id: int) -> str | None:
+    """这台机器最近一次指标采集时间；快照不存在/没这台机器/时间戳非法 → ``None``。
+
+    快照文件读不出来不是错误（单机版可以不采集），返回 ``None`` 让清单显示「—」即可。
+    """
+    try:
+        sample = metrics.read_snapshot().get("samples", {}).get(str(server_id))
+    except (OSError, ValueError):  # pragma: no cover - read_snapshot 自己已兜底
+        sample = None
+    if not isinstance(sample, dict):
+        return None
+    return sample.get("collected_at") or None
+
+
+def _target_label(server: Mapping[str, Any]) -> tuple[str, str]:
+    """一台机器的展示名与 host（审批卡 / 报告都用它）。
+
+    名字缺失时退回「服务器#id」（客户至少还能对上机器编号），host 缺失时给「—」——
+    审批卡上宁可写「—」也不能少这一列，客户要知道批准的是哪台机器上的操作。
+    """
+    server_id = int(server["id"])
+    name = str(server.get("name") or "").strip() or f"服务器#{server_id}"
+    host = str(server.get("host") or "").strip() or "—"
+    return name, host
+
+
+def format_server_catalog(entries: Sequence[Mapping[str, Any]]) -> str:
+    """机器清单 → 落库文本（模型读的输出 + 时间线上的一条记录）。"""
+    if not entries:
+        return "[说明] 本租户还没有登记服务器（共 0 台），没有任何可以执行的机器；先在 /opsapi/servers 登记。"
+    lines = [f"本租户共有 {len(entries)} 台服务器（本租户内才可执行只读命令）："]
+    for entry in entries:
+        collected = str(entry.get("last_collected_at") or NO_TIME)
+        lines.append(
+            f"[{entry['id']}] {entry['name']}（{entry['host']}）　"
+            f"凭证：{entry.get('credential_status') or NO_TIME}　最近采集：{collected}"
+        )
+    missing = [entry for entry in entries if not entry.get("has_credential")]
+    if missing:
+        ids = "、".join(f"{entry['name']}（{entry['host']}）" for entry in missing)
+        lines.append(f"[说明] 以下机器没有配置凭证，连不上，不要对它们执行命令：{ids}（先让客户补录凭证）。")
+    else:
+        lines.append("[说明] 全部机器都有凭证，可以直接点名执行只读命令。")
+    return "\n".join(lines)
 
 
 class _NoteExecutor:
@@ -489,6 +645,23 @@ class Toolkit:
 
     # -- 内部：执行一条只读命令（带闸门） -----------------------------------
 
+    def _not_found_note(self, *, server_id: int | None, suffix: str) -> str:
+        """「取不到目标机器」的返回文案，分两种情况（看板卡 t_3e93b993）。
+
+        - **客户级排查**（任务没绑起始机器、调用方也没点名）→ 给一条可执行的指引：先调
+          ``list_servers()`` 看清有哪些机器、哪些有凭证，再用 ``server_id`` 点名。这里不猜
+          一台去跑——跨机器排查里猜错机器比不查更糟（客户会以为结论来自 nginx 那台）。
+        - **点名了但取不到**（跨租户 / 越角色范围 / 不存在 / 非数字）→ 只报 id，不透露那台
+          机器的名字、host、属于谁：跨租户一律按「不存在」处理，不泄露存在性。
+        """
+        target = server_id if server_id is not None else self.ctx.server_id
+        if target is None:
+            return (
+                f"没有可用的目标机器：本任务没有绑定起始机器，也没有点名具体机器，{suffix}。"
+                "先调 list_servers() 看清本租户有哪些机器、哪些配置了凭证，再用 server_id 点名执行。"
+            )
+        return f"服务器不存在或不属于本租户：id={target}；{suffix}"
+
     def _run_readonly_command(self, *, server_id: int | None, command: str, tool_name: str) -> ToolResult:
         """``run_readonly`` / ``read_file`` 共用：解析目标 → 危险规则闸门 → 执行 → 落库。
 
@@ -507,7 +680,7 @@ class Toolkit:
                     ok=False,
                     tool=tool_name,
                     command=command,
-                    note=f"服务器不存在或不属于本租户：id={server_id}；命令未执行",
+                    note=self._not_found_note(server_id=server_id, suffix="命令未执行"),
                 )
             dangerous, risk = classify_command(command)
             if dangerous:
@@ -524,6 +697,7 @@ class Toolkit:
                     action=STEP_CHECK,
                     command=command,
                     output=output,
+                    server_id=int(server["id"]),
                 )
                 return ToolResult(
                     ok=False,
@@ -557,6 +731,7 @@ class Toolkit:
                 action=STEP_CHECK,
                 command=command,
                 output=output,
+                server_id=int(server["id"]),
             )
             record_audit(
                 con,
@@ -707,23 +882,25 @@ class Toolkit:
                     ok=False,
                     tool="propose_fix",
                     command=command,
-                    note=f"服务器不存在或不属于本租户：id={server_id}；未提出处置",
+                    note=self._not_found_note(server_id=server_id, suffix="未提出处置"),
                 )
             approval, decision_step, fix_step = _approval_progress(con, task_id=self.ctx.task_id, command=command)
+            target_label, target_host = _target_label(server)
 
             payload: dict[str, Any] = {
                 "task_id": int(self.ctx.task_id),
                 "server_id": int(server["id"]),
-                "server_name": str(server.get("name") or ""),
+                "server_name": target_label,
+                "server_host": target_host,
                 "command": command,
                 "risk": risk_text,
                 "status": _APPROVAL_CARD_STATUS,
             }
-            target_label = str(server.get("name") or "").strip() or f"服务器#{server['id']}"
+            # 审批卡必须写清「哪台机器」：客户批准的是这台机器上的这条命令，名字加 host 才认得出来
             card_output = (
                 f"处置建议：{command}\n"
                 f"风险：{risk_text}\n"
-                f"目标机器：{target_label}\n"
+                f"目标机器：{target_label}（{target_host}）\n"
                 f"状态：{_APPROVAL_CARD_STATUS}"
             )
             if approval is None:
@@ -733,6 +910,7 @@ class Toolkit:
                     action=STEP_APPROVAL,
                     command=command,
                     output=card_output,
+                    server_id=int(server["id"]),
                 )
                 set_status(
                     con,
@@ -766,6 +944,7 @@ class Toolkit:
                     action=STEP_DECISION,
                     command=command,
                     output=decision_output,
+                    server_id=int(server["id"]),
                 )
                 record_audit(
                     con,
@@ -833,6 +1012,7 @@ class Toolkit:
                 action=STEP_FIX,
                 command=command,
                 output=output,
+                server_id=int(server["id"]),
             )
             record_audit(
                 con,
@@ -904,6 +1084,46 @@ class Toolkit:
         finally:
             con.close()
 
+    # -- 6. list_servers（机器发现，看板卡 t_3e93b993） -------------------
+
+    def list_servers(self) -> ToolResult:
+        """列出本租户的服务器：``id / name / host / 有无凭证 / 最近采集时间``。
+
+        模型据此决定「去哪台机器查」——客户级排查（任务没绑起始机器）必须先调它。
+        无参数、无机器目标：这条步骤的 ``server_id`` 是 ``NULL``（客户级），
+        不挂到任何一台具体机器上。
+
+        安全口径：只回本租户（角色授权范围内）的机器；凭证只报「有没有」，
+        密文与明文都不出这个函数。
+        """
+        con = self.ctx.open()
+        try:
+            entries = list_server_catalog(
+                con, tenant_id=int(self.ctx.tenant_id), allowed_server_ids=self.ctx.allowed_server_ids
+            )
+            output = format_server_catalog(entries)
+            summary, total = truncate_output(output)
+            step = insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_CHECK,
+                command="list_servers",
+                output=output,
+            )
+            con.commit()
+            return ToolResult(
+                ok=True,
+                tool="list_servers",
+                command="list_servers",
+                output=output,
+                summary=summary,
+                total_lines=total,
+                step=step,
+                extra={"servers": entries},
+            )
+        finally:
+            con.close()
+
 
 def make_toolkit(ctx: EngineContext) -> Toolkit:
     """构造工具集（图构建时用；``gate`` 默认就是 ``langgraph.types.interrupt``）。"""
@@ -924,14 +1144,18 @@ def build_report_text(
     """复用 :func:`ops_agent.diagnose.build_report` 生成 markdown 报告文本。
 
     报告口径和老的规则引擎完全一致（同一个函数、同一套指标解析），前端不用改渲染逻辑。
+    跨机器排查时再补一段「证据」：每条结论能指回「哪台机器、哪条命令、哪段输出」
+    （看板卡 t_3e93b993），因为指标解析只会取同名命令的第一次出现。
     """
     con = db.connect_writable(db_path)
     try:
         task = load_task(con, task_id, tenant_id=tenant_id)
-        steps = load_steps(con, task_id)
+        steps = load_steps_with_server(con, task_id, tenant_id=tenant_id)
         if task is not None and status is not None:
             task = {**task, "status": status}
-        return build_report(task=task, steps=steps, description=description)["markdown"]
+        return attach_report_evidence(
+            build_report(task=task, steps=steps, description=description), steps
+        )["markdown"]
     finally:
         con.close()
 

@@ -31,7 +31,14 @@ __all__ = [
 ]
 
 #: 动作类型（引擎图里一个动作 = 一次工具调用）
-ACTIONS: tuple[str, ...] = ("run_readonly", "read_file", "kb_search", "propose_fix", "finish")
+ACTIONS: tuple[str, ...] = (
+    "run_readonly",
+    "read_file",
+    "kb_search",
+    "propose_fix",
+    "finish",
+    "list_servers",
+)
 
 #: 一次排查最多发起几条知识库查询：查询越多 token 越多，规则阶段没必要
 MAX_KB_QUERIES = 3
@@ -49,6 +56,10 @@ class Action:
     - ``kb_search``    用 ``query``
     - ``propose_fix``  用 ``command`` + ``risk``
     - ``finish``       用 ``report``
+    - ``list_servers`` 不需要字段（它就是机器发现）
+
+    ``server_id`` 可选：跨机器排查（看板卡 t_3e93b993）时一个动作点名要跑哪台机器；
+    不写就用任务绑定的起始机器。
     """
 
     kind: str
@@ -59,6 +70,7 @@ class Action:
     report: str | None = None
     risk: str | None = None
     label: str | None = None
+    server_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """进图状态的紧凑版（JSON 可序列化，检查点要存它）。"""
@@ -73,6 +85,7 @@ class Action:
                 "report": self.report,
                 "risk": self.risk,
                 "label": self.label,
+                "server_id": self.server_id,
             }.items()
             if value is not None
         }

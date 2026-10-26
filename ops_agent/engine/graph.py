@@ -1,7 +1,8 @@
 """排查引擎图：LangGraph ``StateGraph`` + ``interrupt()`` 审批卡 + SQLite 检查点。
 
 依据：docs/垂直Agent开发方案.md §排查引擎
-- **工具集**：5 个（见 :data:`ops_agent.engine.tools.TOOLS`），别膨胀；
+- **工具集**：6 个（见 :data:`ops_agent.engine.tools.TOOLS`），别膨胀；
+  工具都带 ``server_id``，另有 ``list_servers()`` 做机器发现（看板卡 t_3e93b993）；
 - **编排**：LangGraph ``StateGraph``；``thread_id`` = ``tasks.id``；危险操作走 ``interrupt()``，
   人批准后从检查点续跑；checkpointer 用 SQLite（不引 Redis）；服务重启、盒子挂起后仍能续；
 - **四条硬约束**：证据绑定 / 上下文成本 / 可测性 / 降级。
@@ -28,7 +29,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, TypedDict
+from typing import Any, Mapping, TypedDict
 
 from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
@@ -46,6 +47,7 @@ from ..diagnose import (
 )
 from . import checkpoint as cp
 from . import planner_rules, tools
+from .tools import DEFAULT_READ_LINES
 
 __all__ = [
     "ENGINE_ENV",
@@ -125,6 +127,7 @@ class EngineState(TypedDict, total=False):
     proposal: dict[str, Any] | None
     escalate_command: str | None
     escalate_risk: str | None
+    escalate_server_id: int | None
     outcome: str
     step_count: int
 
@@ -235,6 +238,42 @@ def _run_plan(ctx: tools.EngineContext, planner: planner_rules.Planner, tools_: 
     return node
 
 
+def _action_server_id(action: Mapping[str, Any], default_server_id: int | None) -> int | None:
+    """这一动作要跑在哪台机器上：动作自己指定就听它的，没指定就退回任务绑定的起始机器。
+
+    跨机器排查（看板卡 t_3e93b993）就是靠这个字段实现的：同一个任务里，
+    nginx 那台的检查写 ``server_id=1``、数据库那台的检查写 ``server_id=3``。
+    """
+    server_id = action.get("server_id")
+    if server_id is None:
+        return default_server_id
+    try:
+        return int(server_id)
+    except (TypeError, ValueError):
+        return default_server_id
+
+
+def _dispatch_check(
+    tools_: tools.Toolkit, default_server_id: int | None, action: Mapping[str, Any]
+) -> tools.ToolResult:
+    """把 planner 给的一个「只读动作」分发到对应工具。
+
+    - ``list_servers`` 没有机器目标：它自己就是机器发现，不需要 server_id；
+    - ``read_file`` 拼的是 ``tail -n``，同样过危险规则闸门；
+    - 其余一律按 ``run_readonly`` 处理（planner 表里也只会有这两种只读命令）。
+    """
+    kind = str(action.get("kind") or "run_readonly")
+    if kind == "list_servers":
+        return tools_.list_servers()
+    server_id = _action_server_id(action, default_server_id)
+    if kind == "read_file":
+        lines = action.get("lines")
+        return tools_.read_file(
+            server_id, str(action.get("path") or ""), int(lines) if lines else DEFAULT_READ_LINES
+        )
+    return tools_.run_readonly(server_id, str(action.get("command") or ""))
+
+
 def _run_act(ctx: tools.EngineContext, tools_: tools.Toolkit):
     def node(state: EngineState) -> dict[str, Any]:
         try:
@@ -247,10 +286,11 @@ def _run_act(ctx: tools.EngineContext, tools_: tools.Toolkit):
 
             escalate_command: str | None = None
             escalate_risk: str | None = None
+            escalate_server_id: int | None = None
 
             if check_index < len(checks):
                 action = checks[check_index]
-                result = tools_.run_readonly(ctx.server_id, str(action.get("command") or ""))
+                result = _dispatch_check(tools_, ctx.server_id, action)
                 check_index += 1
             elif query_index < len(queries):
                 action = queries[query_index]
@@ -266,6 +306,7 @@ def _run_act(ctx: tools.EngineContext, tools_: tools.Toolkit):
                     # 命中危险规则：不允许静默执行，转 propose_fix 挂审批卡
                     escalate_command = result.command
                     escalate_risk = result.risk
+                    escalate_server_id = _action_server_id(action, ctx.server_id)
 
             return {
                 "check_index": check_index,
@@ -274,6 +315,7 @@ def _run_act(ctx: tools.EngineContext, tools_: tools.Toolkit):
                 "actions": actions,
                 "escalate_command": escalate_command,
                 "escalate_risk": escalate_risk,
+                "escalate_server_id": escalate_server_id,
             }
         except GraphInterrupt:
             raise
@@ -299,15 +341,26 @@ def _run_propose(ctx: tools.EngineContext, tools_: tools.Toolkit):
             if not command:
                 command = str(proposal.get("command") or "")
             risk = state.get("escalate_risk") or str(proposal.get("risk") or "") or None
-            result = tools_.propose_fix(ctx.server_id, command, risk=risk)
+            # 审批卡上的机器必须和「触发审批的那一步」是同一台：
+            # 跨机器排查里处置可能落在另一台机器上，不能默认用任务的起始机器
+            target_server_id = state.get("escalate_server_id")
+            if target_server_id is None:
+                target_server_id = proposal.get("server_id")
+            if target_server_id is None:
+                target_server_id = ctx.server_id
+            result = tools_.propose_fix(target_server_id, command, risk=risk)
             observations = [*list(state.get("observations") or []), result.to_state()]
-            actions = [*list(state.get("actions") or []), {"kind": "propose_fix", "command": command}]
+            actions = [
+                *list(state.get("actions") or []),
+                {"kind": "propose_fix", "command": command, "server_id": target_server_id},
+            ]
             return {
                 "outcome": str(result.extra.get("outcome") or "rejected"),
                 "observations": observations,
                 "actions": actions,
                 "escalate_command": None,
                 "escalate_risk": None,
+                "escalate_server_id": None,
             }
         except GraphInterrupt:
             raise

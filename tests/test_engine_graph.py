@@ -165,17 +165,26 @@ def _audit(db_file, tenant_id=1):
 PROPOSED_FIX = "find /var/log -type f -name '*.gz' -mtime +7 -delete"
 
 
-# ============================================================ 工具层（5 个）
+# ============================================================ 工具层（6 个：卡 t_3e93b993 加 list_servers）
 
 
-def test_tool_catalog_is_exactly_five(env):
-    """工具集严格 5 个，不许多；带 server_id 的签名里 server_id 在第一位。"""
+def test_tool_catalog_is_exactly_six(env):
+    """工具集严格 6 个，不许多；带 server_id 的签名里 server_id 在第一位。"""
     names = [name for name, _, _ in tools.TOOLS]
-    assert names == ["run_readonly", "read_file", "kb_search", "propose_fix", "finish"]
-    assert len(names) == len(set(names)) == 5
+    assert names == [
+        "run_readonly",
+        "read_file",
+        "kb_search",
+        "propose_fix",
+        "finish",
+        "list_servers",
+    ]
+    assert len(names) == len(set(names)) == 6
     assert tools.TOOLS[0][1].split(",")[0].strip() == "server_id"
     assert tools.TOOLS[1][1].split(",")[0].strip() == "server_id"
     assert tools.TOOLS[3][1].split(",")[0].strip() == "server_id"
+    # list_servers 无参数：它自己就是「机器发现」，不需要先知道在哪台机器上
+    assert tools.TOOLS[5][1] == ""
 
 
 def test_run_readonly_executes_and_records_full_output(env):

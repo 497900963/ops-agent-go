@@ -362,13 +362,18 @@ class TaskRepository(ABC):
         con: StoreConnection,
         *,
         tenant_id: int,
-        server_id: int,
+        server_id: int | None,
         user_id: int,
         title: str,
         status: str,
         created_at: str,
     ) -> int:
-        """建一条任务，返回新行 id。"""
+        """建一条任务，返回新行 id。
+
+        ``server_id`` 为 ``None`` = **客户级排查**（看板卡 t_3e93b993）：任务不绑起始机器，
+        由引擎用 ``list_servers()`` 自己决定去哪台查；每条步骤的实际机器记在
+        ``task_steps.server_id`` 上。
+        """
 
 
 # ------------------------------------------------------------------------ 后端接口

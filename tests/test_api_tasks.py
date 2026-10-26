@@ -172,6 +172,8 @@ def test_investigation_requires_approval_then_report(client):
         "findings",
         "actions",
         "conclusion",
+        # 看板卡 t_3e93b993：证据段（在哪台机器上、哪条命令、哪段输出）
+        "evidence",
     }
     assert "服务器磁盘快满了" in report["sections"][0]["body"]
     assert any(metric["key"] == "disk" for metric in report["metrics"])

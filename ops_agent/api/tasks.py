@@ -11,7 +11,9 @@
 1. **接口即事实**：步骤状态、危险标记、报告文本全部由服务端算好下发
    （``status`` / ``status_label`` / ``requires_approval`` / ``risk`` / ``report``），
    前端只渲染，不做任何业务判断。
-2. 表结构不增列：状态编码见 :mod:`ops_agent.diagnose` 的模块注释。
+2. 表结构不增列：状态编码见 :mod:`ops_agent.diagnose` 的模块注释。唯一例外是看板卡
+   t_3e93b993 加的 ``task_steps.server_id``（一条步骤**实际**跑在哪台机器上）——
+   它是机器归属，不是状态编码。
 3. 租户隔离：``tenant_id`` 只从会话取；别的租户的 task_id 与不存在的 id 一样 404。
 4. 角色授权（看板卡 t_2dec723c）：server 版在租户隔离之上再按「角色 → 服务器」过滤——
    admin 隐含全部，member 只看被授权机器名下的任务，**列表与详情同口径**；未授权的任务
@@ -19,6 +21,11 @@
    single 版完全不按角色过滤。
 5. 不引入 Redis / 消息队列：时间线用 SSE 直推（轮询库表 + 增量下发），
    审批与执行由 :mod:`ops_agent.diagnose` 在后台线程完成。
+6. 跨机器排查（看板卡 t_3e93b993）：一个租户 = 一个客户 = **多台机器**。
+   ``tasks.server_id`` = 起始机器（客户发起时选的那台，可为 NULL = 客户级排查，由引擎
+   用 ``list_servers()`` 自己决定去哪台）；``task_steps.server_id`` = 这条步骤**实际**跑的机器。
+   机器名 + host 由服务端 JOIN 好下发（``step.server`` / ``task.servers``），
+   前端只按它把时间线按机器分组，不自己判断。
 
 SSE 契约（``GET /opsapi/tasks/{id}/events``，媒体类型 ``text/event-stream``）：
 
@@ -48,6 +55,9 @@ from .. import auth, diagnose, roles, store
 from ..diagnose import (
     APPROVAL_DECISIONS,
     STEP_APPROVAL,
+    STEP_CHECK,
+    STEP_DECISION,
+    STEP_FIX,
     has_exception_note,
     TASK_FAILED,
     TASK_PENDING_APPROVAL,
@@ -82,11 +92,19 @@ STEP_STATUS_LABELS: dict[str, str] = {
 
 
 class TaskCreate(BaseModel):
-    """发起一次排查：选一台本租户的服务器 + 用一句话描述现象。"""
+    """发起一次排查：选一台本租户的服务器 + 用一句话描述现象。
+
+    ``server_id`` 可省 = **客户级排查**（看板卡 t_3e93b993：一个租户 = 一个客户 = 多台机器）：
+    任务不绑「起始机器」，由引擎先用 ``list_servers()`` 看清有哪些机器，再逐条步骤点名
+    该去哪台。此时 ``tasks.server_id`` 落 ``NULL``，每条步骤的实际机器记在
+    ``task_steps.server_id`` 上。
+    """
 
     model_config = ConfigDict(extra="forbid")  # tenant_id / status 等字段由服务端决定，传了直接 422
 
-    server_id: int = Field(..., ge=1, description="目标服务器（servers.id，必须属于当前租户）")
+    server_id: int | None = Field(
+        None, ge=1, description="起始机器（servers.id，必须属于当前租户）；不传 = 客户级排查"
+    )
     description: str = Field(..., min_length=1, max_length=2000, description="客户描述的现象")
 
 
@@ -144,10 +162,41 @@ def _step_status(step: dict[str, Any], *, task_status: str, is_last: bool) -> st
     return "done"
 
 
+#: 一定跑在某台机器上的步骤类型：这些步骤没写 ``server_id`` 时（老引擎落的历史步骤），
+#: 机器就是任务绑定的起始机器；计划 / 报告 / 知识库查询不绑机器，不往任何一台上挂
+MACHINE_ACTIONS = frozenset({STEP_CHECK, STEP_FIX, STEP_APPROVAL, STEP_DECISION})
+
+
+def _engine_report_module() -> Any:
+    """懒取报告证据模块：``ops_agent.engine.__init__`` 会拉起 langgraph，接口层不在启动路径上 import 它
+    （与 app.py 对引擎检查点表的懒导入同一口径）。首次调用后走 sys.modules 缓存，无额外成本。"""
+    from ..engine import report as engine_report  # noqa: PLC0415 —— 刻意懒导入
+
+    return engine_report
+
+
+def _unbound_server() -> dict[str, Any]:
+    """没绑定机器的步骤（计划 / 报告 / 机器清单 / 客户级任务）显示的机器信息。"""
+    return {"id": None, "name": _engine_report_module().UNBOUND_SERVER_NAME, "host": "—"}
+
+
+def _machine_of(step: dict[str, Any]) -> dict[str, Any]:
+    """这条步骤跑的机器：``{"id", "name", "host"}``，机器被删了就退回「服务器#id」。"""
+    machine_id = step.get("machine_id")
+    if machine_id is None:
+        return _unbound_server()
+    return {
+        "id": int(machine_id),
+        "name": str(step.get("machine_name") or f"服务器#{machine_id}").strip(),
+        "host": str(step.get("machine_host") or "").strip() or "—",
+    }
+
+
 def _step_payload(step: dict[str, Any], *, task_status: str, is_last: bool) -> dict[str, Any]:
     action = str(step.get("action") or "")
     command = step.get("command")
     status = _step_status(step, task_status=task_status, is_last=is_last)
+    machine = _machine_of(step)
     return {
         "id": step.get("id"),
         "seq": step.get("seq"),
@@ -162,6 +211,9 @@ def _step_payload(step: dict[str, Any], *, task_status: str, is_last: bool) -> d
         "exit_code": _exit_code(step.get("output")),
         "requires_approval": action == STEP_APPROVAL,
         "risk": _risk_of(step) if action == STEP_APPROVAL else None,
+        # 看板卡 t_3e93b993：一条步骤跑在哪台机器上（时间线按机器分组显示用）
+        "server_id": machine["id"],
+        "server": machine,
     }
 
 
@@ -176,14 +228,48 @@ def _risk_of(step: dict[str, Any]) -> str:
 def _pending_approval(steps: list[dict[str, Any]]) -> dict[str, Any] | None:
     for step in reversed(steps):
         if step.get("action") == STEP_APPROVAL:
+            machine = _machine_of(step)
             return {
                 "step_id": step.get("id"),
                 "seq": step.get("seq"),
                 "command": step.get("command"),
                 "risk": _risk_of(step),
                 "requested_at": step.get("created_at"),
+                # 客户要知道批准的是「哪台机器上的哪条命令」，机器名 + host 必须进审批卡
+                "server_id": machine["id"],
+                "server_name": machine["name"],
+                "server_host": machine["host"],
+                "server": machine,
             }
     return None
+
+
+def _task_server(task: dict[str, Any]) -> dict[str, Any]:
+    """任务绑定的起始机器；客户级排查（server_id 为 NULL）时如实显示未指定。"""
+    server_id = task.get("server_id")
+    if server_id is None:
+        return _unbound_server()
+    return {
+        "id": int(server_id),
+        "name": str(task.get("server_name") or f"服务器#{server_id}").strip(),
+        "host": str(task.get("server_host") or "").strip() or "—",
+    }
+
+
+def _task_servers(task: dict[str, Any], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """时间线上出现过的机器（按首次出现顺序）：前端按它把时间线分组显示。
+
+    先把任务绑定的起始机器放进去，保证任务刚建出来（还没有步骤）列表也不空；
+    没有绑定机器（客户级排查）就从步骤里长出来。
+    """
+    servers: list[dict[str, Any]] = []
+    seen: set[int | None] = set()
+    for machine in [_task_server(task), *(_machine_of(step) for step in steps)]:
+        if machine["id"] in seen:
+            continue
+        seen.add(machine["id"])
+        servers.append(machine)
+    return servers
 
 
 def _task_payload(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
@@ -199,11 +285,8 @@ def _task_payload(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str
         "status_label": TASK_STATUS_LABELS.get(status, status),
         "created_at": task.get("created_at"),
         "finished_at": task.get("finished_at"),
-        "server": {
-            "id": task.get("server_id"),
-            "name": task.get("server_name") or f"服务器#{task.get('server_id')}",
-            "host": task.get("server_host") or "—",
-        },
+        "server": _task_server(task),
+        "servers": _task_servers(task, steps),
         "steps": payload_steps,
         "step_count": len(payload_steps),
         "pending_approval": _pending_approval(steps) if status == TASK_PENDING_APPROVAL else None,
@@ -231,6 +314,46 @@ def _connect_ro() -> store.StoreConnection:
     return store.connect_readonly()
 
 
+def _load_steps_with_server(con: store.StoreConnection, task_id: int, tenant_id: int) -> list[dict[str, Any]]:
+    """按 seq 取步骤，并算好每条步骤实际跑的机器（看板卡 t_3e93b993）。
+
+    机器怎么算：
+    - ``task_steps.server_id`` 有值 → 用它（引擎逐条步骤点名机器，跨机器排查靠这个）；
+    - 没有、但动作类型一定在机器上跑（检查 / 处置 / 审批卡 / 审批结果）→ 用任务绑定的
+      起始机器（老引擎落的历史步骤全是 NULL，机器就是任务的机器）；
+    - 其余（计划 / 报告 / 机器清单 / 知识库查询）→ 不绑机器，前端归到「客户级」那一组。
+
+    隔离口径：任务按 ``t.tenant_id`` 过滤，机器 JOIN 也带 ``sv.tenant_id``——步骤上的机器 id
+    指向别的租户时拿不到机器名（引擎侧 ``resolve_server`` 早就拦了，这里是兜底）。
+    ``s.server_id`` 有值就**只用它**，不会退回任务的起始机器：时间线上写的是哪台就得显示哪台，
+    机器被删了 / 换了租户时显示「服务器#id + host —」，而不是谎称在另一台机器上跑过。
+    """
+    rows = con.execute(
+        """
+        SELECT m.id, m.task_id, m.seq, m.action, m.command, m.output, m.created_at,
+               m.server_id AS step_server_id, m.machine_id,
+               sv.name AS machine_name, sv.host AS machine_host,
+               m.machine_id AS server_id, sv.name AS server_name, sv.host AS server_host
+        FROM (
+            SELECT s.id, s.task_id, s.seq, s.action, s.command, s.output, s.created_at,
+                   s.server_id,
+                   CASE WHEN s.server_id IS NOT NULL THEN s.server_id
+                        WHEN s.action IN (
+                            ?
+                        ) THEN t.server_id
+                        ELSE NULL END AS machine_id
+            FROM task_steps s
+            JOIN tasks t ON t.id = s.task_id
+            WHERE s.task_id = ? AND t.tenant_id = ?
+        ) m
+        LEFT JOIN servers sv ON sv.id = m.machine_id AND sv.tenant_id = ?
+        ORDER BY m.seq, m.id
+        """,
+        (",".join(sorted(MACHINE_ACTIONS)), int(task_id), int(tenant_id), int(tenant_id)),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def _load(
     task_id: int, tenant_id: int, allowed: list[int] | None = None
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -238,15 +361,18 @@ def _load(
 
     越权（任务挂在未授权机器上）与不存在返回**同一个 404**——不区分原因，否则这个
     403/404 的差别就是「那台机器上有任务没有」的探测面。
+    客户级任务（``server_id`` 为 NULL）不挂任何一台机器，角色授权管不到它，
+    只看租户隔离，所以不按 ``allowed`` 过滤。
     """
     con = _connect_ro()
     try:
         task = diagnose.load_task(con, task_id, tenant_id=tenant_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
-        if allowed is not None and int(task["server_id"]) not in allowed:
+        server_id = task.get("server_id")
+        if server_id is not None and allowed is not None and int(server_id) not in allowed:
             raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
-        return task, diagnose.load_steps(con, task_id)
+        return task, _load_steps_with_server(con, task_id, tenant_id)
     finally:
         con.close()
 
@@ -278,7 +404,9 @@ def _scoped_page(
     未授权视图（admin / single）仍走仓储，不重复实现。
     """
     placeholders = ",".join("?" for _ in allowed)
-    where = f"t.tenant_id = ? AND t.server_id IN ({placeholders})"
+    # 客户级任务（server_id 为 NULL）不挂任何一台机器，角色授权管不到它，
+    # 列表和详情同口径：按租户可见，不按角色过滤（见 :func:`_load`）
+    where = f"t.tenant_id = ? AND (t.server_id IN ({placeholders}) OR t.server_id IS NULL)"
     params: list[Any] = [int(tenant_id), *allowed]
     total = con.execute(f"SELECT COUNT(*) FROM tasks t WHERE {where}", params).fetchone()
     rows = con.execute(
@@ -332,17 +460,20 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     con = _connect_rw()
     try:
         repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
-        server = repo.find_server(con, tenant_id=tenant_id, server_id=payload.server_id)
-        if server is None:
-            # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
-            raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
-        if allowed is not None and int(server["id"]) not in allowed:
-            # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
-            raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
+        target_server_id: int | None = None
+        if payload.server_id is not None:
+            server = repo.find_server(con, tenant_id=tenant_id, server_id=payload.server_id)
+            if server is None:
+                # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
+                raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
+            if allowed is not None and int(server["id"]) not in allowed:
+                # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
+                raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
+            target_server_id = int(server["id"])
         task_id = repo.insert(
             con,
             tenant_id=tenant_id,
-            server_id=server["id"],
+            server_id=target_server_id,  # 客户级排查 = NULL（任务不绑起始机器）
             user_id=user.user_id,
             title=description,
             status=TASK_RUNNING,
@@ -518,6 +649,16 @@ async def approve_task(
     return {"task": _task_payload(task, steps)}
 
 
+def _build_report(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """报告 = 原有结论 + 「证据」段（在哪台机器上、哪条命令、哪段输出）。
+
+    结论里的结构化指标只取同名命令的**第一次**出现，跨机器排查时容易张冠李戴，
+    所以把每条证据指回具体的机器 / 命令 / 输出片段（看板卡 t_3e93b993）。
+    """
+    report = diagnose.build_report(task=task, steps=steps, description=str(task.get("title") or ""))
+    return _engine_report_module().attach_evidence(report, steps)
+
+
 @router.get("/{task_id}/report", summary="排查报告（结构化 sections + metrics + 可读 markdown）")
 async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
     task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
@@ -526,9 +667,7 @@ async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current
             status_code=409,
             detail=f"排查还没结束（当前「{TASK_STATUS_LABELS.get(task['status'], task['status'])}」），结束后才能生成报告",
         )
-    report = await run_in_threadpool(
-        diagnose.build_report, task=task, steps=steps, description=task["title"] or ""
-    )
+    report = await run_in_threadpool(_build_report, task, steps)
     return {"report": report}
 
 
@@ -541,9 +680,7 @@ async def get_report_markdown(task_id: int, user: auth.SessionUser = Depends(aut
     task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
     if task["status"] not in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="排查还没结束，结束后才能导出报告")
-    report = await run_in_threadpool(
-        diagnose.build_report, task=task, steps=steps, description=task["title"] or ""
-    )
+    report = await run_in_threadpool(_build_report, task, steps)
     filename = f"report-task-{task_id}.md"
     return PlainTextResponse(
         report["markdown"],

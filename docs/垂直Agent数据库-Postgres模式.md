@@ -97,12 +97,40 @@ CREATE UNIQUE INDEX ux_model_configs_enabled ON model_configs(enabled) WHERE ena
 - 启用操作在同一事务里先 `UPDATE model_configs SET enabled = 0` 再置目标行 1；部分唯一索引保证并发下也不会出现两条。
 - `updated_by` 不建外键：更新人账号被删后，模型配置还得能读。
 
+### task_steps.server_id（跨机器排查，2026-10-26 新增，看板卡 t_3e93b993）
+
+一个租户 = 一个客户 = 多台服务器，所以「机器」从任务级下沉到步骤级（语义详见姊妹文档
+§跨机器排查）：
+
+```sql
+-- 任务：server_id = 起始机器（客户发起时选的那台），可为 NULL = 客户级排查
+ALTER TABLE tasks ALTER COLUMN server_id DROP NOT NULL;
+
+-- 步骤：server_id = 这条步骤实际在哪台机器上跑的；NULL = 客户级 / 未绑定具体机器
+ALTER TABLE task_steps
+    ADD COLUMN server_id BIGINT REFERENCES servers(id);
+```
+
+- **列名、外键、可空口径与 SQLite 模式逐字一致**（`servers.id` 外键，可空）。
+- **Postgres 的 RLS 不受影响**：`task_steps` 本身没有 `tenant_id`，隔离靠 `task_id` 间接成立
+  （与 SQLite 模式同口径——任务带租户，步骤挂在任务下）。
+- **老库升级**：`ops-agent init-db` 幂等补列（`ALTER TABLE ... ADD COLUMN`），**只补列不回填**——
+  老步骤的执行机器无从考证，一律留 NULL。历史时间线读机器时按动作类型兜底（检查 / 处置 /
+  审批卡 / 审批结果取任务绑定的起始机器，计划 / 报告 / 知识库查询归「客户级」），两边同口径。
+  新库建表时这一列直接写进 `task_steps` 定义（列尾），老库靠迁移补出来，两边列顺序一致。
+- **索引不新增**：时间线查询一律按 `(task_id, seq)` 取（`idx_task_steps_task`），机器分组在
+  应用层做（JOIN `servers` 带 `tenant_id`），单条任务只有几十条步骤，不为它单独加索引。
+  真出现「按机器倒查步骤」的审计需求再补 `task_steps(server_id)`，与姊妹文档的索引清单同步。
+- 工具层的越界校验（跨租户 / 越角色范围的 `server_id` 一律当「不存在」）与接口层同一个 404
+  口径，两边完全一致；Postgres 下也可以直接加一条触发器把这条约束下沉到库级。
+
 ## 迁移路径（SQLite → Postgres）
 
 1. 表结构一致，导表脚本直迁（`sqlite3 .dump` 转 pg 兼容，或写 Python 迁移脚本）；
 2. 向量重建：embedding 不变，sqlite-vec 数据重写入 pgvector 建 HNSW 索引；
 3. `users` 表加密码哈希字段与 `role`（角色只控制管理权限，不进 token），session → JWT 平滑过渡；
-4. 审计日志历史数据一次性导入。
+4. `task_steps.server_id` 老数据按原值（NULL）搬过来即可，不要在这一步回填——执行机器无从考证；
+5. 审计日志历史数据一次性导入。
 
 ## 运维
 
