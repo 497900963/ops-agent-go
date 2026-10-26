@@ -18,6 +18,10 @@ dependencies = [
     "sqlite-vec>=0.1.6",
     "sentence-transformers>=3.0",
     "numpy>=1.26",
+    # 排查引擎编排（看板卡 t_d1a8bbce，docs/垂直Agent开发方案.md §排查引擎）：
+    # StateGraph + interrupt() 审批卡；检查点自己实现（ops_agent/engine/checkpoint.py），
+    # 落成业务库里的一张 engine_checkpoints 表——不加缓存中间件、不引第二个数据库。
+    "langgraph>=1.2",
 ]
 
 [project.optional-dependencies]
