@@ -163,6 +163,13 @@ def init_db(path: str | Path | None = None) -> Path:
         con.commit()
     finally:
         con.close()
+
+    # 知识库共享化迁移（看板卡 t_2c93395a）：知识库改为共享后，老库里按租户存的 chunk
+    # 得统一归到共享池（tenant_id=0），否则它们谁都查不到。幂等——没有非共享行时只是
+    # 一次 count 查询；表与库上面都已经建好，这里只搬数据。
+    from .kb import migrate_to_shared
+
+    migrate_to_shared(p)
     return p
 
 

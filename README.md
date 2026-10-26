@@ -304,7 +304,7 @@ ops-agent init-db                    # 幂等补表（IF NOT EXISTS），不丢�
 | `/opsapi/servers/{id}` | 服务器详情 / 修改 / 删除（需登录，仅本租户） |
 | `/opsapi/overview` | 总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（需登录，仅本租户） |
 | `/opsapi/audit-logs` | 审计日志列表（只读）：`server_id` / `since` / `until` / `limit` / `offset` 筛选（需登录，仅本租户） |
-| `/opsapi/kb/search` | 知识库检索：`?q=&k=` → top-k chunk + 来源，按会话租户过滤（需登录，仅本租户） |
+| `/opsapi/kb/search` | 知识库检索：`?q=&k=` → top-k chunk + 来源，全库共享不按租户过滤（需登录，未绑定租户也可查） |
 | `/opsapi/docs` | OpenAPI 文档 |
 
 端口/地址：`ops-agent serve --host 0.0.0.0 --port 8787`，或环境变量 `OPS_AGENT_HOST` / `OPS_AGENT_PORT`。
@@ -669,8 +669,30 @@ CREATE VIRTUAL TABLE kb_chunks USING vec0(
 ```
 
 - `content`：chunk 正文；`embedding`：768 维向量（float32，3072 字节）；
-- `tenant_id`：多租户隔离键，检索时**必带**，vec0 元数据列过滤在 KNN 里完成；
+- `tenant_id`：**保留但不再参与过滤**——知识库是共享资源，入库统一写共享池
+  `tenant_id = 0`；列留着只是因为 vec0 虚拟表改结构成本高（见下）；
 - `source`：来源，形如 `sop/nginx-502.md#L12-L38`——文件相对路径 + 行范围，能点回原文。
+
+**共享，不按租户隔离**（2026-10-26 定）：所有客户 / 业务分组共用同一套 SOP 与案例——
+运维的经验本来就该复用；单机版里就是「这个运维的 SOP 库」，服务器版里就是
+「这个客户的 SOP 库」。所以：
+
+- `kb-ingest` 不要求 `--tenant-id`，chunk 一律写共享池 `tenant_id = 0`；
+- `kb-search` 与 `GET /opsapi/kb/search` 都不带租户条件，返回全库 top-k；
+- 未绑定租户的账号（单机版默认 admin、没建租户就建的号）也能检索，不再回 400。
+
+### 老库升级（共享化迁移）
+
+`tenant_id` 列在共享化前后都保留，但老库里按租户存的 chunk 得挪到共享池，否则谁都查不到：
+
+```bash
+ops-agent kb-migrate [--db PATH]
+# [ops-agent] 已把 14 个 chunk 从各租户归到共享池 tenant_id=0
+```
+
+`ops-agent init-db` 也会**幂等**地跑同一件事（老库升级不需要额外动作）；没有非共享行时
+只是多一次 count 查询，重复执行不丢数据。迁移把 `content` / `embedding` / `source` 原样
+搬过去（vec0 不支持 `UPDATE`，只能读出→删→回写，在同一个事务里提交），不重新向量化。
 
 `vec0` 是 sqlite-vec 的扩展模块（连接级），`ops-agent init-db` 会先装载扩展再建表；
 `kb_chunks_*` 是它自带的影子表，不算业务表（`init-db` 的表清单里已过滤）。
@@ -694,26 +716,30 @@ CREATE VIRTUAL TABLE kb_chunks USING vec0(
 ### 入库（命令）
 
 ```bash
-# 一个目录（递归 .md/.markdown/.txt/.rst）或若干文件
-ops-agent kb-ingest docs/sop --tenant-id 1 --root docs
+# 一个目录（递归 .md/.markdown/.txt/.rst）或若干文件——不需要 --tenant-id
+ops-agent kb-ingest docs/sop --root docs
 # 入库完成：12 个文件 / 86 个 chunk（替换旧块 0）
+# 数据库：/home/u/.ops-agent/ops-agent.db  共享池 tenant_id=0（知识库共享，不按租户隔离）
 
-ops-agent kb-ingest docs/sop/nginx-502.md --tenant-id 1 --root docs --chunk-size 500 --overlap 80
+ops-agent kb-ingest docs/sop/nginx-502.md --root docs --chunk-size 500 --overlap 80
 ```
 
 - `--root` 决定 `source` 的相对路径基准（默认当前目录），跨机器也能对上原文；
 - **重导自动替换**：同一 `source` 前缀先删旧行再插新行，改文档不会留过期 chunk；
 - 按文件一个事务：半途失败不会留下「只导了一半」的文件；
-- `tenant_id` 必须已存在于 `tenants` 表（vec0 的元数据列没有外键兜底，这里显式校验）。
+- `--tenant-id` **已废弃但保留**：传了不报错（老 SOP 与脚本里还带着），只会打印
+  「知识库已改为共享，忽略该参数」到 stderr；chunk 一律写共享池 `tenant_id = 0`，
+  不再校验租户是否存在。
 
 ### 检索
 
 ```bash
-ops-agent kb-search "nginx 502 网关错误怎么排查" --tenant-id 1 -k 3
+ops-agent kb-search "nginx 502 网关错误怎么排查" -k 3
+# 命中 3 条（全库共享，跨租户）
 # [1] similarity=0.767  distance=0.682  source=sop/nginx-502.md#L1-L15
 #     # nginx 502 Bad Gateway 排查 SOP ...
 
-ops-agent kb-search "disk is full, no space left on device" --tenant-id 1 -k 2 --json
+ops-agent kb-search "disk is full, no space left on device" -k 2 --json
 ```
 
 ```bash
@@ -721,17 +747,19 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/opsapi/kb/search?q=磁盘满了怎�
 # "sop/disk-full.md#L1-L18"
 ```
 
-`GET /opsapi/kb/search?q=&k=`（`k` 1–20，默认 5）返回：
+`GET /opsapi/kb/search?q=&k=`（`k` 1–20，默认 5，需登录）返回：
 
 ```json
-{"query": "...", "k": 2, "tenant_id": 1,
+{"query": "...", "k": 2, "shared": true,
  "hits": [{"rowid": 5, "content": "...", "source": "sop/disk-full.md#L1-L18",
-           "tenant_id": 1, "distance": 1.027, "similarity": 0.473}]}
+           "tenant_id": 0, "distance": 1.027, "similarity": 0.473}]}
 ```
 
-**租户隔离**：`tenant_id` 只从 session cookie 取（`Depends(auth.current_user)`），
-查询参数里传 `tenant_id` 不生效；账号没绑租户时回 **400**——没有隔离边界就不给检索。
-跨语言可检（中文查询命中中文 SOP，英文查询同样命中中文 SOP，实测 similarity 0.66/0.77）。
+**共享，不做租户隔离**：`shared` 固定为 `true`；不带租户条件，查询参数里传 `tenant_id`
+不生效，账号没绑租户也能查（不再回 400）。仍然**必须登录**——共享不等于公开，
+未登录照旧 401。每条 hit 里的 `tenant_id` 只是 `kb_chunks` 列的原值（共享池与迁移后的
+行都是 0），不代表过滤条件。跨语言可检（中文查询命中中文 SOP，英文查询同样命中中文 SOP，
+实测 similarity 0.66/0.77）。
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
@@ -741,13 +769,13 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/opsapi/kb/search?q=磁盘满了怎�
 
 ```
 ops_agent/
-  cli.py       # 命令行入口：init-db / create-user / kb-ingest / kb-search / serve
+  cli.py       # 命令行入口：init-db / create-user / kb-ingest / kb-search / kb-migrate / serve
   app.py       # FastAPI 应用：/opsapi 路由 + / 静态挂载（同一个进程）
   api/         # /opsapi 路由汇总（auth / servers / overview / tasks / audit_logs / kb）
   auth.py      # 登录与会话：PBKDF2 密码校验 + 签名 session cookie + 401 守卫
   config.py    # 运行期配置（db 路径、静态目录、监听地址）
   db.py        # SQLite 数据层：7 张业务表 + kb_chunks + WAL（init-db 一并装 append-only 触发器）
-  kb.py        # 知识库：kb_chunks(vec0) + 分块 + 多语言 embedding + 按租户检索
+  kb.py        # 知识库：kb_chunks(vec0) + 分块 + 多语言 embedding + 全库共享检索（+ 共享化迁移）
   vector.py    # sqlite-vec 扩展装载 + 带扩展的连接（vec0 是连接级模块）
   audit.py     # 审计日志：只插不改（单条 INSERT + BEFORE UPDATE/DELETE 触发器 + JSON/CSV 导出）
   servers.py   # 服务器数据层：增删改查 + 租户隔离 + 删除时的凭证处理（级联/拒绝）

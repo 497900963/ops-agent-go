@@ -1,7 +1,8 @@
-"""检索接口验收：``GET /opsapi/kb/search`` —— top-k + 来源 + 按会话租户过滤。
+"""检索接口验收：``GET /opsapi/kb/search`` —— top-k + 来源 + **全库共享**（不按租户过滤）。
 
 依据 docs/垂直Agent开发方案.md §架构要求「API-first」：知识库能力走 API 暴露，前端只是壳。
-租户隔离沿用登录卡的口径：tenant_id 来自会话，前端传什么都不认。
+鉴权沿用登录卡的口径（``Depends(auth.current_user)``, 未登录 401），但知识库是共享资源
+（看板卡 t_2c93395a）：不再从会话取 tenant_id 做过滤，未绑定租户的账号也能查。
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def _seed_users(path, tenants: list[int]) -> None:
             "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
             (2, "bob", auth.hash_password("bob-password"), 2, "2026-10-23"),
         )
-        # 没绑定租户的账号：知识库无法隔离，接口必须拒绝
+        # 没绑定租户的账号：知识库是共享的，没有隔离边界也能查（单机版默认就是这种账号）
         con.execute(
             "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
             (3, "carol", auth.hash_password("carol-password"), None, "2026-10-23"),
@@ -70,10 +71,11 @@ def app_env(tmp_path, monkeypatch):
 
     docs = tmp_path / "docs"
     (docs / "tenant1").mkdir(parents=True)
-    (docs / "tenant2").mkdir(parents=True)
+    (docs / "tenant2").mkdir()
     (docs / "tenant1" / "nginx.md").write_text(NGINX_DOC, encoding="utf-8")
     (docs / "tenant2" / "mysql.md").write_text(MYSQL_DOC, encoding="utf-8")
 
+    # 两个「租户」的文档都进同一个共享池（传 tenant_id 只是模拟老脚本，参数被忽略）
     kb.ingest([docs / "tenant1"], tenant_id=1, db=db_file, root=docs)
     kb.ingest([docs / "tenant2"], tenant_id=2, db=db_file, root=docs)
 
@@ -101,7 +103,7 @@ def _search(client: TestClient, q: str = "nginx 502", **params):
 # ------------------------------------------------------------------ 正常检索
 
 
-def test_search_returns_top_k_chunks_with_source(client, app_env):
+def test_search_returns_top_k_chunks_with_source(client):
     _login(client)
     resp = _search(client, "nginx 502", k=3)
     assert resp.status_code == 200, resp.text
@@ -109,41 +111,56 @@ def test_search_returns_top_k_chunks_with_source(client, app_env):
     body = resp.json()
     assert body["query"] == "nginx 502"
     assert body["k"] == 3
-    assert body["tenant_id"] == 1
+    assert body["shared"] is True
+    assert "tenant_id" not in body  # 不再有租户口径
     hits = body["hits"]
     assert hits
     top = hits[0]
     assert top["source"].startswith("tenant1/nginx.md#L")
     assert "nginx" in top["content"].lower()
     assert set(top) == {"rowid", "content", "source", "tenant_id", "distance", "similarity"}
-    assert top["tenant_id"] == 1
+    assert top["tenant_id"] == 0  # 共享池
 
 
-def test_search_tenant_id_comes_from_session_not_query_string(client):
-    """alice 属于租户 1：手动塞 tenant_id=2 也读不到租户 2 的知识库。"""
+def test_search_ignores_query_string_tenant_id(client):
+    """alice 属于租户 1：手动塞 tenant_id=2 不再「只看自己家」，也不会被当成越权。"""
     _login(client)
     resp = _search(client, "mysql", tenant_id=2)
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["tenant_id"] == 1
-    assert all(hit["source"].startswith("tenant1/") for hit in body["hits"])
-    assert not [hit for hit in body["hits"] if "mysql.md" in hit["source"]]
+    assert body["shared"] is True
+    assert body["hits"]
+    assert any("mysql.md" in hit["source"] for hit in body["hits"])
 
 
-def test_each_tenant_only_sees_own_chunks(client):
+def test_every_account_sees_the_shared_pool(client):
+    """租户 2 的账号同样能看到租户 1 写入的 SOP（原来这里是断言「只看自己的」）。"""
     _login(client, "bob", "bob-password")
     body = _search(client, "mysql 慢查询", k=5).json()
-    assert body["tenant_id"] == 2
+    assert body["shared"] is True
     assert body["hits"]
-    assert all(hit["source"].startswith("tenant2/") for hit in body["hits"])
+    assert all(hit["tenant_id"] == 0 for hit in body["hits"])
 
 
-def test_user_without_tenant_is_rejected_with_400(client):
-    """carol 没有 tenant_id：没有隔离边界就不给检索，而不是「全租户」兜底。"""
+def test_search_returns_hits_written_under_other_tenants(client):
+    """跨租户检索：alice 查 mysql，能命中当年 tenant2 目录里入库的 chunk。"""
+    _login(client)
+    body = _search(client, "mysql 慢查询", k=5).json()
+    assert body["hits"]
+    sources = {hit["source"] for hit in body["hits"]}
+    assert {"tenant1/nginx.md#L1-L3", "tenant2/mysql.md#L1-L3"} & sources or any(
+        "mysql.md" in source for source in sources
+    )
+
+
+def test_user_without_tenant_can_search_shared_pool(client):
+    """carol 没有 tenant_id：共享知识库没有隔离边界，照样 200（原来是 400）。"""
     _login(client, "carol", "carol-password")
     resp = _search(client, "nginx")
-    assert resp.status_code == 400
-    assert "租户" in resp.json()["detail"]
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["shared"] is True
+    assert body["hits"]
 
 
 # ---------------------------------------------------------------- 参数与鉴权
@@ -161,6 +178,7 @@ def test_missing_query_is_422(client):
 
 
 def test_unauthenticated_search_is_401(client):
+    """共享不等于公开：没登录还是 401。"""
     assert client.get("/opsapi/kb/search", params={"q": "nginx"}).status_code == 401
 
 
@@ -168,6 +186,14 @@ def test_search_is_in_openapi(client):
     _login(client)
     paths = create_app().openapi()["paths"]
     assert "/opsapi/kb/search" in paths
+
+
+def test_search_openapi_no_longer_mentions_session_tenant_filter(client):
+    _login(client)
+    spec = create_app().openapi()
+    summary = spec["paths"]["/opsapi/kb/search"]["get"]["summary"]
+    assert "共享" in summary
+    assert "按会话租户过滤" not in summary  # 老口径已废弃
 
 
 # ------------------------------------------------------------------ 库没准备好

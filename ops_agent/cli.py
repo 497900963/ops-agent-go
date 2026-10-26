@@ -104,10 +104,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     kb_ingest = sub.add_parser(
         "kb-ingest",
-        help="知识库入库：把 SOP/脚本/脱敏案例目录切块、向量化后写 kb_chunks（source 可溯源）",
+        help="知识库入库：把 SOP/脚本/脱敏案例目录切块、向量化后写 kb_chunks 共享池（source 可溯源）",
     )
     kb_ingest.add_argument("paths", nargs="+", help="文件或目录（目录递归取 .md/.markdown/.txt/.rst）")
-    kb_ingest.add_argument("--tenant-id", type=int, required=True, help="租户 id（多租户隔离键，必须已存在）")
+    kb_ingest.add_argument(
+        "--tenant-id",
+        type=int,
+        default=None,
+        help="已废弃：知识库改为共享（不按租户隔离），该参数被忽略，chunk 统一写共享池 tenant_id=0",
+    )
     kb_ingest.add_argument(
         "--db",
         default=None,
@@ -138,10 +143,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     kb_search = sub.add_parser(
         "kb-search",
-        help="知识库检索：按 tenant_id 过滤的 top-k，返回 chunk 正文与来源",
+        help="知识库检索：全库共享的 top-k（跨租户），返回 chunk 正文与来源",
     )
     kb_search.add_argument("query", help="查询语句（中英文都行）")
-    kb_search.add_argument("--tenant-id", type=int, required=True, help="租户 id（只在该租户内检索）")
+    kb_search.add_argument(
+        "--tenant-id",
+        type=int,
+        default=None,
+        help="已废弃：知识库改为共享（不按租户隔离），该参数被忽略，检索全库",
+    )
     kb_search.add_argument("-k", "--k", type=int, default=5, help="返回条数（默认 5）")
     kb_search.add_argument(
         "--db",
@@ -150,6 +160,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     kb_search.add_argument("--model", default=None, help="embedding 模型（须与入库时一致，768 维）")
     kb_search.add_argument("--json", action="store_true", help="输出 JSON（脚本/管道用）")
+
+    kb_migrate = sub.add_parser(
+        "kb-migrate",
+        help="知识库共享化迁移：把老库里按租户存的 chunk 统一归到共享池（tenant_id=0）",
+    )
+    kb_migrate.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
 
     init_age = sub.add_parser(
         "init-age-key",
@@ -545,19 +565,34 @@ def _apply_model_override(model: str | None) -> None:
     kb.reset_embedder()
 
 
+def _warn_ignored_tenant_id(tenant_id: int | None) -> None:
+    """知识库已改为共享：``--tenant-id`` 留着不报错（老 SOP 与脚本里还带着），但忽略并提示。
+
+    走 stderr 而不是 stdout：``kb-search --json`` 的输出要能直接进管道。
+    """
+    if tenant_id is None:
+        return
+    print(
+        f"[ops-agent] 提示：知识库已改为共享（不按租户隔离），忽略 --tenant-id={tenant_id}；"
+        "chunk 统一写共享池 tenant_id=0",
+        file=sys.stderr,
+    )
+
+
 def kb_ingest_command(
     paths: list[str],
-    tenant_id: int,
+    tenant_id: int | None = None,
     db: str | None = None,
     root: str | None = None,
     chunk_size: int | None = None,
     overlap: int | None = None,
     model: str | None = None,
 ) -> int:
-    """`ops-agent kb-ingest`：目录/文件 → 分块 → 向量化 → kb_chunks（同 source 重导替换）。"""
+    """`ops-agent kb-ingest`：目录/文件 → 分块 → 向量化 → kb_chunks 共享池（同 source 重导替换）。"""
     from . import kb
 
     _apply_model_override(model)
+    _warn_ignored_tenant_id(tenant_id)
     kwargs: dict[str, int] = {}
     if chunk_size is not None:
         kwargs["max_chars"] = chunk_size
@@ -566,7 +601,7 @@ def kb_ingest_command(
 
     target = db_path(db)
     try:
-        report = kb.ingest(paths, tenant_id=tenant_id, db=target, root=root, **kwargs)
+        report = kb.ingest(paths, db=target, root=root, **kwargs)
     except (FileNotFoundError, ValueError) as exc:
         print(f"[ops-agent] 入库失败：{exc}", file=sys.stderr)
         return 2
@@ -575,7 +610,10 @@ def kb_ingest_command(
         return 2
 
     print(f"[ops-agent] 入库完成：{report.files} 个文件 / {report.chunks} 个 chunk（替换旧块 {report.replaced}）")
-    print(f"[ops-agent] 数据库：{target}  tenant_id={tenant_id}  embedding={kb.model_name()}")
+    print(
+        f"[ops-agent] 数据库：{target}  共享池 tenant_id={kb.SHARED_TENANT_ID}"
+        f"（知识库共享，不按租户隔离）  embedding={kb.model_name()}"
+    )
     print("[ops-agent] source 形如 <相对路径>#L起-L止，可回溯到原文件的具体行")
     for rel, reason in report.skipped:
         print(f"  - 跳过 {rel}：{reason}")
@@ -584,21 +622,22 @@ def kb_ingest_command(
 
 def kb_search_command(
     query: str,
-    tenant_id: int,
+    tenant_id: int | None = None,
     k: int = 5,
     db: str | None = None,
     model: str | None = None,
     as_json: bool = False,
 ) -> int:
-    """`ops-agent kb-search`：按 tenant_id 过滤的 top-k 检索（正文 + 来源）。"""
+    """`ops-agent kb-search`：全库共享的 top-k 检索（跨租户，正文 + 来源）。"""
     import json
 
     from . import kb
 
     _apply_model_override(model)
+    _warn_ignored_tenant_id(tenant_id)
     target = db_path(db)
     try:
-        hits = kb.search(query, tenant_id=tenant_id, k=k, db=target)
+        hits = kb.search(query, k=k, db=target)
     except (FileNotFoundError, ValueError, kb.KnowledgeBaseUnavailable, kb.EmbeddingUnavailable) as exc:
         print(f"[ops-agent] 检索失败：{exc}", file=sys.stderr)
         return 2
@@ -606,7 +645,7 @@ def kb_search_command(
     if as_json:
         print(
             json.dumps(
-                {"query": query, "tenant_id": tenant_id, "k": k, "hits": hits},
+                {"query": query, "shared": True, "k": k, "hits": hits},
                 ensure_ascii=False,
                 indent=2,
             )
@@ -614,10 +653,10 @@ def kb_search_command(
         return 0
 
     if not hits:
-        print(f"[ops-agent] tenant_id={tenant_id} 没有命中（知识库为空，或该租户还没有数据）")
+        print("[ops-agent] 没有命中（共享知识库为空，或没有匹配的文档）")
         return 0
 
-    print(f"[ops-agent] 命中 {len(hits)} 条（tenant_id={tenant_id}）")
+    print(f"[ops-agent] 命中 {len(hits)} 条（全库共享，跨租户）")
     for index, hit in enumerate(hits, start=1):
         print(
             f"\n[{index}] similarity={hit['similarity']:.3f}  "
@@ -625,6 +664,28 @@ def kb_search_command(
         )
         for line in hit["content"].splitlines():
             print(f"    {line}")
+    return 0
+
+
+def kb_migrate_command(db: str | None = None) -> int:
+    """`ops-agent kb-migrate`：老库里按租户存的 chunk 统一归到共享池（``tenant_id = 0``）。
+
+    ``init-db`` 已经幂等地跑过同一件事；这个子命令给「不想重跑 init-db」的库用，
+    也让升级动作在命令行上可见、可单独记录。
+    """
+    from . import kb
+
+    target = db_path(db)
+    try:
+        moved = kb.migrate_to_shared(target)
+    except (FileNotFoundError, sqlite3.Error, kb.KnowledgeBaseUnavailable) as exc:
+        print(f"[ops-agent] 迁移失败：{exc}", file=sys.stderr)
+        return 2
+
+    if moved:
+        print(f"[ops-agent] 已把 {moved} 个 chunk 从各租户归到共享池 tenant_id={kb.SHARED_TENANT_ID}")
+    else:
+        print("[ops-agent] 知识库已是共享池（没有需要迁移的 chunk）")
     return 0
 
 
@@ -686,6 +747,8 @@ def main(argv: list[str] | None = None) -> int:
             args.model,
             args.json,
         )
+    if args.command == "kb-migrate":
+        return kb_migrate_command(args.db)
     if args.command == "init-age-key":
         return init_age_key_command(args.identity, overwrite=args.overwrite)
     if args.command == "credential-set":

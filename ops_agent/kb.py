@@ -8,14 +8,22 @@
   ``CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768],
    tenant_id INTEGER, source TEXT);``
 
+**共享，不按租户隔离**（看板卡 t_2c93395a，docs/垂直Agent开发方案.md §知识库）：
+所有客户 / 业务分组共用同一套 SOP 与案例——运维的经验本来就该复用；单机版里就是
+「这个运维的 SOP 库」，服务器版里就是「这个客户的 SOP 库」。入库统一写共享池
+``tenant_id = 0``，检索不带 ``tenant_id`` 条件。``kb_chunks.tenant_id`` 列**保留**
+（vec0 虚拟表改结构成本高）但不再参与任何过滤；老库的历史 chunk 由
+:func:`migrate_to_shared` 归到共享池。
+
 表结构**逐字照文档**：不额外建 documents/chunks 影子表，chunk 正文与来源都在
 kb_chunks 里；``source`` 形如 ``sop/nginx-502.md#L12-L38``，可直接回溯到原文件的行范围。
 
 分工：
 - :func:`chunk_text`  —— 分块（按段落聚合，句末标点兜底，块间重叠）；
 - :func:`embed_texts` —— sentence-transformers 多语言模型，768 维，L2 归一化；
-- :func:`ingest`      —— 目录/文件 → 分块 → 向量化 → 入库（同 source 重导自动替换）；
-- :func:`search`      —— 按 tenant_id 过滤的 top-k 检索。
+- :func:`ingest`      —— 目录/文件 → 分块 → 向量化 → 入共享池（同 source 重导自动替换）；
+- :func:`search`      —— 全库 top-k 检索（跨租户，不按 tenant_id 过滤）；
+- :func:`migrate_to_shared` —— 老库升级：把已有 chunk 的 tenant_id 统一改成共享池。
 """
 
 from __future__ import annotations
@@ -33,6 +41,7 @@ from . import vector
 
 __all__ = [
     "EMBEDDING_DIM",
+    "SHARED_TENANT_ID",
     "DEFAULT_MODEL",
     "CHUNK_MAX_CHARS",
     "CHUNK_OVERLAP_CHARS",
@@ -48,11 +57,16 @@ __all__ = [
     "embed_texts",
     "reset_embedder",
     "ingest",
+    "migrate_to_shared",
     "search",
 ]
 
 #: 向量维度：与文档 DDL 的 ``embedding FLOAT[768]`` 硬绑定
 EMBEDDING_DIM = 768
+
+#: 共享池的 tenant_id 值：入库统一写 0，检索不按它过滤（卡 t_2c93395a）。
+#: 列本身保留——vec0 虚拟表改结构成本高，留着不碍事，以后要拆租户也不用重建表。
+SHARED_TENANT_ID = 0
 
 #: sentence-transformers 多语言模型（768 维，中英混检；可用 OPS_AGENT_EMBED_MODEL 覆盖）
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
@@ -406,18 +420,6 @@ def _like_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _require_tenant(con, tenant_id: int) -> None:
-    """租户必须真实存在（vec0 的 tenant_id 是元数据列，没有外键兜底，这里补上）。"""
-    if tenant_id <= 0:
-        raise ValueError("tenant_id 必须为正整数")
-    try:
-        row = con.execute("SELECT 1 FROM tenants WHERE id = ?", (int(tenant_id),)).fetchone()
-    except Exception:  # tenants 表不存在（裸库）时不阻塞入库
-        return
-    if row is None:
-        raise ValueError(f"tenant_id={tenant_id} 在 tenants 表里不存在（先建租户）")
-
-
 def _batched(items: list, size: int) -> Iterable[list]:
     for i in range(0, len(items), size):
         yield items[i : i + size]
@@ -426,7 +428,7 @@ def _batched(items: list, size: int) -> Iterable[list]:
 def ingest(
     paths: Iterable[str | Path],
     *,
-    tenant_id: int,
+    tenant_id: int = SHARED_TENANT_ID,
     db: str | Path | None = None,
     root: str | Path | None = None,
     max_chars: int = CHUNK_MAX_CHARS,
@@ -434,13 +436,17 @@ def ingest(
     embed: Embedder | None = None,
     batch_size: int = 32,
 ) -> IngestReport:
-    """文档导入：目录/文件 → 分块 → embedding → 写 kb_chunks。
+    """文档导入：目录/文件 → 分块 → embedding → 写 kb_chunks **共享池**。
 
+    - 知识库是共享资源（卡 t_2c93395a）：``tenant_id`` 参数**被忽略**，行一律写
+      ``tenant_id = 0``；不校验租户是否存在，也不按租户分池——传了别的值也不会报错；
     - ``source`` 写成 ``<相对路径>#L<起>-L<止>``，一条结果能点回原文件的具体行；
     - 同一 ``source`` 前缀重导时先删旧行再插新行（改文档不会留下过期 chunk）；前缀按
       **精确字符串**匹配（LIKE 通配符已转义），``a_b.md`` 不会误删 ``a.b.md`` / ``a-b.md``；
+      删除条件也不带 ``tenant_id``，老库里按租户存的同名块会被一次重导清干净；
     - 全程单库单事务/文件：半途失败不会留下「只导了一半」的文件。
     """
+    # tenant_id 故意不取值：知识库是共享资源，保留参数只为兼容老调用方（排查引擎等）。
     from .db import init_db  # 延迟导入：db 依赖 kb.ensure_schema，顶层会成环
 
     target = init_db(db) if db is not None else init_db()
@@ -451,7 +457,6 @@ def ingest(
     con = connect(target)
     con.execute("PRAGMA foreign_keys=ON")
     try:
-        _require_tenant(con, int(tenant_id))
         for file in _iter_files(list(paths)):
             rel = _source_path(file, root_path)
             try:
@@ -474,9 +479,8 @@ def ingest(
             try:
                 deleted = con.execute(
                     "DELETE FROM kb_chunks WHERE rowid IN "
-                    "(SELECT rowid FROM kb_chunks WHERE source LIKE ? ESCAPE '\\' "
-                    "AND tenant_id = ?)",
-                    (f"{_like_escape(rel)}#%", int(tenant_id)),
+                    "(SELECT rowid FROM kb_chunks WHERE source LIKE ? ESCAPE '\\')",
+                    (f"{_like_escape(rel)}#%",),
                 ).rowcount
                 for batch_start in range(0, len(chunks), batch_size):
                     con.executemany(
@@ -486,7 +490,7 @@ def ingest(
                             (
                                 chunk.text,
                                 embedding_to_blob(vectors[i]),
-                                int(tenant_id),
+                                SHARED_TENANT_ID,
                                 f"{rel}#L{chunk.start_line}-L{chunk.end_line}",
                             )
                             for i, chunk in enumerate(
@@ -507,6 +511,49 @@ def ingest(
     return report
 
 
+def migrate_to_shared(db: str | Path | None = None) -> int:
+    """老库升级：把 ``kb_chunks`` 里所有非共享租户的 chunk 归到共享池（``tenant_id = 0``）。
+
+    依据 docs/垂直Agent开发方案.md §知识库：知识库改为共享后，历史 chunk 仍留在
+    各自的 ``tenant_id`` 上，检索一旦去掉租户过滤就必须先把它们挪出来，否则
+    「迁移前 A 租户的 chunk」在共享池里根本查不到。
+
+    - vec0 虚拟表不支持 ``UPDATE``，只能「读出来 → 按条件删 → 原样回写」；
+      embedding 是 3072 字节的 float32 blob，逐字节搬运，不重新向量化；
+    - 两条写语句要么一起提交、要么一起回滚：中途失败不会留下「删了没写回去」的半库；
+    - 幂等：没有非共享行时是空操作（只多一次 count 查询），重复执行不丢数据；
+    - 库不存在直接抛 :class:`FileNotFoundError`，和检索口径一致，不顺手建空库。
+    """
+    con = connect(db)
+    try:
+        if not _table_exists(con):
+            return 0
+        rows = con.execute(
+            "SELECT rowid, content, embedding, source FROM kb_chunks WHERE tenant_id != ? "
+            "ORDER BY rowid",
+            (SHARED_TENANT_ID,),
+        ).fetchall()
+        if not rows:
+            return 0
+        try:
+            con.execute("DELETE FROM kb_chunks WHERE tenant_id != ?", (SHARED_TENANT_ID,))
+            con.executemany(
+                "INSERT INTO kb_chunks(content, embedding, tenant_id, source) "
+                "VALUES (?, ?, ?, ?)",
+                [
+                    (row["content"], bytes(row["embedding"]), SHARED_TENANT_ID, row["source"])
+                    for row in rows
+                ],
+            )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        return len(rows)
+    finally:
+        con.close()
+
+
 # ---------------------------------------------------------------------- 检索
 
 
@@ -519,16 +566,23 @@ def _similarity(distance: float) -> float:
 def search(
     query: str,
     *,
-    tenant_id: int,
+    tenant_id: int = SHARED_TENANT_ID,
     k: int = 5,
     db: str | Path | None = None,
     embed: Embedder | None = None,
 ) -> list[dict]:
-    """top-k 检索：**只在给定 tenant_id 内**召回，返回 chunk 正文与来源。
+    """top-k 检索：**全库召回**（跨租户），返回 chunk 正文与来源。
+
+    知识库是共享资源（卡 t_2c93395a）：SQL 里没有 ``tenant_id`` 条件，``tenant_id``
+    入参**被忽略**——排查引擎等老调用方还按租户传值，忽略而不是报错，避免一次改动
+    把别的模块改崩。
 
     返回项：``rowid`` / ``content`` / ``source`` / ``tenant_id`` / ``distance`` / ``similarity``。
-    ``source`` 形如 ``sop/nginx-502.md#L12-L38``，即「文件 + 行范围」。
+    ``source`` 形如 ``sop/nginx-502.md#L12-L38``，即「文件 + 行范围」；``tenant_id``
+    是列的原值（共享池与迁移后的行都是 0，未迁移的老行仍是原来的租户 id），
+    只作元数据回显，不代表过滤结果。
     """
+    # tenant_id 故意不取值：知识库是共享资源，保留参数只为兼容老调用方（排查引擎等）。
     text = (query or "").strip()
     if not text:
         raise ValueError("query 不能为空")
@@ -544,9 +598,8 @@ def search(
         try:
             rows = con.execute(
                 "SELECT rowid, content, source, tenant_id, distance FROM kb_chunks "
-                "WHERE embedding MATCH ? AND k = ? AND tenant_id = ? "
-                "ORDER BY distance",
-                (blob, int(k), int(tenant_id)),
+                "WHERE embedding MATCH ? AND k = ? ORDER BY distance",
+                (blob, int(k)),
             ).fetchall()
         except sqlite3.Error as exc:
             raise KnowledgeBaseUnavailable(f"kb_chunks 检索失败：{exc}") from exc
