@@ -1,8 +1,9 @@
-"""数据层验收：9 张业务表 + kb_chunks 向量表 + WAL 模式 + `ops-agent init-db` 幂等。
+"""数据层验收：10 张业务表 + kb_chunks 向量表 + WAL 模式 + `ops-agent init-db` 幂等。
 
 依据 docs/垂直Agent数据库-SQLite模式.md：
 - §选型  「SQLite（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志全进一个 db 文件」
-- §表结构 九张表逐字段照抄（含 servers.port DEFAULT 22 与外键）+ kb_chunks（vec0 虚拟表）
+- §表结构 逐字段照抄（含 servers.port DEFAULT 22 与外键）+ kb_chunks（vec0 虚拟表）
+  + model_configs（全局模型池，卡 t_65f20486；无 tenant_id，系统级配置）
 - §运维  「连接：Python sqlite3 标准库，WAL 模式（PRAGMA journal_mode=WAL）」
 
 kb_chunks 是 sqlite-vec 的 vec0 虚拟表，列名/维度逐字照文档；它由知识库卡（ops_agent/kb.py）
@@ -56,6 +57,22 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
         "updated_by",
     ],
     "role_servers": ["role", "server_id", "created_at"],
+    # 全局模型池（模型配置卡 t_65f20486）：没有 tenant_id——系统级配置，不按租户分；
+    # 「同一时刻最多一条 enabled=1」由部分唯一索引 ux_model_configs_enabled 在库级兜住
+    "model_configs": [
+        "id",
+        "name",
+        "protocol",
+        "base_url",
+        "model",
+        "api_key_blob",
+        "max_tokens",
+        "temperature",
+        "enabled",
+        "created_at",
+        "updated_at",
+        "updated_by",
+    ],
 }
 
 # 文档 §表结构 —— 外键：(子表, 子表列, 父表)
@@ -541,7 +558,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "表（10）" in out.stdout  # 表（10）：9 张业务表 + kb_chunks
+    assert "表（11）" in out.stdout  # 表（11）：10 张业务表 + kb_chunks
 
     con = _connect(target)
     try:
