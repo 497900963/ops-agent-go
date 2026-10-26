@@ -58,6 +58,16 @@ def test_static_files_ship_inside_package():
     assert (static / "index.html").is_file(), f"缺少打包进包内的静态产物：{static}"
 
 
+def test_static_export_is_real_next_build():
+    """首页必须是 Next.js static export，而不是骨架期占位页。"""
+    import ops_agent
+
+    static = Path(ops_agent.__file__).resolve().parent / "static"
+    html = (static / "index.html").read_text(encoding="utf-8")
+    assert "/_next/static/" in html
+    assert (static / "_next").is_dir()
+
+
 def test_cli_serve_entrypoint_installed():
     """`ops-agent serve` 可执行：--help 里有 serve 子命令（真正起进程的验证在 README 手工步骤）。"""
     exe = shutil.which("ops-agent") or str(Path(sys.executable).parent / "ops-agent")
