@@ -6,6 +6,7 @@
 - ``ops-agent init-age-key`` 生成凭证加密用的 age 密钥（私钥落 0600 文件，不进 db）
 - ``ops-agent credential-set`` 录入/轮换服务器凭证（age 加密后写 encrypted_blob）
 - ``ops-agent credential-test`` 解密凭证并用它真连一次 SSH（联调自检）
+- ``ops-agent upgrade``    远程升级（备份 → 装新 wheel → init-db → 重启；失败自动回滚）
 - ``ops-agent serve``      一条命令起页面 + 接口
 
 一个 uvicorn 进程同时做两件事（依据 docs/垂直Agent数据库-SQLite模式.md §打包）：
@@ -19,13 +20,28 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
-from pathlib import Path
+import urllib.request
+import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+from urllib.parse import quote, urlsplit
 
 from . import __version__
-from .config import age_identity_path, db_path, default_host, default_port
+from .config import (
+    PACKAGE_DIR,
+    age_identity_path,
+    data_dir,
+    db_path,
+    default_host,
+    default_port,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -232,6 +248,50 @@ def build_parser() -> argparse.ArgumentParser:
         "--db",
         default=None,
         help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    upgrade = sub.add_parser(
+        "upgrade",
+        help="远程升级：备份 → 装新 wheel → init-db → 重启（失败自动装回上一版）",
+    )
+    upgrade.add_argument(
+        "--wheel",
+        required=True,
+        help="新 wheel：本地路径或 http(s)/file URL",
+    )
+    upgrade.add_argument(
+        "--db",
+        default=None,
+        help=f"库文件路径（默认 {db_path()}，也可用 OPS_AGENT_DB 覆盖）",
+    )
+    upgrade.add_argument(
+        "--backup-dir",
+        default=None,
+        help=f"备份目录（默认 {config_backup_dir()}，也可用 {BACKUP_DIR_ENV} 覆盖）",
+    )
+    upgrade.add_argument(
+        "--previous-wheel",
+        default=None,
+        help="上一版 wheel：回滚时装它。默认读升级缓存里的记录（上次升级前自动留的）",
+    )
+    upgrade.add_argument(
+        "--service",
+        default=None,
+        help=f"systemd 服务名（默认 {DEFAULT_SERVICE_NAME}，也可用 {SERVICE_ENV} 覆盖）",
+    )
+    upgrade.add_argument(
+        "--python",
+        default=None,
+        help=f"装 wheel 用的解释器（默认当前解释器，也可用 {PYTHON_ENV} 覆盖）",
+    )
+    upgrade.add_argument(
+        "--with-deps",
+        action="store_true",
+        help="pip 连带解析依赖（默认 --no-deps：只重装 ops-agent 本身，不出网、不会重装 torch）",
+    )
+    upgrade.add_argument(
+        "--no-restart",
+        action="store_true",
+        help="装完不重启服务（Docker 里手动 docker compose up -d；升级只换文件）",
     )
     return parser
 
@@ -689,6 +749,659 @@ def kb_migrate_command(db: str | None = None) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ 远程升级
+#
+# 卡 t_1d997a58：服务器版由我们自己运维，所以升级要能在不登客户机器的前提下完成，
+# 而且每一步都留得住——先备份、失败能自动回滚、前后各留审计痕迹。
+#
+# 顺序（刻意如此）：
+#   0) 落地新 wheel（只读校验 + 复制到升级缓存）：wheel 坏了就停在这一步，
+#      不产生备份、不动库；
+#   1) 备份数据库：SQLite 走 scripts/backup-db.sh（找不到就用同一套在线备份 API），
+#      Postgres 走 pg_dump。**备份失败一律中止**，绝不裸奔升级；
+#   2) 装新 wheel 到同一环境（pip --force-reinstall --no-deps，默认不出网、不动 torch）；
+#   3) 跑 init-db：用**刚装上的**解释器以子进程跑——在进程内跑只会加载老代码的建表逻辑；
+#   4) 重启服务：systemd 走 systemctl restart；容器里**只提示** docker compose up -d，
+#      不自己重启容器（容器生命周期归编排管）。
+#   第 2/3/4 步任何一步失败 → 自动装回上一版 wheel（升级缓存里留的那份），
+#   并把备份路径打出来。
+#
+# 迁移只允许向前：回滚只回退**代码**，不回退数据变更。init-db 的迁移全是
+# IF NOT EXISTS / ADD COLUMN 这种只补不拆的写法，所以回滚后的库比老代码「新」是安全的。
+# 哪一版真做了破坏性变更，必须单独发版本说明——那不在自动回滚能兜住的范围内。
+#
+# 不做「自动检查更新并静默升级」：升级必须由人触发（卡面约定）。检查源由
+# ``ops_agent.api.version.CHECK_UPDATE_ENV`` 配置，且默认关闭。
+
+UPGRADE_AUDIT_COMMAND = "system.upgrade"
+DEFAULT_SERVICE_NAME = "ops-agent"
+SERVICE_ENV = "OPS_AGENT_SERVICE"
+PYTHON_ENV = "OPS_AGENT_PYTHON"
+BACKUP_DIR_ENV = "OPS_AGENT_BACKUP_DIR"
+UPGRADE_TIMEOUT_ENV = "OPS_AGENT_UPGRADE_TIMEOUT"
+UPGRADE_TIMEOUT_DEFAULT = 1800.0
+WHEEL_TIMEOUT_ENV = "OPS_AGENT_WHEEL_TIMEOUT"
+WHEEL_TIMEOUT_DEFAULT = 600.0
+WHEEL_CACHE_FILENAME = "upgrade.json"
+
+#: 容器标记：容器里不自己重启（换镜像靠 docker compose up -d）
+CONTAINER_MARKERS: tuple[Path, ...] = (Path("/.dockerenv"), Path("/run/.containerenv"))
+#: --wheel 只接受这些 scheme 的 URL（内网镜像 / 本地文件；不走 ftp）
+WHEEL_URL_SCHEMES = frozenset({"http", "https", "file"})
+#: scripts/backup-db.sh 相对「仓库根 / 安装根」的路径
+BACKUP_SCRIPT_RELATIVE = Path("scripts") / "backup-db.sh"
+
+
+class UpgradeError(RuntimeError):
+    """升级过程中可回滚的失败（安装、迁移、重启）。"""
+
+
+def config_backup_dir() -> Path:
+    """备份目录：``OPS_AGENT_BACKUP_DIR`` > 数据目录下的 ``backups``。
+
+    默认落在数据目录里而不是 /var/backups：systemd 装出来的 unit 只把数据目录
+    挂成可写（ReadWritePaths=$DATA_DIR），服务用户写不了系统目录。
+    """
+    override = os.environ.get(BACKUP_DIR_ENV)
+    return Path(override).expanduser() if override else data_dir() / "backups"
+
+
+def wheel_cache_dir() -> Path:
+    """升级缓存目录：每次升级把 wheel 留一份在这里，回滚时装的就是上一份。"""
+    return data_dir() / "wheels"
+
+
+def upgrade_state_path() -> Path:
+    """上次成功升级的记录文件（版本 / wheel 路径 / 时间），在升级缓存目录里。"""
+    return wheel_cache_dir() / WHEEL_CACHE_FILENAME
+
+
+def read_upgrade_state() -> dict[str, str]:
+    """读上次升级记录；文件不存在或损坏都当没有（升级缓存坏了不该拦住升级）。"""
+    try:
+        raw = json.loads(upgrade_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def current_version() -> str:
+    """当前跑的版本：优先读已安装发行版的版本（升级时装的就是它），读不到回落源码常量。"""
+    from importlib import metadata
+
+    try:
+        return metadata.version("ops-agent")
+    except metadata.PackageNotFoundError:
+        return __version__
+
+
+def in_container() -> bool:
+    """是否在容器里（决定升级完是重启进程还是只提示 docker compose up -d）。"""
+    if any(marker.exists() for marker in CONTAINER_MARKERS):
+        return True
+    try:
+        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "docker" in cgroup or "kubepods" in cgroup or "containerd" in cgroup
+
+
+def _timeout(env: str, default: float) -> float:
+    raw = os.environ.get(env)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _stamp() -> str:
+    """备份文件名用的时间戳（UTC，与 scripts/backup-db.sh 同一格式）。"""
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def _redact(text: str) -> str:
+    """把 URL 的用户名:口令段抹掉再回显（pg_dump 的报错可能带连接串）。"""
+    parsed = urlsplit(text.strip())
+    if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
+        host = parsed.netloc.split("@", 1)[1]
+        return text.replace(parsed.netloc, f"[凭据已省略]@{host}")
+    return text
+
+
+# ------------------------------------------------------- wheel（读元信息 / 落地）
+
+
+def wheel_metadata(wheel_path: Path) -> dict[str, str]:
+    """从 wheel 的 ``*.dist-info/METADATA`` 读 ``Name`` / ``Version``（不需要先安装）。
+
+    升级要记 from_version / to_version，而 to_version 在安装前就得知道——
+    从 wheel 自身读最准，不用等 pip 装完再问环境。
+    """
+    try:
+        with zipfile.ZipFile(wheel_path) as archive:
+            metas = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
+            if not metas:
+                return {}
+            text = archive.read(metas[0]).decode("utf-8", "replace")
+    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        raise UpgradeError(f"读不到 wheel 元信息 {wheel_path.name}：{exc}") from exc
+
+    info: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith(("Name:", "Version:")):
+            key, _, value = line.partition(":")
+            if value.strip():
+                info[key.strip().lower()] = value.strip()
+    return info
+
+
+def wheel_version(wheel_path: Path) -> str | None:
+    return wheel_metadata(wheel_path).get("version")
+
+
+def resolve_wheel(source: str, cache_dir: Path) -> Path:
+    """把 ``--wheel`` 的 path|url 落到升级缓存目录，返回本地 wheel 路径。
+
+    为什么要复制而不是原地用：升级成功后这份 wheel 要留作「上一版」供回滚，
+    而用户给的临时路径（或 URL）升级完可能就没了。复制进缓存是唯一能回滚的前提。
+    """
+    scheme = source.split(":", 1)[0].lower()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if scheme in WHEEL_URL_SCHEMES:
+        target = urlsplit(source)
+        basename = Path(target.path).name or f"ops-agent-{_stamp()}.whl"
+        if not basename.endswith(".whl"):
+            raise UpgradeError(f"URL 指向的不是 wheel：{basename}")
+        try:
+            with urllib.request.urlopen(
+                source, timeout=_timeout(WHEEL_TIMEOUT_ENV, WHEEL_TIMEOUT_DEFAULT)
+            ) as response:
+                data = response.read()
+        except (OSError, ValueError) as exc:
+            raise UpgradeError(f"下载 wheel 失败 {source}：{_redact(str(exc))}") from exc
+    else:
+        local = Path(source).expanduser()
+        if not local.is_file():
+            raise UpgradeError(f"wheel 不存在：{local}")
+        if local.suffix != ".whl":
+            raise UpgradeError(f"不是 wheel（需要 .whl）：{local}")
+        basename = local.name
+        try:
+            data = local.read_bytes()
+        except OSError as exc:
+            raise UpgradeError(f"读不到 wheel {local}：{exc}") from exc
+
+    if len(data) < 128:  # 一个合法 wheel 不可能这么小（至少一个 zip 尾 + dist-info）
+        raise UpgradeError(f"wheel 内容过小，不像合法制品：{basename}（{len(data)} 字节）")
+
+    dest = cache_dir / basename
+    try:
+        dest.write_bytes(data)
+    except OSError as exc:
+        raise UpgradeError(f"写升级缓存失败 {cache_dir}：{exc}") from exc
+    return dest
+
+
+def find_backup_script() -> Path | None:
+    """找 ``scripts/backup-db.sh``；找不到返回 None（退回内置在线备份）。
+
+    优先级：``OPS_AGENT_BACKUP_SCRIPT`` > 仓库根 / 安装根下的 scripts/。
+    注意 wheel 里不带 scripts/（pyproject 只打包 ops_agent 包），所以线上经常找不到——
+    这时走 :func:`_backup_sqlite_inline`，用的是和脚本**同一套** sqlite 在线备份 API。
+    """
+    override = os.environ.get("OPS_AGENT_BACKUP_SCRIPT")
+    if override:
+        candidate = Path(override).expanduser()
+        return candidate if candidate.is_file() else None
+    for root in (PACKAGE_DIR.parent, PACKAGE_DIR.parent.parent):
+        candidate = root / BACKUP_SCRIPT_RELATIVE
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _backup_sqlite_inline(db_file: Path, backup_dir: Path, stamp: str) -> Path:
+    """scripts/backup-db.sh 不在时的备份：sqlite 在线备份 API + integrity_check。
+
+    和脚本的做法完全一致（同一个读事务里拷出一致快照，服务运行中也能安全执行），
+    只是不走子进程。备份产物 journal_mode 改成 DELETE，让它自成一个单文件、不依赖 -wal。
+    """
+    out = backup_dir / f"ops-agent-{stamp}.db"
+    source_uri = f"file:{quote(str(db_file), safe='/')}?mode=ro"
+    src = sqlite3.connect(source_uri, uri=True)
+    dst = sqlite3.connect(str(out))
+    try:
+        with dst:
+            src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")
+        integrity = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        dst.close()
+        src.close()
+    if integrity != "ok":
+        raise UpgradeError(f"备份完整性检查失败：{integrity}")
+    os.chmod(out, 0o600)  # 备份里有密码哈希，权限收窄
+    return out
+
+
+def backup_database(db_file: Path, backup_dir: Path) -> Path:
+    """升级前备份：SQLite 走 scripts/backup-db.sh（缺脚本则用在线备份 API），Postgres 走 pg_dump。
+
+    返回备份产物路径。备份产物权限 0600（里面有密码哈希），目录 0700。
+    **连接串绝不打印**：pg_dump 的报错也先过一遍 :func:`_redact`。
+    """
+    from .api.version import db_backend  # 延迟导入：版本模块带 fastapi，别拉进 CLI 顶层
+
+    backend = db_backend()
+    stamp = _stamp()
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(backup_dir, 0o700)
+
+    if backend == "postgres":
+        return _backup_postgres(backup_dir, stamp)
+    if backend != "sqlite":
+        raise UpgradeError(f"数据库后端 {backend!r} 不支持自动备份，先手工备份再升级")
+
+    if not db_file.is_file():
+        raise UpgradeError(f"数据库不存在：{db_file}（先执行 ops-agent init-db）")
+
+    script = find_backup_script()
+    if script is not None:
+        # 脚本负责打印产物路径；这里按目录里最新的 ops-agent-*.db 取产物
+        cmd = ([str(script)] if os.access(script, os.X_OK) else ["bash", str(script)]) + [
+            str(db_file),
+            str(backup_dir),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=UPGRADE_TIMEOUT_DEFAULT)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise UpgradeError(f"备份脚本执行失败 {script.name}：{_redact(str(exc))}") from exc
+        if proc.returncode != 0:
+            raise UpgradeError(
+                f"备份脚本退出码 {proc.returncode}："
+                f"{_redact((proc.stderr or proc.stdout or '').strip()[-500:])}"
+            )
+        fresh = sorted(
+            (p for p in backup_dir.glob("ops-agent-*.db") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if not fresh:
+            raise UpgradeError("备份脚本执行成功但没有产生备份文件")
+        return fresh[-1]
+    return _backup_sqlite_inline(db_file, backup_dir, stamp)
+
+
+def _backup_postgres(backup_dir: Path, stamp: str) -> Path:
+    """Postgres 备份：pg_dump 导出 SQL 文件（带 --clean，可原样回灌）。"""
+    from .store import resolve_db_url
+
+    pg_dump = shutil.which("pg_dump")
+    if not pg_dump:
+        raise UpgradeError("没找到 pg_dump，无法备份 Postgres；先装 postgresql-client 再升级")
+    out = backup_dir / f"ops-agent-pg-{stamp}.sql"
+    # 连接串只能走命令行参数（pg_dump 只接受这个入口），但**绝不回显**：报错先脱敏
+    try:
+        proc = subprocess.run(
+            [pg_dump, resolve_db_url(), "--clean", "--if-exists", "-f", str(out)],
+            capture_output=True,
+            text=True,
+            timeout=UPGRADE_TIMEOUT_DEFAULT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpgradeError(f"pg_dump 执行失败：{_redact(str(exc))}") from exc
+    if proc.returncode != 0:
+        raise UpgradeError(f"pg_dump 退出码 {proc.returncode}：{_redact((proc.stderr or '').strip()[-500:])}")
+    if not out.is_file() or not out.stat().st_size:
+        raise UpgradeError("pg_dump 执行成功但没有产生备份文件")
+    os.chmod(out, 0o600)
+    return out
+
+
+# ------------------------------------------------------------ pip / 迁移 / 重启
+
+
+def pip_install_command(python: str, wheel_path: Path, *, with_deps: bool = False) -> list[str]:
+    """装 wheel 的命令行。
+
+    默认 ``--no-deps``：只 reinstall ops-agent 本身。不加它的话 ``--force-reinstall``
+    会连带重装 torch 之类的重依赖——内网机器出不了网、还要重下几个 G，升级直接失败。
+    依赖确实变了时用 ``--with-deps`` 显式打开。
+    """
+    cmd = [str(python), "-m", "pip", "install", "--force-reinstall", "--no-cache-dir"]
+    if not with_deps:
+        cmd.append("--no-deps")
+    cmd.append(str(wheel_path))
+    return cmd
+
+
+def _tail(text: str, limit: int) -> str:
+    return "\n".join((text or "").strip().splitlines()[-limit:])
+
+
+def pip_install(python: str, wheel_path: Path, with_deps: bool = False) -> None:
+    """把 wheel 装进 ``python`` 所在的环境；非 0 退出码抛 :class:`UpgradeError`。"""
+    cmd = pip_install_command(python, wheel_path, with_deps=with_deps)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_timeout(UPGRADE_TIMEOUT_ENV, UPGRADE_TIMEOUT_DEFAULT),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpgradeError(f"pip 安装超时或无法启动（{wheel_path.name}）：{_redact(str(exc))}") from exc
+    if proc.returncode != 0:
+        raise UpgradeError(
+            f"pip 安装失败（退出码 {proc.returncode}）：{_tail(proc.stdout or proc.stderr, 10)}"
+        )
+    print(_tail(proc.stdout, 3))
+
+
+def migrate_database(python: str, db_file: Path) -> None:
+    """用**刚装上的**解释器以子进程跑一遍 init-db（幂等补表 / 向前迁移）。
+
+    刻意不在当前进程里调 ``init_db_command``：pip 已经换掉了磁盘上的代码，
+    而当前进程内存里还是老模块——只有新起一个解释器才会加载新版的建表与迁移逻辑。
+    """
+    cmd = [str(python), "-m", "ops_agent.cli", "init-db", "--db", str(db_file)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_timeout(UPGRADE_TIMEOUT_ENV, UPGRADE_TIMEOUT_DEFAULT),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpgradeError(f"init-db 超时或无法启动：{_redact(str(exc))}") from exc
+    if proc.returncode != 0:
+        raise UpgradeError(f"init-db 迁移失败（退出码 {proc.returncode}）：{_tail(proc.stdout, 10)}")
+    for line in _tail(proc.stdout, 2).splitlines():
+        print(f"[ops-agent] {line}")
+
+
+def restart_service(service: str) -> None:
+    """systemd 重启；没有 systemctl（容器 / 本地调试）时只提示，不算失败。"""
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        print("[ops-agent] 没找到 systemctl，跳过重启：请自己重启服务进程")
+        return
+    try:
+        proc = subprocess.run([systemctl, "restart", service], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise UpgradeError(f"systemctl restart {service} 无法执行：{_redact(str(exc))}") from exc
+    if proc.returncode != 0:
+        raise UpgradeError(
+            f"systemctl restart {service} 失败（退出码 {proc.returncode}）：{_tail(proc.stderr, 5)}"
+        )
+    print(f"[ops-agent] 已重启 {service}")
+
+
+# -------------------------------------------------------------------- 审计留痕
+
+
+def record_upgrade_audit(
+    db_file: Path,
+    *,
+    from_version: str,
+    to_version: str | None,
+    result: str,
+    backup: str | None = None,
+    error: str | None = None,
+    started_at: str,
+    finished_at: str,
+) -> None:
+    """给这次升级写一条 ``audit_logs``（``command = system.upgrade``）。
+
+    为什么**不**走 ``audit.record()``：那个函数强制 ``tenant_id`` 非空（多租户隔离键），
+    但升级是**平台级**动作，不属于任何租户——硬塞一个租户 id，会把某个客户的审计页
+    污染成「平台升级记录」。这里直接 INSERT ``tenant_id = NULL``：外键允许 NULL，
+    append-only 触发器照常在库层生效（只插不改的兜底与用哪个写入函数无关）；而
+    ``list_logs`` 一律带 ``tenant_id = ?`` 过滤，所以这条系统记录不会出现在任何租户的
+    审计列表里。要查它：``SELECT * FROM audit_logs WHERE command = 'system.upgrade'``。
+    """
+    from . import audit  # 延迟导入：保持 CLI 顶层轻量
+
+    detail = {
+        "from_version": from_version,
+        "to_version": to_version,
+        "result": result,
+        "started_at": started_at,
+        "finished_at": finished_at,
+    }
+    if backup:
+        detail["backup"] = backup
+    if error:
+        detail["error"] = _redact(error)[:500]
+    conn = audit.connect(str(db_file))
+    try:
+        conn.execute(
+            "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
+            "VALUES (NULL, NULL, NULL, ?, ?, ?)",
+            (
+                UPGRADE_AUDIT_COMMAND,
+                json.dumps(detail, ensure_ascii=False, sort_keys=True),
+                finished_at,
+            ),
+        )
+    except sqlite3.Error as exc:
+        # 审计写不进去不能把「已经升级成功」变成一次报错：只提示，不改退出码
+        print(f"[ops-agent] 警告：审计日志写入失败（{exc}），升级结果已在上面输出", file=sys.stderr)
+    finally:
+        conn.close()
+
+
+def _rollback(
+    *,
+    interpreter: str,
+    previous: Path | None,
+    no_deps: bool,
+    do_install: Callable[[str, Path, bool], None],
+    do_restart: Callable[[str], None],
+    service_name: str,
+    restart: bool,
+) -> bool:
+    """装回上一版 wheel；成功返回 True。回滚不再跑 init-db（迁移只允许向前）。"""
+    if previous is None:
+        print(
+            "[ops-agent] ✗ 没有上一版 wheel，无法回滚；请手工装回旧 wheel 或从备份恢复",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        do_install(interpreter, previous, no_deps)
+    except UpgradeError as exc:
+        print(f"[ops-agent] ✗ 回滚安装也失败了：{exc}", file=sys.stderr)
+        print(f"[ops-agent] 请手工装回：{previous}", file=sys.stderr)
+        return False
+    print(f"[ops-agent] 已装回上一版：{previous.name}")
+    # 回滚后重启，让服务跑回旧代码（容器里不自己重启）
+    if restart and not in_container():
+        try:
+            do_restart(service_name)
+        except UpgradeError as exc:
+            print(f"[ops-agent] ✗ 回滚后重启失败：{exc}；请手动重启 {service_name}", file=sys.stderr)
+    return True
+
+
+def run_upgrade(
+    *,
+    wheel: str,
+    db: str | Path | None = None,
+    backup_dir: str | Path | None = None,
+    service: str | None = None,
+    restart: bool = True,
+    previous_wheel: str | Path | None = None,
+    python: str | Path | None = None,
+    with_deps: bool = False,
+    install: Callable[[str, Path, bool], None] | None = None,
+    migrate: Callable[[str, Path], None] | None = None,
+    restart_service_fn: Callable[[str], None] | None = None,
+) -> int:
+    """升级主流程；返回进程退出码。
+
+    退出码：``0`` 升级成功；``2`` 没动过环境就停下了（wheel 不对 / 备份失败）；
+    ``1`` 升级尝试过但没成（已回滚，或回滚也不可用）。
+
+    ``install`` / ``migrate`` / ``restart_service_fn`` 是三个外部副作用的注入点，
+    默认是真实实现。测试用假实现替换它们——这三步会真的改线上环境、重装依赖、
+    重启进程，是唯一不能放进测试里的动作。备份、wheel 校验、升级缓存、审计写入
+    在测试里都走真实现。
+    """
+    do_install = install or pip_install
+    do_migrate = migrate or migrate_database
+    do_restart = restart_service_fn or restart_service
+
+    started_at = _now_iso()
+    interpreter = str(Path(python).expanduser()) if python else os.environ.get(PYTHON_ENV) or sys.executable
+    service_name = service or os.environ.get(SERVICE_ENV) or DEFAULT_SERVICE_NAME
+    db_file = db_path(db)
+    cache_dir = wheel_cache_dir()
+    target_backup_dir = Path(backup_dir).expanduser() if backup_dir else config_backup_dir()
+
+    print(f"[ops-agent] 升级开始：{wheel}")
+
+    # 0. 先落地新 wheel——坏了就在这停，不产生备份、不动库
+    try:
+        new_wheel = resolve_wheel(wheel, cache_dir)
+    except UpgradeError as exc:
+        print(f"[ops-agent] ✗ {exc}", file=sys.stderr)
+        return 2
+    metadata = wheel_metadata(new_wheel)
+    package_name = metadata.get("name")
+    if package_name and package_name.lower().replace("-", "_") != "ops_agent":
+        print(f"[ops-agent] ✗ 这个 wheel 是 {package_name}，不是 ops-agent，已中止", file=sys.stderr)
+        return 2
+    new_version = metadata.get("version")
+    from_version = current_version()
+    print(f"[ops-agent] 当前版本 {from_version} → wheel 版本 {new_version or 'unknown'}")
+
+    # 回滚用的上一版：显式 --previous-wheel 优先，否则读升级缓存
+    previous: Path | None
+    if previous_wheel:
+        candidate = Path(previous_wheel).expanduser().resolve()
+        if not candidate.is_file():
+            print(f"[ops-agent] ✗ --previous-wheel 不存在：{candidate}", file=sys.stderr)
+            return 2
+        previous = candidate
+    else:
+        recorded = read_upgrade_state().get("wheel")
+        previous = Path(recorded) if recorded and Path(recorded).is_file() else None
+    if previous is None:
+        print(
+            "[ops-agent] 警告：没有上一版 wheel 的缓存，安装或迁移失败时将无法自动回滚"
+            "（可用 --previous-wheel 指定）",
+            file=sys.stderr,
+        )
+
+    # 1. 备份——失败一律中止
+    try:
+        backup_path = backup_database(db_file, target_backup_dir)
+    except UpgradeError as exc:
+        print(f"[ops-agent] ✗ 备份失败，已中止（没动库、没装包）：{exc}", file=sys.stderr)
+        return 2
+    backup_text = str(backup_path)
+    print(f"[ops-agent] 备份完成：{backup_text}")
+
+    result = "success"
+    error: str | None = None
+
+    # 2 + 3. 装新包 → 迁移
+    try:
+        do_install(interpreter, new_wheel, with_deps)
+        print(f"[ops-agent] 已安装：{new_wheel.name}")
+        do_migrate(interpreter, db_file)
+        print("[ops-agent] init-db 完成（幂等补表 / 向前迁移）")
+    except UpgradeError as exc:
+        error = str(exc)
+        print(f"[ops-agent] ✗ {error}", file=sys.stderr)
+        result = "rolled_back" if _rollback(
+            interpreter=interpreter, previous=previous, no_deps=not with_deps,
+            do_install=do_install, do_restart=do_restart,
+            service_name=service_name, restart=restart,
+        ) else "failed"
+    else:
+        # 4. 重启（容器里只提示，不自己重启容器）
+        if in_container():
+            print("[ops-agent] 检测到容器环境：不自己重启容器，请在宿主机执行 docker compose up -d")
+        elif not restart:
+            print("[ops-agent] 已跳过重启（--no-restart）：请手动重启服务进程")
+        else:
+            try:
+                do_restart(service_name)
+            except UpgradeError as exc:
+                error = str(exc)
+                print(f"[ops-agent] ✗ {error}", file=sys.stderr)
+                result = "rolled_back" if _rollback(
+                    interpreter=interpreter, previous=previous, no_deps=not with_deps,
+                    do_install=do_install, do_restart=do_restart,
+                    service_name=service_name, restart=restart,
+                ) else "failed"
+
+    # 成功才更新升级缓存（下次升级的「上一版」就是这次装的）
+    if result == "success":
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            state = {"version": new_version or "", "wheel": str(new_wheel), "installed_at": _now_iso()}
+            upgrade_state_path().write_text(
+                json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        except OSError as exc:
+            print(f"[ops-agent] 警告：升级记录写入失败（{exc}），下次将无法自动回滚", file=sys.stderr)
+
+    record_upgrade_audit(
+        db_file,
+        from_version=from_version,
+        to_version=new_version,
+        result=result,
+        backup=backup_text,
+        error=error,
+        started_at=started_at,
+        finished_at=_now_iso(),
+    )
+
+    finished = {
+        "success": "升级完成",
+        "rolled_back": "升级失败，已回滚到上一版",
+        "failed": "升级失败，且未能自动回滚",
+    }[result]
+    print(f"[ops-agent] {finished}：{from_version} → {new_version or 'unknown'}（result={result}）")
+    print(f"[ops-agent] 数据库备份：{backup_text}")
+    if result != "success":
+        print("[ops-agent] 数据迁移只向前不回退：库已是向前迁移过的状态，需要回数据请用上面的备份恢复")
+    return 0 if result == "success" else 1
+
+
+def upgrade_command(
+    *,
+    wheel: str,
+    db: str | None = None,
+    backup_dir: str | None = None,
+    service: str | None = None,
+    restart: bool = True,
+    previous_wheel: str | None = None,
+    python: str | None = None,
+    with_deps: bool = False,
+) -> int:
+    """`ops-agent upgrade --wheel <path|url>`：备份 → 装新 wheel → init-db → 重启，失败自动回滚。
+
+    只由人触发，没有自动检查更新 / 静默升级（卡面约定）。
+    """
+    return run_upgrade(
+        wheel=wheel,
+        db=db,
+        backup_dir=backup_dir,
+        service=service,
+        restart=restart,
+        previous_wheel=previous_wheel,
+        python=python,
+        with_deps=with_deps,
+    )
+
+
 def serve(host: str, port: int, reload: bool) -> int:
     import uvicorn
 
@@ -772,6 +1485,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "serve":
         return serve(args.host, args.port, args.reload)
+    if args.command == "upgrade":
+        return upgrade_command(
+            wheel=args.wheel,
+            db=args.db,
+            backup_dir=args.backup_dir,
+            service=args.service,
+            restart=not args.no_restart,
+            previous_wheel=args.previous_wheel,
+            python=args.python,
+            with_deps=args.with_deps,
+        )
 
     parser.print_help()
     return 0

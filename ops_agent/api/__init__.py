@@ -18,21 +18,39 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from .. import __version__, config
+# 注意别名必须带 `_module` 后缀：下面的 `from .auth import ...` 会让导入机制把同名
+# 子模块 `ops_agent.api.auth` 写进本包模块的属性（也就是本文件的 globals），
+# 若用裸名 `auth` 会把它静默盖掉，指向 api 自己的 auth 子模块而不是 ``ops_agent.auth``。
+from .. import auth as auth_module
 from .audit_logs import router as audit_logs_router
 from .auth import router as auth_router
 from .credentials import router as credentials_router
 from .kb import router as kb_router
 from .overview import router as overview_router
+from .roles import router as roles_router
 from .servers import router as servers_router
 from .tasks import router as tasks_router
 from .tenants import router as tenants_router
 from .users import router as users_router
+from .version import PUBLIC_PATHS as VERSION_PUBLIC_PATHS
+from .version import router as version_router
 
 #: 只有 server 版才注册的管理路由：单机版没有用户/角色，装进去就等于给运维电脑开了
 #: 一个无人管理的建号入口（单机版唯一的账号是内置账号，不该能通过接口再造一个）。
-#: 下一卡把 ``/opsapi/roles*``（角色管理）与 ``role_servers`` 授权路由加进这个 tuple 即可，
-#: 不用改 :func:`build_router`。
-SERVER_ONLY_ROUTERS: tuple[APIRouter, ...] = (users_router,)
+#: ``roles_router``（卡 t_2dec723c）是角色→服务器授权：单机版没有角色概念，
+#: 授权列表照抄就是给运维电脑多开一个无意义的面板。
+#: 新增 server-only 路由时往这个 tuple 里加一行即可，不用改 :func:`build_router`。
+SERVER_ONLY_ROUTERS: tuple[APIRouter, ...] = (users_router, roles_router)
+
+# ------------------------------------------------------------------ 免登录白名单
+#
+# 版本探针（卡 t_1d997a58）不需要登录：远程排障的第一步是知道线上跑的是哪一版，
+# 那时候运维往往还没拿到登录凭证。
+# 白名单常量在 ``ops_agent/auth.py``（不在本卡文件域），所以在这里把路由自己声明的
+# 免登录路径并进 ``auth_module.PUBLIC_API_PATHS``——``install_auth()`` 的中间件每次请求都
+# 重新读这个集合，运行期替换立即生效，不需要动 auth.py。新增免登录路由时同样在这里
+# 声明，不要散落到各个路由模块里。
+auth_module.PUBLIC_API_PATHS = auth_module.PUBLIC_API_PATHS | VERSION_PUBLIC_PATHS
 
 
 def _health() -> dict[str, str]:
@@ -53,6 +71,10 @@ def build_router(mode: str | None = None) -> APIRouter:
     router = APIRouter(prefix="/opsapi")
 
     router.add_api_route("/health", _health, methods=["GET"], summary="健康检查", tags=["meta"])
+
+    # 版本探针：version / git_sha / build_time / mode / db_backend，免登录（卡 t_1d997a58）。
+    # 两个 mode 都注册——远程看版本不分产品线，也不涉及用户/角色数据。
+    router.include_router(version_router)
 
     # 登录 / 登出 / 当前用户（账号由管理员建，没有注册/OAuth 接口）
     router.include_router(auth_router)
