@@ -130,6 +130,12 @@ def seeded_db(tmp_path):
                 (3, 2, "globex-01", "10.9.0.1", 22, "ops", _iso()),
             ],
         )
+        # 角色→服务器授权（卡 t_2dec723c）：member 默认看不到任何机器。本文件验的是总览
+        # 的组装与租户隔离，不是角色授权，所以把三台机器全授给 member，保持原有语义
+        con.executemany(
+            "INSERT INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
+            [("member", sid, _iso()) for sid in (1, 2, 3)],
+        )
         con.executemany(
             "INSERT INTO audit_logs (id, tenant_id, user_id, server_id, command, result, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -321,7 +327,8 @@ def test_overview_route_maps_missing_db_to_503(tmp_path, monkeypatch):
 
     from ops_agent.api.overview import overview as overview_route
 
+    # 路由签名是 user（卡 t_2dec723c 起要拿 role 算服务器授权范围），tenant_id 从会话里取
     with pytest.raises(HTTPException) as excinfo:
-        overview_route(tenant=1)
+        overview_route(user=auth.SessionUser(user_id=1, username="alice", tenant_id=1))
     assert excinfo.value.status_code == 503
     assert "init-db" in str(excinfo.value.detail)

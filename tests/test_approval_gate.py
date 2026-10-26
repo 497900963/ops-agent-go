@@ -57,6 +57,12 @@ def app_env(tmp_path, monkeypatch):
             "VALUES (1, 1, '本机演示机', '127.0.0.1', 22, 'ops', ?)",
             (_now(),),
         )
+        # 角色→服务器授权（卡 t_2dec723c）：alice 是 member，默认看不到任何机器。
+        # 本文件验的是审批闸门，不是授权，所以把这台机器授给 member，保持原有语义
+        con.execute(
+            "INSERT INTO role_servers (role, server_id, created_at) VALUES ('member', 1, ?)",
+            (_now(),),
+        )
         con.commit()
     finally:
         con.close()

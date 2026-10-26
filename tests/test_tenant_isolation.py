@@ -79,6 +79,12 @@ def app_env(tmp_path, monkeypatch):
                 (3, 2, "globex-db", "10.9.9.9", 22, "dba", _iso("2026-10-02")),
             ],
         )
+        # 角色→服务器授权（卡 t_2dec723c）：member 默认看不到任何机器。本文件验的是
+        # 租户隔离，不是角色授权，所以把两个租户的机器全授给 member，保持原有语义
+        con.executemany(
+            "INSERT INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
+            [("member", sid, _iso("2026-10-02")) for sid in (1, 2, 3)],
+        )
         # 凭证是加密 blob：两台机器各挂一条，用来验证「按租户数凭证」不会数到别家
         con.executemany(
             "INSERT INTO credentials (tenant_id, server_id, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",

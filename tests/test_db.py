@@ -1,8 +1,8 @@
-"""数据层验收：7 张业务表 + kb_chunks 向量表 + WAL 模式 + `ops-agent init-db` 幂等。
+"""数据层验收：9 张业务表 + kb_chunks 向量表 + WAL 模式 + `ops-agent init-db` 幂等。
 
 依据 docs/垂直Agent数据库-SQLite模式.md：
 - §选型  「SQLite（WAL 模式）：用户、租户、服务器、凭证、任务、审计日志全进一个 db 文件」
-- §表结构 七张表逐字段照抄（含 servers.port DEFAULT 22 与外键）+ kb_chunks（vec0 虚拟表）
+- §表结构 九张表逐字段照抄（含 servers.port DEFAULT 22 与外键）+ kb_chunks（vec0 虚拟表）
 - §运维  「连接：Python sqlite3 标准库，WAL 模式（PRAGMA journal_mode=WAL）」
 
 kb_chunks 是 sqlite-vec 的 vec0 虚拟表，列名/维度逐字照文档；它由知识库卡（ops_agent/kb.py）
@@ -40,8 +40,22 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
         "created_at",
         "finished_at",
     ],
-    "task_steps": ["id", "task_id", "seq", "action", "command", "output", "created_at"],
+    # task_steps.server_id（跨机器排查）排在最后：ALTER TABLE ADD COLUMN 补列只会追加到末尾，
+    # 这样老库迁移后的列顺序和新建库完全一致
+    "task_steps": ["id", "task_id", "seq", "action", "command", "output", "created_at", "server_id"],
     "audit_logs": ["id", "tenant_id", "user_id", "server_id", "command", "result", "created_at"],
+    "tenant_models": [
+        "tenant_id",
+        "protocol",
+        "base_url",
+        "model",
+        "api_key_blob",
+        "max_tokens",
+        "temperature",
+        "updated_at",
+        "updated_by",
+    ],
+    "role_servers": ["role", "server_id", "created_at"],
 }
 
 # 文档 §表结构 —— 外键：(子表, 子表列, 父表)
@@ -55,6 +69,8 @@ EXPECTED_FOREIGN_KEYS: list[tuple[str, str, str]] = [
     ("tasks", "user_id", "users"),
     ("task_steps", "task_id", "tasks"),
     ("audit_logs", "tenant_id", "tenants"),
+    ("tenant_models", "tenant_id", "tenants"),
+    ("role_servers", "server_id", "servers"),
 ]
 
 EXE = Path(sys.executable).parent / "ops-agent"
@@ -393,6 +409,105 @@ def test_reference_schema_keeps_the_same_index_set(fresh_db: Path):
     assert declared <= actual, f"schema.sql 声明了但 init-db 没建：{sorted(declared - actual)}"
 
 
+# ---------- tenant_models：每租户一套模型配置（卡 t_65f20486）----------
+
+
+def test_tenant_models_one_row_per_tenant(fresh_db: Path):
+    """tenant_id 是主键：一个租户只能有一行模型配置，第二行必须被主键拒绝。"""
+    con = _connect(fresh_db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        con.execute(
+            "INSERT INTO tenant_models (tenant_id, protocol, base_url, model, api_key_blob) "
+            "VALUES (1, 'anthropic', 'https://api.anthropic.com', 'claude-1', ?)",
+            (b"encrypted-by-test",),
+        )
+        con.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO tenant_models (tenant_id, protocol, base_url, model, api_key_blob) "
+                "VALUES (1, 'openai', 'https://api.openai.com', 'gpt-4', ?)",
+                (b"other-blob",),
+            )
+        # 主键冲突后原来的那一行还在（不是「先删后插」）
+        assert con.execute("SELECT COUNT(*) FROM tenant_models").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("protocol", ["claude", "ANTHROPIC", "gpt", "", "bedrock"])
+def test_tenant_models_protocol_check_rejects_unknown_values(fresh_db: Path, protocol: str):
+    """协议值域在库级兜住：只许 anthropic / openai，接口层漏了校验也写不进来。"""
+    con = _connect(fresh_db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                "INSERT INTO tenant_models (tenant_id, protocol, base_url, model, api_key_blob) "
+                "VALUES (1, ?, 'https://x', 'm', ?)",
+                (protocol, b"encrypted-by-test"),
+            )
+        assert con.execute("SELECT COUNT(*) FROM tenant_models").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("column", ["protocol", "base_url", "model", "api_key_blob"])
+def test_tenant_models_required_columns_are_not_null(fresh_db: Path, column: str):
+    """协议 / 网关 / 模型 / 密钥密文四个字段都必须有值（NOT NULL 兜住）。"""
+    con = _connect(fresh_db)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute(
+                f"INSERT INTO tenant_models (tenant_id, {column}) VALUES (1, NULL)"
+            )
+    finally:
+        con.close()
+
+
+def test_tenant_models_tenant_id_is_the_primary_key(fresh_db: Path):
+    """1:1 靠主键保证，因此 tenant_id 自带索引，不需要额外的租户索引。"""
+    con = _connect(fresh_db)
+    try:
+        info = {row["name"]: row["pk"] for row in con.execute("PRAGMA table_info(tenant_models)")}
+        assert info["tenant_id"] == 1
+        assert [k for k, pk in info.items() if pk] == ["tenant_id"]
+    finally:
+        con.close()
+
+
+def test_delete_tenant_is_blocked_while_a_model_config_exists(tmp_path: Path):
+    """删租户：配置行挡着删除（外键 + 有引用不许删），与租户卡「不级联」的口径一致。"""
+    path = db.init_db(tmp_path / "ops-agent.db")
+    con = _connect(path)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute("INSERT INTO tenants(id, name) VALUES (1, 'acme')")
+        con.execute(
+            "INSERT INTO tenant_models (tenant_id, protocol, base_url, model, api_key_blob) "
+            "VALUES (1, 'anthropic', 'https://api.anthropic.com', 'claude-1', ?)",
+            (b"encrypted-by-test",),
+        )
+        con.commit()
+        with pytest.raises(sqlite3.IntegrityError):
+            con.execute("DELETE FROM tenants WHERE id = 1")
+        # 失败的 DML 不会自动回滚：上面那句 DELETE 抛了异常但事务还开着，
+        # 而 `PRAGMA foreign_keys` 在事务里是 no-op——不回滚的话下面的 OFF 不生效，
+        # 第二次 DELETE 照样被外键拦住（用例会莫名其妙失败）
+        con.execute("ROLLBACK")
+        # 外键不允许悬空引用：手工关掉 foreign_keys 才能删，那种做法不属于任何业务路径
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute("DELETE FROM tenants WHERE id = 1")
+        con.commit()
+        assert con.execute("SELECT COUNT(*) FROM tenant_models").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
 def test_default_path_agrees_with_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """默认库与 serve / backup-db.sh 同口径，避免出现第二个库文件。"""
     target = tmp_path / "env" / "ops-agent.db"
@@ -426,7 +541,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "8" in out.stdout  # 表（8）：7 张业务表 + kb_chunks
+    assert "表（10）" in out.stdout  # 表（10）：9 张业务表 + kb_chunks
 
     con = _connect(target)
     try:

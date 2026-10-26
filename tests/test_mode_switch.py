@@ -58,6 +58,23 @@ def _login(client: TestClient, username: str) -> TestClient:
     return client
 
 
+def _grant_member_servers(db_file: Path, server_ids: list[int]) -> None:
+    """给 member 补 role_servers 授权行（卡 t_2dec723c）。
+
+    server 版上线角色授权后，member 默认一台机器都看不到；需要「member 视角下服务器
+    CRUD 能跑通」这类断言时，先把机器授给它，验的才是接口本身。
+    """
+    con = sqlite3.connect(db_file)
+    try:
+        con.executemany(
+            "INSERT OR IGNORE INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
+            [("member", server_id, "2026-10-26T00:00:00+00:00") for server_id in server_ids],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 @pytest.fixture()
 def world(tmp_path, monkeypatch):
     """``world(mode)`` → 该 mode 下的一份独立环境（独立库 + 数据目录 + 已建好的 app）。
@@ -370,7 +387,7 @@ def test_login_and_overview_in_both_modes(world, mode):
 
 @pytest.mark.parametrize("mode", ["single", "server"])
 def test_servers_crud_round_trip_in_both_modes(world, mode):
-    """服务器 CRUD 两条产品线都能跑（单机版不按角色过滤；服务器版本卡先全放）。"""
+    """服务器 CRUD 两条产品线都能跑（单机版不按角色过滤，服务器版按角色授权过滤）。"""
     env = world(mode)
     client = _login(env["client"], "solo")  # 库里 role=member
 
@@ -382,6 +399,11 @@ def test_servers_crud_round_trip_in_both_modes(world, mode):
     server = created.json()["server"]
     assert server["tenant_id"] == 1  # 会话租户，不是 mode 的全局作用域
     server_id = server["id"]
+
+    if mode == config.MODE_SERVER:
+        # 卡 t_2dec723c：server 版列表按「角色 → 服务器」授权过滤，solo 是 member，
+        # 得先给它这台机器的授权才能在列表里看到。single 版没有 role_servers，也不过滤
+        _grant_member_servers(env["db"], [server_id])
 
     listed = client.get("/opsapi/servers")
     assert listed.status_code == 200

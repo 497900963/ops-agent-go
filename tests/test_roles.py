@@ -123,6 +123,23 @@ def _set_role(db_file: Path, username: str, role: str) -> None:
         con.close()
 
 
+def _grant_servers(db_file: Path, role_name: str, server_ids: list[int]) -> None:
+    """给角色补 role_servers 授权行（卡 t_2dec723c）。
+
+    角色授权上线后 member 默认看不到任何机器，所以「member 能不能做某件事」这类用例如
+    先授权再验，验的才是权限判定本身，不是授权缺口。
+    """
+    con = sqlite3.connect(db_file)
+    try:
+        con.executemany(
+            "INSERT OR IGNORE INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
+            [(role_name, server_id, _now()) for server_id in server_ids],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 # ---------------------------------------------------- 判定矩阵：admin 放行 / member 403
 
 
@@ -200,7 +217,12 @@ def test_member_keeps_every_read_only_endpoint(path, app_env):
 
 
 def test_member_can_still_start_a_diagnosis(app_env):
-    """排查（发起）不属于管理动作：member 一样能建任务。"""
+    """排查（发起）不属于管理动作：member 一样能建任务。
+
+    卡 t_2dec723c 之后 member 只能对被授权的机器发起排查，所以先把这台机器授给它——
+    这里验的是「require_admin 不拦 member」，不是授权本身。
+    """
+    _grant_servers(app_env["db"], "member", [1])
     client = TestClient(build_app())
     _login(client, "bob", PW_BOB)
     resp = client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满"})

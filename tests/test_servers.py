@@ -50,12 +50,14 @@ def app_env(tmp_path, monkeypatch):
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
             [(1, "acme", _now()), (2, "globex", _now())],
         )
+        # alice 是 admin：服务器增删改本来就是管理动作（只有 admin 能加服务器），
+        # 本文件验的是 CRUD / 租户隔离 / 删除时的凭证与任务拦截，不是角色授权
         con.executemany(
-            "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO users (id, username, password_hash, tenant_id, created_at, role) VALUES (?, ?, ?, ?, ?, ?)",
             [
-                (1, "alice", _hashed(PASSWORD), 1, _now()),
-                (2, "bob", _hashed(BOB_PASSWORD), 2, _now()),
-                (3, "carol", _hashed(CAROL_PASSWORD), None, _now()),
+                (1, "alice", _hashed(PASSWORD), 1, _now(), "admin"),
+                (2, "bob", _hashed(BOB_PASSWORD), 2, _now(), "member"),
+                (3, "carol", _hashed(CAROL_PASSWORD), None, _now(), "member"),
             ],
         )
         # 租户 2 的机器：租户 1 的账号必须看不见、也改不动
@@ -63,6 +65,12 @@ def app_env(tmp_path, monkeypatch):
             "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (100, 2, "globex-db", "10.9.9.9", 22, "dba", _now()),
+        )
+        # bob 是 member：卡 t_2dec723c 之后 member 默认看不到任何机器，这里把这台授给他，
+        # 保持「租户隔离」这条用例的原有语义（验的是跨租户 404，不是授权缺口）
+        con.execute(
+            "INSERT INTO role_servers (role, server_id, created_at) VALUES ('member', 100, ?)",
+            (_now(),),
         )
         con.commit()
     finally:
