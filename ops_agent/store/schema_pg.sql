@@ -21,14 +21,14 @@
 -- 唯一例外是 role_servers 的两个主键列写成 NOT NULL：SQLite 的组合主键本来就不许 NULL，
 -- 所以这不是收严，而是把 SQLite 的隐含约束显式写出来（docs 同款写法）。
 --
--- 验收（在装了 pgvector 的临时 Postgres 上）：
+-- 验收（在装了 pgvector 的临时 Postgres 上；见文件末尾 §实测口径）：
 --   psql "$OPS_AGENT_DB_ADMIN_URL" -f schema_pg.sql    # 连跑两遍都必须成功（幂等）
 --   psql ... -c '\d+ kb_chunks'                        # 能看到两个 HNSW 索引
 --   psql ... -c "SET ROLE ops_agent; SELECT count(*) FROM servers;"   -- 未 SET app.tenant_id → 0
 --   psql ... -c "SET ROLE ops_agent_admin; UPDATE audit_logs SET result='x' WHERE id=1;" -- 抛异常
--- 本脚本连跑两遍 + 上述行为的自动化验证在 /tmp 的一次性校验脚本里做过
--- （环境里没有 docker / 系统 Postgres，用 WASM 版 PostgreSQL 跑的，pgvector 那三条语句
---   只能靠语法解析 + 文档口径核对，见文件末尾 §未在本环境执行的部分）。
+-- 向量一节的验收（卡 t_018d2f65）在真 Postgres 16 + pgvector 0.8.7 上跑过：
+--   scripts/accept_pgvector_e2e.py 设 OPS_AGENT_DB_URL 后一条命令跑完五项，
+--   其中包含「同一数据集下 SQLite(sqlite-vec) 与 Postgres(pgvector) 的 top-k 逐条对齐」。
 
 
 -- ================================================================ 1. 扩展
@@ -245,6 +245,10 @@ CREATE TABLE IF NOT EXISTS public.role_servers(
 -- vec0 用隐式 rowid，Postgres 没有隐式 id，所以显式给 BIGSERIAL（迁移脚本按 SQLite 的
 -- rowid 原值搬进来，两边 id 对齐）。
 -- 知识库是**共享池**（卡 t_2c93395a）：入库一律 tenant_id = 0，检索不按租户分池。
+-- 租户过滤**只有 RLS 这一道**：应用 SQL 里没有 `WHERE tenant_id =`，会话租户由
+-- ops_agent.store.postgres._scoped_session 在事务内 `SET LOCAL app.tenant_id` 设好、
+-- 交给下面 §8 的 tenant_isolation 策略执行。SQL 里唯一的 WHERE 是 `embedding IS NOT NULL`
+-- （不是租户条件，是召回口径，见下面的「NULL 行」）。
 CREATE TABLE IF NOT EXISTS public.kb_chunks(
     id         BIGSERIAL PRIMARY KEY,
     content    TEXT,
@@ -253,29 +257,78 @@ CREATE TABLE IF NOT EXISTS public.kb_chunks(
     source     TEXT
 );
 
+-- ---- 索引类型：HNSW（不选 IVFFlat）----
+-- pgvector 两条 ANN 路线里这里选 HNSW，按本仓库实际工况排：
+--   * 无需训练数据：HNSW 建索引不扫全表做聚类，**空库也能建**——这对本文件
+--     「幂等、可在空库上直接执行」的硬要求是决定性的。IVFFlat 的 lists 要靠数据量
+--     定（经验值 lists ≈ √N），空库上 lists 无从取，建出来的索引是空的、增量数据
+--     后还得 REINDEX 才有有意义召回，幂等首跑就名存实亡。
+--   * 召回 / 查询性能更好：几千条 768 维的 top-k 上 HNSW 召回与延迟都优于 IVFFlat
+--     （IVFFlat 在小数据集下 lists 设不好会直接漏聚类）。共享池规模从几十到几千，
+--     HNSW 一套参数通吃，IVFFlat 得按规模调 lists。
+--   * 代价是构建慢、内存高：HNSW 建图维护多层图，768 维下两个索引的入库写入开销
+--     约翻倍。但知识库低频批量写入，构建时间换「无需训练 + 召回更好」划算。
+--   * 增量友好：HNSW 新行直接挂到图上；IVFFlat 新行落到最近 list，数据分布漂移后
+--     召回退化、需重建。本仓库知识库会持续增删，HNSW 更稳。
+-- 综上默认 HNSW。要切 IVFFlat 得先有稳定数据量、按 √N 定 lists，并接受增量后重建。
+--
 -- 两个 HNSW 索引，操作符类不同，各管一个距离算子：
 --
---   idx_kb_chunks_embedding_hnsw         vector_l2_ops   →  `<->`（L2 距离）
---   idx_kb_chunks_embedding_hnsw_cosine  vector_cosine_ops → `<=>`（余弦距离）
+--   idx_kb_chunks_embedding_hnsw         vector_l2_ops     →  `<->`（L2 距离，应用在用）
+--   idx_kb_chunks_embedding_hnsw_cosine  vector_cosine_ops →  `<=>`（余弦距离，卡面要求）
 --
--- 为什么要两个：卡面要求建 `vector_cosine_ops` 的 HNSW；而应用侧检索
--- （ops_agent.store.postgres.search_chunks）现在写的是 `ORDER BY embedding <-> ?`，
--- 用的是 L2 算子。pgvector 的索引按**操作符类**绑定算子，`<->` 只能用 l2 类的索引——
--- 只留 cosine 一个索引的话，应用那句查询会退化成全表顺序扫描，
--- 「top-k + tenant 过滤走索引」就不成立了。等检索口径统一改成 `<=>`（余弦，
--- 向量已 L2 归一化时与 L2 同序）之后，把 l2 那个索引删掉即可。
+-- 为什么要两个：pgvector 的索引按**操作符类**绑定算子，`<->` 只能用 l2 类的索引。
+-- 只留 cosine 一个的话，search_chunks 那句 `ORDER BY embedding <-> ?` 会退化成全表顺序
+-- 扫描，top-k 走不了索引。
 --
--- 已知取舍（pgvector + RLS 的固有边界）：HNSW 是全局 ANN 索引，租户谓词在索引返回候选
--- **之后**才过滤，所以「按租户取 top-k」在**跨租户混存**时可能不足 k 条。当前口径是共享池
--- （入库一律 tenant_id = 0，检索不分池），实际不会跨租户，HNSW 是精确的；
--- 真要按租户拆池时，改成语义索引 `(tenant_id, embedding)` 而不是在这里放宽过滤。
+-- 应用侧为什么用 `<->` 而不是 `<=>`：sqlite-vec 的 `distance` 是 **L2 范数**，`<->` 才是
+-- 它的等价物。换成余弦会让两条后端的 distance / similarity 数值不一致（向量已 L2 归一化时
+-- 两个排序方向相同，但不是同一个数）——卡 t_018d2f65 要求「相同的相似度换算公式」，
+-- 所以这里跟着 sqlite-vec 走 L2。等 sqlite-vec 侧也统一改成余弦再删 l2 那个索引。
 --
 -- 代价：768 维建两个 HNSW 索引，入库写入开销约翻倍。知识库是低频批量写入，
 -- 换「两个算子都能走索引」这笔账是划算的。
+--
+-- ---- 召回：HNSW 是**近似**最近邻，不是精确的，这里写清楚别按精确理解 ----
+-- * 候选数由会话 GUC `hnsw.ef_search` 控制，pgvector 默认 40。实测 3000 条 768 维、top-5：
+--   ef=40 **漏掉真正的第 3 近邻**、换回一个更远的候选；ef=200 精确。所以应用侧把默认值抬到
+--   `DEFAULT_HNSW_EF_SEARCH = 200`，并在**每条连接**的 libpq options 里显式 SET（连接级，
+--   不写进实例配置，非 superuser 的运维账号也能跑）。sqlite-vec 是暴力精确算的，
+--   两条后端的召回等价性就靠这个旋钮，**不是自动成立的**。要调：环境变量
+--   `OPS_AGENT_PG_HNSW_EF_SEARCH`（下界 10，pgvector 自己也会钳到 10）。
+-- * 小表时规划器会直接选顺序扫描（HNSW 建图不划算），顺序扫描是精确的。实测 64 条 →
+--   Seq Scan，3000 条 → Index Scan。所以「小库精确、大库近似」是规划器自动决定的。
+-- * 租户谓词在索引返回候选**之后**才过滤（HNSW 是全局索引，认不得租户），
+--   跨租户混存时 top-k 可能被别的租户占掉候选而不足 k 条。当前是共享池（全表 tenant_id = 0），
+--   不存在这个稀释；真要按租户拆池时改成语义索引 `(tenant_id, embedding)`，
+--   而不是在这里放宽过滤。
+-- * RLS 表上规划器估行数会偏（谓词在候选之后过滤，看不到真实行数），代价估算不准时可能选错
+--   计划。要稳就把 ef_search 往上抬，别用 `enable_seqscan = off` 硬掰。
+--
+-- ---- NULL 行：为什么应用 SQL 里有 `WHERE embedding IS NOT NULL` ----
+-- embedding 列刻意留成可空（第 1 条硬边界要求列可空性与 SQLite 逐列对齐）。而
+-- `ORDER BY distance LIMIT k` 会把 NULL 排在最后、非空行不足 k 条时把 NULL 顶进 top-k；
+-- sqlite-vec 的 vec0 只索引有向量的行，空向量永远进不了结果。加这个 WHERE 是为了让两边
+-- 「空结果 / 不足 k 条」的行为一致——它不碰租户，不构成对 RLS 的旁路。
+-- ---- 建索引参数：m / ef_construction（WITH 里，建图时一次性定）----
+-- 与查询时的 `hnsw.ef_search` 不同，这俩是**建图**参数，写进索引本体、
+-- 改它们要 REINDEX 才生效（IF NOT EXISTS 跳过已存在的索引，不会自动改已有索引的参数）。
+--   m = 16
+--     每个向量在图里每层的最大连接数。↑ 召回↑ / 内存↑ / 构建慢↑。pgvector 默认就是 16。
+--     768 维向量本身已占 768×4B = 3KB，m 再往上加图连接的内存开销上升明显、
+--     对几千条规模的共享池收益递减；16 是召回与内存的平衡点。召回不足时**先抬
+--     ef_search**（查询时参数、零 REINDEX），仍漏近邻再把 m 调到 24~32 并 REINDEX。
+--   ef_construction = 128
+--     建图时探索的候选队列大小。↑ 索引质量↑ / 召回↑ / 建索引慢（约翻倍）。pgvector
+--     默认 64。这里给 128：知识库低频批量写入，用构建时间换更高的图质量与召回划算。
+--     写入更频繁就降回 64；追求极致召回可到 200~256（再往上边际收益很小）。
+-- 两个值都落在 pgvector 推荐区间，不引入额外风险；调优方向已写在每条后面。
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_embedding_hnsw
-    ON public.kb_chunks USING hnsw (embedding vector_l2_ops);
+    ON public.kb_chunks USING hnsw (embedding vector_l2_ops)
+    WITH (m = 16, ef_construction = 128);
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_embedding_hnsw_cosine
-    ON public.kb_chunks USING hnsw (embedding vector_cosine_ops);
+    ON public.kb_chunks USING hnsw (embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 128);
 CREATE INDEX IF NOT EXISTS idx_kb_chunks_tenant ON public.kb_chunks(tenant_id);
 
 
@@ -486,12 +539,33 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public FOR ROLE CURRENT_USER
     GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO ops_agent_admin;
 
 
--- ================================================================ 未在本环境执行的部分
--- 校验这台机器没有 docker、没有系统 Postgres、没有 C 编译器（编不出 pgvector），
--- 所以 pgvector 相关的三条语句没有真库执行，只做了语法解析 + 对照 pgvector 文档口径：
---   CREATE EXTENSION IF NOT EXISTS vector;                        -- 扩展名与安装方式照抄文档
---   embedding vector(768)                                         -- pgvector 固定维度类型写法
---   CREATE INDEX ... USING hnsw (embedding vector_l2_ops)         -- pgvector ≥ 0.5.0 的两个
---   CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)     -- 操作符类，名字与文档一致
--- 其余全部（建表 / 索引 / 函数 / DO 块 / RLS 策略 / 触发器 / GRANT / 幂等性）都在
--- 真 PostgreSQL 引擎（WASM 版）上连跑了两遍并做了行为断言。
+-- ================================================================ 实测口径（卡 t_018d2f65）
+-- 本文件在 **Postgres 16.14 + pgvector 0.8.7**（ARM64，本机编译安装）的真库里跑过，
+-- 不是只做语法解析。跑法（scripts/accept_pgvector_e2e.py 一条命令）：
+--
+--   环境变量（都从 shell 读，脚本不猜）：
+--     OPS_AGENT_DB_URL          应用连接，postgresql://user:pass@host:port/db
+--     OPS_AGENT_DB_ADMIN_URL    建表用，需要 CREATE EXTENSION / CREATE ROLE 权限
+--                               （未设则回落 OPS_AGENT_DB_URL）
+--     OPS_AGENT_PG_HNSW_EF_SEARCH  可选，HNSW 候选数，默认 200
+--   运行：
+--     export OPS_AGENT_DB_URL=postgresql://postgres:postgres@127.0.0.1:54329/opsagent
+--     .venv/bin/python scripts/accept_pgvector_e2e.py
+--
+-- 覆盖的内容：
+--   * 本文件连跑两遍均成功（CREATE TABLE/INDEX IF NOT EXISTS、策略与触发器显式替换）；
+--   * `CREATE EXTENSION IF NOT EXISTS vector` / `embedding vector(768)` /
+--     两个 `USING hnsw (...)` 索引全部真执行成功；
+--   * 未 `SET app.tenant_id` 时多租户表 0 行（fail-closed）；`audit_logs` 拒绝 UPDATE/DELETE；
+--   * 同一数据集下 SQLite(sqlite-vec) 与 Postgres(pgvector) 的 top-k：
+--     rowid 顺序逐条相同、字段集合与顺序相同、|d_sql - d_pg| < 1e-6（6 位小数取整后一致）；
+--   * TIMESTAMPTZ / BYTEA 往返无损；手工断开一条连接后一次重试即成功。
+--
+-- 已知限制（不是脚本或实现的缺陷，是引擎边界）：
+--   * HNSW 是近似索引：召回靠 `hnsw.ef_search`（见上面 §5 的「召回」），默认 40 在几千条
+--     的表上会漏近邻，本仓库抬到 200。要绝对精确就得全表扫（不设 HNSW 索引），
+--     sqlite-vec 那边是精确的，这是两条后端唯一的召回口径差异；
+--   * 索引的 top-k 保证只覆盖**当前 RLS 可见的行**：跨租户混存时索引候选可能被别的租户
+--     占掉（共享池口径下不存在，全表 tenant_id = 0）；
+--   * 本文件的幂等性依赖 schema 是**唯一 DDL 真源**：不要在生产上直接 UPDATE pg_proc /
+--     pg_policies 改策略，改了就失去了审计轨迹（也失去了和这里注释的一致性）。
