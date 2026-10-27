@@ -97,7 +97,8 @@ def test_criterion1_composer_and_timeline_not_plain_chat():
     assert 'body: JSON.stringify({ server_id: Number(serverId), description: text })' in src
 
     # 时间线：用 <ol class="timeline"> 按 seq 渲染步骤，而不是聊天气泡列表
-    assert '<ol className="timeline">' in src, "执行过程必须是时间线（设计三原则之三）"
+    # （允许标签上带 ref 等属性：时间线自动跟随滚动需要拿到 <ol> 本身）
+    assert re.search(r'<ol className="timeline"[^>]*>', src), "执行过程必须是时间线（设计三原则之三）"
     assert 'className={`tl-item' in src, "每个步骤要走 tl-item（带时间轴的条目）"
     assert 'key={step.id}' in src and 'task.steps.map' in src
     assert "formatClock(step.created_at)" in src, "时间线上每一步要有时间戳"
