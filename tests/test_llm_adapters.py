@@ -1463,6 +1463,10 @@ def test_real_gateway_bad_model_is_readable():
     )
     error = last_is_error(events)
     assert error.kind == ERR_HTTP
+    # 429 说明网关当时在限流（本机同时跑着派单 worker 时会撞上），此时无法判断
+    # 「坏模型名」是否被正确映射成 400/404 —— 跳过而不是判失败，避免把环境噪音当缺陷。
+    if error.status_code == 429:
+        pytest.skip(f"网关限流，本次无法验证坏模型映射：{error.message[:80]}")
     assert error.status_code in {400, 404}
 
 
