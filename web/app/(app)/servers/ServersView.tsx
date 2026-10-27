@@ -24,7 +24,7 @@
  * 提交瞬间出现在内存里，成功/失败都不留）。
  *
  * 视觉沿用上游 7442c5a 控制台：`.panel` + `.panel-head` + `.table-wrap` + `.audit-table`
- * + `.btn` / `.btn-primary` / `.btn-danger` + `.modal-overlay`。
+ * + `.primary-button` / `.ghost-button` + `.modal-overlay`。
  */
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
@@ -345,10 +345,10 @@ function ServerFormModal({
             只提交填写的字段；不填的保持原值。
           </span>
           <div className="page-actions">
-            <button className="btn btn-ghost" disabled={busy} onClick={onCancel} type="button">
+            <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="btn btn-primary" disabled={busy} type="submit" form="server-form">
+            <button className="primary-button" disabled={busy} type="submit" form="server-form">
               {busy ? <span className="spinner" aria-hidden="true" /> : null}
               {busy ? "提交中…" : editing ? "保存修改" : "登记并录入凭证"}
             </button>
@@ -375,12 +375,12 @@ function RowActions({
 }) {
   return (
     <div className="row-actions">
-      <button className="btn btn-ghost btn-sm" onClick={() => onEdit(row)} type="button">
+      <button className="ghost-button compact" onClick={() => onEdit(row)} type="button">
         编辑
       </button>
       {hasCredential ? (
         <button
-          className="btn btn-ghost btn-sm"
+          className="ghost-button compact"
           onClick={() => onDeleteCredential(row)}
           title="删除凭证（不删服务器）"
           type="button"
@@ -388,7 +388,7 @@ function RowActions({
           删凭证
         </button>
       ) : null}
-      <button className="btn btn-danger btn-sm" onClick={() => onDelete(row)} type="button">
+      <button className="ghost-button compact danger" onClick={() => onDelete(row)} type="button">
         删除
       </button>
     </div>
@@ -604,7 +604,7 @@ function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
       {role !== null && servers.length > 0 ? (
         <div className="panel-foot" style={{ display: "flex", gap: 10, alignItems: "center" }}>
           <button
-            className="btn btn-primary"
+            className="primary-button"
             disabled={!dirty || saving}
             onClick={() => void handleSave()}
             type="button"
@@ -884,11 +884,11 @@ export function ServersView() {
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn btn-ghost" disabled={busy} onClick={() => void load()} type="button">
+          <button className="ghost-button" disabled={busy} onClick={() => void load()} type="button">
             <Icon name="refresh" size={15} />
             {loading ? "刷新中…" : "刷新"}
           </button>
-          <button className="btn btn-primary" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
+          <button className="primary-button" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
             <Icon name="plus" size={16} />
             新增服务器
           </button>
@@ -901,7 +901,7 @@ export function ServersView() {
             <strong>读取服务器列表失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className="alert-detail">{error.message}</p>
           </div>
-          <button className="btn btn-ghost" type="button" onClick={() => void load()} disabled={loading}>
+          <button className="ghost-button" type="button" onClick={() => void load()} disabled={loading}>
             重试
           </button>
         </div>

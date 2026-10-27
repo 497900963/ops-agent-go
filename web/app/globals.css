@@ -3066,3 +3066,14 @@ input:focus-visible {
     align-self: flex-start;
   }
 }
+
+/* 视觉恢复（对齐 7442c5a 方言）：危险操作用 ghost 几何 + 红色语义 */
+.ghost-button.danger {
+  border-color: rgba(251, 113, 133, 0.42);
+  background: rgba(251, 113, 133, 0.14);
+  color: #ffc9d2;
+}
+.ghost-button.danger:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.62);
+  background: rgba(251, 113, 133, 0.22);
+}

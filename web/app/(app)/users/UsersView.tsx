@@ -253,10 +253,10 @@ function UserFormModal({
               : "提交成功后密码字段立刻清空、不回显。"}
           </span>
           <div className="page-actions">
-            <button className="btn btn-ghost" disabled={busy} onClick={onCancel} type="button">
+            <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="btn btn-primary" disabled={busy} type="submit" form="user-form">
+            <button className="primary-button" disabled={busy} type="submit" form="user-form">
               {busy ? <span className="spinner" aria-hidden="true" /> : null}
               {busy ? "提交中…" : isPassword ? "重置密码" : isCreate ? "建号" : "保存修改"}
             </button>
@@ -396,11 +396,11 @@ export function UsersView() {
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn btn-ghost" disabled={busy} onClick={() => void load()} type="button">
+          <button className="ghost-button" disabled={busy} onClick={() => void load()} type="button">
             <Icon name="refresh" size={15} />
             {loading ? "刷新中…" : "刷新"}
           </button>
-          <button className="btn btn-primary" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
+          <button className="primary-button" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
             <Icon name="plus" size={16} />
             新建用户
           </button>
@@ -413,7 +413,7 @@ export function UsersView() {
             <strong>读取用户列表失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className="alert-detail">{error.message}</p>
           </div>
-          <button className="btn btn-ghost" type="button" onClick={() => void load()} disabled={loading}>
+          <button className="ghost-button" type="button" onClick={() => void load()} disabled={loading}>
             重试
           </button>
         </div>
@@ -485,21 +485,21 @@ export function UsersView() {
                     <td>
                       <div className="row-actions">
                         <button
-                          className="btn btn-ghost btn-sm"
+                          className="ghost-button compact"
                           onClick={() => setModal({ mode: "edit", user: row })}
                           type="button"
                         >
                           编辑
                         </button>
                         <button
-                          className="btn btn-ghost btn-sm"
+                          className="ghost-button compact"
                           onClick={() => setModal({ mode: "password", user: row })}
                           type="button"
                         >
                           重置密码
                         </button>
                         <button
-                          className="btn btn-danger btn-sm"
+                          className="ghost-button compact danger"
                           onClick={() => void handleDelete(row)}
                           type="button"
                         >

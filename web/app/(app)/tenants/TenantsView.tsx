@@ -140,10 +140,10 @@ function TenantModal({
             删除{noun}前，先把账号与机器迁移走；否则后端会带计数 409。
           </span>
           <div className="page-actions">
-            <button className="btn btn-ghost" disabled={busy} onClick={onCancel} type="button">
+            <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="btn btn-primary" disabled={busy} type="submit">
+            <button className="primary-button" disabled={busy} type="submit">
               {busy ? <span className="spinner" aria-hidden="true" /> : null}
               {busy ? "提交中…" : isEdit ? "保存" : "创建"}
             </button>
@@ -259,11 +259,11 @@ export function TenantsView() {
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn btn-ghost" disabled={busy} onClick={() => void load()} type="button">
+          <button className="ghost-button" disabled={busy} onClick={() => void load()} type="button">
             <Icon name="refresh" size={15} />
             {loading ? "刷新中…" : "刷新"}
           </button>
-          <button className="btn btn-primary" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
+          <button className="primary-button" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
             <Icon name="plus" size={16} />
             新建{noun}
           </button>
@@ -276,7 +276,7 @@ export function TenantsView() {
             <strong>读取{noun}列表失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className="alert-detail">{error.message}</p>
           </div>
-          <button className="btn btn-ghost" type="button" onClick={() => void load()} disabled={loading}>
+          <button className="ghost-button" type="button" onClick={() => void load()} disabled={loading}>
             重试
           </button>
         </div>
@@ -333,14 +333,14 @@ export function TenantsView() {
                     <td>
                       <div className="row-actions">
                         <button
-                          className="btn btn-ghost btn-sm"
+                          className="ghost-button compact"
                           onClick={() => setModal({ mode: "edit", tenant: row })}
                           type="button"
                         >
                           改名
                         </button>
                         <button
-                          className="btn btn-danger btn-sm"
+                          className="ghost-button compact danger"
                           onClick={() => void handleDelete(row)}
                           type="button"
                         >
@@ -378,14 +378,14 @@ export function TenantsView() {
                     <td>
                       <div className="row-actions">
                         <button
-                          className="btn btn-ghost btn-sm"
+                          className="ghost-button compact"
                           onClick={() => setModal({ mode: "edit", tenant: row })}
                           type="button"
                         >
                           改名
                         </button>
                         <button
-                          className="btn btn-danger btn-sm"
+                          className="ghost-button compact danger"
                           onClick={() => void handleDelete(row)}
                           type="button"
                         >
