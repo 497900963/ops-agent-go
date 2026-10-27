@@ -112,7 +112,7 @@ function TenantModal({
           </button>
         </div>
 
-        <form className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
+        <form id="tenant-form" className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
           <label className="field">
             <span>{noun}名称（唯一，去空白）</span>
             <input
@@ -143,7 +143,7 @@ function TenantModal({
             <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="primary-button" disabled={busy} type="submit">
+            <button className="primary-button" disabled={busy} type="submit" form="tenant-form">
               {busy ? <span className="spinner" aria-hidden="true" /> : null}
               {busy ? "提交中…" : isEdit ? "保存" : "创建"}
             </button>

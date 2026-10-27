@@ -274,7 +274,7 @@ function ModelModal({
           </button>
         </div>
 
-        <form className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
+        <form id="model-form" className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
           <label className="field">
             <span>名称</span>
             <input
@@ -398,7 +398,7 @@ function ModelModal({
             <button className="ghost-button" disabled={closing} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="primary-button" disabled={closing} type="submit">
+            <button className="primary-button" disabled={closing} type="submit" form="model-form">
               {submitting ? <span className="spinner" aria-hidden="true" /> : null}
               {submitting ? "提交中…" : editing ? "保存修改" : "添加模型"}
             </button>

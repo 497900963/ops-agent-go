@@ -196,7 +196,7 @@ function ServerFormModal({
           </button>
         </div>
 
-        <form className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
+        <form id="server-form" className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
           {pickCustomer ? (
             <label className="field">
               <span>客户（机器挂在这个客户下面）</span>
