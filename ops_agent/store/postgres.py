@@ -12,9 +12,9 @@
   :func:`to_text`）—— TIMESTAMPTZ 与 BYTEA 只在这里换，别处不手写；
 - :meth:`PostgresStore.init_db` / :meth:`~PostgresStore.ensure_append_only` /
   :meth:`~PostgresStore.verify_append_only` —— 建库与 append-only 自检。
-- 「仓储」与「向量（pgvector）」两节是后续卡（t_4c42f966 / t_018d2f65）接手：
-  那里的 SQL 与索引谓词要对着 SQLite 侧逐条校验，本卡只保证基础设施把它们托住
-  （连接、事务、租户上下文、重试、类型）。
+- 向量一节（pgvector，卡 t_018d2f65）：:func:`search_chunks` / :func:`insert_chunks`，
+  语句与 sqlite-vec 逐条对齐（返回字段、排序方向、相似度公式、limit 与空结果行为），
+  索引与租户谓词见 :data:`SCHEMA_SQL_PATH` 的 ``kb_chunks`` 段。
 
 三条硬边界（都落在 ``schema_pg.sql` + 本模块，不在业务代码里）：
 
@@ -58,8 +58,17 @@
   两种用法都成立。
 - 向量检索（:func:`search_chunks`）返回项与 :func:`ops_agent.kb.search` 同形：
   ``rowid`` / ``content`` / ``source`` / ``tenant_id`` / ``distance`` / ``similarity``，
-  距离升序，相似度换算同一公式。sqlite-vec 的 ``distance`` 与 pgvector 的 ``<->``
-  都是 **L2 范数**（不是平方），所以 ``1 - d²/2`` 在两条后端上是同一个数。
+  距离升序。**距离度量两条后端不同**（卡 t_59e9d6bb）：sqlite-vec 用 L2，pgvector 用
+  ``<=>``（cosine distance）；但向量都 L2 归一化，两边算出的 ``similarity`` 都是 ``cos``
+  这个同一个数（sqlite-vec ``1 - d²/2`` / pgvector ``1 - d``），逐条对齐——比的是
+  ``similarity`` 字段，不是 ``distance``。两边都存 float32，只差累加精度
+  （实测 ``|sim_sql - sim_pg| < 1e-6``）。
+- 向量表的租户过滤**只有 RLS 一道**：:func:`search_chunks` 的 SQL 里没有
+  ``WHERE tenant_id =``，会话租户由 :func:`_scoped_session` 在事务内用
+  ``SET LOCAL app.tenant_id`` 设好、交给策略谓词执行。SQL 里唯一的 WHERE 是
+  ``embedding IS NOT NULL``（不是租户条件，是为了和 vec0 的召回口径一致）。
+- HNSW 是近似索引，召回靠 :data:`DEFAULT_HNSW_EF_SEARCH` 补满（连接级 ``hnsw.ef_search``）
+  ——sqlite-vec 是精确暴力算的，这条对齐依赖那个旋钮，不是自动成立的。
 
 psycopg / psycopg_pool 都是**本模块内**才导入的：SQLite 用户不装这俩也不影响
 ``import ops_agent.store``。
@@ -149,6 +158,9 @@ ENV_MAX_RETRIES = "OPS_AGENT_PG_MAX_RETRIES"
 ENV_MAX_IDLE = "OPS_AGENT_PG_MAX_IDLE"
 #: 连接的绝对寿命（秒）：到期就换新的，防止长期持有坏掉的连接
 ENV_MAX_LIFETIME = "OPS_AGENT_PG_MAX_LIFETIME"
+#: HNSW 的检索候选数（pgvector 的 ``hnsw.ef_search``）。见
+#: :data:`DEFAULT_HNSW_EF_SEARCH` 的注释——这是「和 sqlite-vec 检索结果一致」的关键旋钮
+ENV_HNSW_EF_SEARCH = "OPS_AGENT_PG_HNSW_EF_SEARCH"
 
 DEFAULT_POOL_SIZE = 8
 DEFAULT_POOL_MIN = 1
@@ -158,6 +170,25 @@ DEFAULT_STATEMENT_TIMEOUT_MS = 30_000
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_MAX_IDLE = 600.0
 DEFAULT_MAX_LIFETIME = 3600.0
+
+#: HNSW 的候选数（pgvector 的 ``hnsw.ef_search``，默认 40）。
+#:
+#: 为什么本仓库不沿用 pgvector 默认值：**HNSW 是近似最近邻，默认 ef=40 在
+#: 几千条的表上就会漏掉真正的第 k 近邻**（实测 3000 条：top-5 少召回 1 条、
+#: 换回一个更远的候选；sqlite-vec 是精确暴力算的，不会漏）。两条后端要语义一致
+#: （卡 t_018d2f65），这个旋钮必须抬到能把召回补满的水平。代价是每次检索多扫一些
+#: 候选——实测 3000 条 768 维、top-5：ef=40 约 2.5ms，ef=200 约 1.7ms（都在同一量级，
+#: 索引都在内存里），比「悄悄返回错的近邻」划算得多。
+#:
+#: 设成**连接级**（libpq ``options`` 里的 ``-c hnsw.ef_search=N``，见
+#: :meth:`PostgresConfig.conn_options`），而不是 ``ALTER DATABASE``：后者要库 owner /
+#: superuser，init_db 用非 superuser 的运维账号时直接起不来；连接级对超管和非超管
+#: 都成立，也不留下「装过一次就改不回去」的实例配置。ef=40 时如果规划器选
+#: 顺序扫描（小表常见），扫描是精确的——这个设置只在真的走 HNSW 时生效。
+#: 想要更快的近似检索就往下调（如 64），想要更严的精确性就往上抬（如 400）。
+DEFAULT_HNSW_EF_SEARCH = 200
+#: pgvector 允许的下界（低于 10 检索会退化到 10）
+MIN_HNSW_EF_SEARCH = 10
 
 #: 重试的退避基数（秒），指数退避：0.25s / 0.5s / 1s …
 RETRY_BASE_DELAY = 0.25
@@ -179,6 +210,7 @@ class PostgresConfig:
     max_retries: int = DEFAULT_MAX_RETRIES
     max_idle: float = DEFAULT_MAX_IDLE
     max_lifetime: float = DEFAULT_MAX_LIFETIME
+    hnsw_ef_search: int = DEFAULT_HNSW_EF_SEARCH
 
     def __post_init__(self) -> None:
         # 直接构造也校验：绕开 from_environ 拼个 pool_size=0 的池不该被放过
@@ -200,6 +232,7 @@ class PostgresConfig:
                 max_retries=read(ENV_MAX_RETRIES, DEFAULT_MAX_RETRIES, int),
                 max_idle=read(ENV_MAX_IDLE, DEFAULT_MAX_IDLE, float),
                 max_lifetime=read(ENV_MAX_LIFETIME, DEFAULT_MAX_LIFETIME, float),
+                hnsw_ef_search=read(ENV_HNSW_EF_SEARCH, DEFAULT_HNSW_EF_SEARCH, int),
             )
         except ValueError as exc:
             raise ConfigurationError(f"Postgres 连接池配置不合法：{exc}") from exc
@@ -226,19 +259,25 @@ class PostgresConfig:
 
     @property
     def conn_options(self) -> str:
-        """session 级的 libpq ``options``：语句超时 + 时区锁死 UTC + search_path 锁死 public。
+        """session 级的 libpq ``options``：语句超时 + 时区锁死 UTC + search_path 锁死 public
+        + HNSW 候选数。
 
-        这三样都放连接参数里（而不是只在会话准备里），是为了让**任何**拿到这条连接
+        这几样都放连接参数里（而不是只在会话准备里），是为了让**任何**拿到这条连接
         的路径——包括绕过 :func:`_prepare_session` 直连的代码——都按同一套会话假设跑：
 
         - ``timezone=UTC`` 让 TIMESTAMPTZ 一律按 UTC 解释，不随机器 locale 漂移；
         - ``search_path=public`` 保证未限定的表名（业务 SQL 都这么写）只落在 public，
           不会因为角色默认值把查询指到别的 schema 上去（角色默认 search_path 见
           ``schema_pg.sql``，两者是同一条约定，重复设一次以防只走一半初始化路径）；
-        - ``statement_timeout`` 兜住长查询，别让一条慢 SQL 占满池。
+        - ``statement_timeout`` 兜住长查询，别让一条慢 SQL 占满池；
+        - ``hnsw.ef_search`` 抬 HNSW 召回（见 :data:`DEFAULT_HNSW_EF_SEARCH`）。
+          pgvector 的 GUC 名带两个点，属于「自定义占位符」——pgvector 没装的实例也会
+          接受并在库里留个字符串占位符，不报错，所以这一条对没装 pgvector 的库无害。
         """
         return (
-            f"-c search_path=public -c timezone=UTC -c statement_timeout={self.statement_timeout_ms}"
+            "-c search_path=public -c timezone=UTC"
+            f" -c statement_timeout={self.statement_timeout_ms}"
+            f" -c hnsw.ef_search={self.hnsw_ef_search}"
         )
 
     @property
@@ -2119,14 +2158,86 @@ def vector_literal(values: Sequence[float], *, dim: int = EMBEDDING_DIM) -> str:
 
 
 def similarity(distance: float) -> float:
-    """L2 距离 → 余弦相似度（向量已 L2 归一化：``|a-b|² = 2 - 2cos``）。
+    """余弦距离 → 余弦相似度（向量已 L2 归一化：``<=>`` 给的就是 ``1 - cos``）。
 
-    与 :func:`ops_agent.kb._similarity` 同一公式、同一取整——两条后端的检索结果
-    可以直接比。sqlite-vec 的 ``distance`` 与 pgvector 的 ``<->`` 都是 L2 **范数**
-    （不是平方），所以这个公式在两条后端上是同一个数。
+    pgvector 的 ``<=>`` 返回 **cosine distance**（``1 - cos``，范围 [0, 2]），所以
+    相似度就是 ``1 - distance``，夹到 [-1, 1] 后取 6 位小数。
+
+    与 :func:`ops_agent.kb._similarity` **算出的数一致**但公式不同——这是刻意的，也是
+    卡 t_59e9d665 的对齐落点：
+
+    - sqlite-vec 的 ``vec0.distance`` 是 **L2 范数**（0.1.9 的 ``vec0`` 不支持切度量，
+      默认就是 L2），所以那边用 ``1 - d²/2``（向量归一化时 ``|a-b|² = 2 - 2cos``）；
+    - pgvector 这边按卡面要求用 ``<=>``（cosine distance），所以用 ``1 - d``。
+
+    两条公式在 **L2 归一化向量**上都是 ``cos`` 这个同一个数（``1 - d_l2²/2 = cos`` 且
+    ``1 - d_cos = cos``），所以**相似度数值逐条对齐**——比的是 ``similarity`` 字段，
+    不是 ``distance`` 字段（两边的 distance 语义不同，数值不再可比）。
+
+    为什么不把 sqlite-vec 侧也改成 cosine：sqlite-vec 0.1.9 的 ``vec0`` 不接受
+    ``distance_metric``，``distance`` 列恒为 L2；要拿到 cosine 得改用 ``vec_distance_cosine``
+    标量函数自己算，那会绕开 vec0 的 ANN 索引变成全表扫，与 Postgres 侧的 HNSW 路径不可比。
+    所以对齐只能落在「两边都归一化 → similarity 都是 cos」这一层。
     """
-    value = 1.0 - (float(distance) ** 2) / 2.0
+    value = 1.0 - float(distance)
     return round(max(-1.0, min(1.0, value)), 6)
+
+
+def _require_postgres(con: StoreConnection) -> PostgresConnection:
+    """收窄连接类型：向量的 SQL 里带 ``::vector``，只有 Postgres 认。
+
+    两条后端的检索函数在接口上长得一样（都叫 search_chunks），SQLite 连接被误传进来时
+    明确报 TypeError，而不是让 SQLite 拿一句看不懂的语法去跑、再吐一个跟原因毫不相干
+    的 ``near ":vector": syntax error``。
+    """
+    if not isinstance(con, PostgresConnection):
+        raise TypeError(f"{type(con).__name__} 不是 Postgres 连接：pgvector 字面量只 Postgres 认")
+    return con
+
+
+@contextmanager
+def _scoped_session(
+    con: PostgresConnection, *, tenant_id: int | str | None
+) -> Generator[None, None, None]:
+    """把租户上下文锁死在**这一次**读/写里——RLS 的驱动入口。
+
+    租户过滤的唯一执行者是 RLS 策略（``kb_chunks.tenant_id = current_tenant_id()``），
+    策略读的是会话 GUC ``app.tenant_id``。这里负责把那个 GUC 设成**事务级**：
+
+    - 进来之时不在事务里 → 自己开一个事务。事务一开就把租户上下文设成 LOCAL
+      （:meth:`PostgresConnection._begin`），块内的 ``set_tenant`` 也落在 LOCAL 上
+      （:meth:`set_tenant` 按 ``in_transaction`` 决定 scope）。COMMIT / ROLLBACK 之后
+      会话级 GUC 不受影响，下一个请求借到同一条物理连接时不会看到上一个租户的上下文。
+    - 进来之时已在事务里 → 不重复 BEGIN（重复 BEGIN 报 25001），复用调用方的事务；
+      事务内 ``set_tenant`` 本来就是 LOCAL，随那个事务结束而失效。
+
+    只有两种状态会被记下来、两种状态都会随事务自动还原——所以这里不需要 try/finally
+    去还原什么。刻意**不切角色**：``ops_agent`` 没有对 ``ops_agent_admin`` 的 SET 权限
+    （schema_pg.sql 没给这个 GRANT），跨租户读走 :meth:`Store.connect_admin` 拿一条
+    admin 连接，而不是在函数里偷偷提权。
+    """
+    if con.in_transaction:
+        con.set_tenant(tenant_id)
+        yield
+        return
+    with con.transaction():
+        con.set_tenant(tenant_id)
+        yield
+
+
+#: 检索语句。``embedding <=> ?`` 写两次是刻意的：SELECT 里算距离，ORDER BY 里驱动
+#: HNSW 索引扫描（pgvector 文档的推荐写法）。算子用 ``<=>``（cosine distance，卡 t_59e9d6bb
+#: 要求），配 ``vector_cosine_ops`` 的 HNSW 索引走索引扫描——用 ``<->`` 会退化成全表扫
+#: （索引按操作符类绑定算子）。``embedding IS NOT NULL`` 不是租户条件——tenant 过滤交给
+#: RLS——而是**召回口径**：sqlite-vec 的 vec0 只索引有向量的行，空向量永远进不了结果；
+#: Postgres 的 ``ORDER BY distance LIMIT k`` 会把 NULL 排在最后，非空行不足 k 条时 NULL
+#: 行会被顶进 top-k，两条后端的空结果行为就不一致了。
+_SEARCH_CHUNKS_SQL = (
+    "SELECT id, content, source, tenant_id, "
+    "(embedding <=> ?::vector) AS distance "
+    "FROM kb_chunks WHERE embedding IS NOT NULL "
+    "ORDER BY embedding <=> ?::vector LIMIT ?"
+)
 
 
 def search_chunks(
@@ -2138,36 +2249,68 @@ def search_chunks(
 ) -> list[dict[str, Any]]:
     """pgvector top-k 检索：语义与 :func:`ops_agent.kb.search`（sqlite-vec）一致。
 
-    - **返回字段与排序方向**与 sqlite-vec 版完全相同：
+    - **返回字段集合与顺序**与 sqlite-vec 版逐字相同：
       ``rowid`` / ``content`` / ``source`` / ``tenant_id`` / ``distance`` /
-      ``similarity``，距离**升序**（最近的在前）。``kb_chunks.id`` 就是 sqlite-vec
-      的 ``rowid``（vec0 用隐式 rowid，Postgres 没有，所以显式 BIGSERIAL，
-      迁移脚本按原 rowid 搬进来，两边 id 对齐）；
-    - **距离 / 相似度**：L2 范数 + :func:`similarity` 同一公式；
-    - ``tenant_id`` 默认 ``0``（共享池，卡 t_2c93395a）：入库一律写 0，检索按租户
-      过滤。传 ``None`` 表示**不过滤**（kb.search 的「全库召回」口径）。
-      两种口径都在 RLS 底下再兜一道（会话租户不是这个值就一行都取不到）。
-    - 只取有向量的行（``embedding IS NOT NULL``），空向量不会进结果。
+      ``similarity``。``kb_chunks.id`` 就是 sqlite-vec 的 ``rowid``（vec0 用隐式 rowid，
+      Postgres 没有，所以显式 BIGSERIAL，迁移脚本按原 rowid 搬进来，两边 id 对齐）；
+    - **排序方向**：距离**升序**（近→远），即相似度降序。两条后端都不加并列时的二级
+      键——距离并列时顺序不保证；:func:`similarity` 是距离的单调递减函数，两条后端算出
+      同样的相似度就会排出同样的序；
+    - **距离 / 相似度（卡 t_59e9d6bb 的对齐落点）**：pgvector 这边用 ``<=>``（cosine
+      distance = ``1 - cos``），配 :func:`similarity` 的 ``1 - d`` 还原成 ``cos``；
+      sqlite-vec 那边 ``vec0.distance`` 是 L2 范数（0.1.9 的 ``vec0`` 不支持切度量），
+      配 ``1 - d²/2`` 还原成 ``cos``（向量已 L2 归一化时 ``|a-b|² = 2 - 2cos``）。
+      **两条公式不同，但在 L2 归一化向量上都等于 ``cos`` 这个同一个数**——所以对齐比的是
+      ``similarity`` 字段（逐条数值一致），不是 ``distance`` 字段（两边语义不同、数值不再
+      可比）。两边都存 float32，相似度按同一取整（6 位小数）算出，差值只来自 float32 累加
+      精度（sqlite-vec float32 累加 / pgvector float64 累加），实测归一化向量下
+      ``|sim_sql - sim_pg| < 1e-6``；
+    - **limit 与空结果**：都取 ``min(k, 可见行数)``，一条可见行都没有就返回 ``[]``
+      （不是报错，也不是回退到 k 条）；
+    - **租户过滤完全交给 RLS**：SQL 里没有 ``WHERE tenant_id =``。会话租户由
+      :func:`_scoped_session` 在事务内用 ``SET LOCAL app.tenant_id`` 设好，
+      ``schema_pg.sql`` 的策略谓词 ``tenant_id = current_tenant_id()`` 去执行它——
+      应用层不复述这条谓词，避免「RLS 和手拼 WHERE 各写一份、以后改坏一边」。
 
-    已知边界（pgvector + RLS 固有）：HNSW 是全局 ANN 索引，租户谓词在索引返回
-    候选**之后**才过滤，跨租户混存时 top-k 可能不足 k 条。当前是共享池口径，
-    实际不分池；真要按租户拆池时改成语义索引 ``(tenant_id, embedding)``。
+    ``tenant_id`` 的取值（Postgres 侧与 sqlite-vec 唯一的口径差异，见下面「与 sqlite-vec
+    的差异」）：
+
+    - 默认 ``0`` = 共享池（卡 t_2c93395a：入库一律写 0）。共享池就是整个知识库，
+      所以这是「全库召回」，对应 :func:`ops_agent.kb.search` 的实际行为；
+    - 正整数 = 只看那个租户的行；
+    - ``None`` = **不设定租户上下文** → 策略谓词 ``tenant_id = NULL`` 恒为 NULL
+      → 返回 ``[]``。这是「不设租户就一行都取不到」的隔离下界（fail-closed），
+      跟本模块其余仓储的口径一致。**不是**「跨租户看全部」——那要换成
+      :meth:`Store.connect_admin` 拿一条 admin 角色连接（挂全租户策略），
+      而不是在这里偷偷提权：``ops_agent`` 角色没有对 ``ops_agent_admin`` 的 SET 权限。
+
+    与 sqlite-vec 的差异（必须说清的两条）：
+
+    1. :func:`ops_agent.kb.search` **忽略** ``tenant_id``（历史遗留，老调用方还按租户传值），
+       什么租户都直接全库召回。Postgres 侧不能这么干——租户是 RLS 的隔离键，不设定就得
+       fail-closed。迁移调用方的做法：`kb.search(...)` → `search_chunks(..., tenant_id=0)`。
+    2. **距离度量不同**（卡 t_59e9d6bb 引入）：sqlite-vec 用 L2，pgvector 用 cosine。
+       这是因为 sqlite-vec 0.1.9 的 ``vec0`` 不支持切度量（``distance_metric`` 选项它不认），
+       ``distance`` 恒为 L2；pgvector 这边卡面要求 ``<=>``。两者在归一化向量上排序同向、
+       ``similarity`` 同值，但对齐只能落在 ``similarity`` 字段（见上面的「距离 / 相似度」）。
+
+    已知边界（pgvector 固有，不是实现缺陷）：
+
+    - **HNSW 是近似最近邻**。候选数由 ``hnsw.ef_search`` 控制，默认 40 在几千条的表上
+      会漏掉真正的第 k 近邻；:data:`DEFAULT_HNSW_EF_SEARCH` 把它抬到 200 补满召回。
+      小表（几百条以内）规划器直接选顺序扫描，那是精确的。要更严格的精确性就把
+      :data:`ENV_HNSW_EF_SEARCH` 往上抬，或者接受全表扫（不设 HNSW 索引）。
+      sqlite-vec 是精确暴力算的，所以**两条后端的召回等价性依赖这个旋钮**；
+    - **租户谓词在索引候选之后才过滤**（HNSW 是全局索引，认不得租户）。共享池口径下
+      全表都是 ``tenant_id = 0``，实际不会跨租户；真按租户拆池时改成语义索引
+      ``(tenant_id, embedding)``，别在这里放宽过滤。
     """
     if int(k) <= 0:
         raise ValueError("k 必须为正整数")
-    literal = vector_literal(embedding)
-    con.set_tenant(0 if tenant_id is None else tenant_id)
-    where = "embedding IS NOT NULL"
-    params: list[Any] = [literal]
-    if tenant_id is not None:
-        where += " AND tenant_id = ?"
-        params.append(int(tenant_id))
-    rows = con.execute(
-        f"SELECT id, content, source, tenant_id, (embedding <-> ?::vector) AS distance "
-        f"FROM kb_chunks WHERE {where} "
-        f"ORDER BY embedding <-> ?::vector LIMIT ?",
-        [*params, literal, int(k)],
-    ).fetchall()
+    pg_con = _require_postgres(con)
+    literal = vector_literal(embedding)  # 维度 / NaN 校验在这里，先于任何一次往返
+    with _scoped_session(pg_con, tenant_id=tenant_id):
+        rows = pg_con.execute(_SEARCH_CHUNKS_SQL, (literal, literal, int(k))).fetchall()
     return [
         {
             "rowid": int(row["id"]),
@@ -2179,6 +2322,14 @@ def search_chunks(
         }
         for row in rows
     ]
+
+
+_INSERT_CHUNKS_SQL = (
+    "INSERT INTO kb_chunks (content, embedding, tenant_id, source) VALUES (?, ?::vector, ?, ?)"
+)
+_INSERT_CHUNKS_SQL_IDS = (
+    "INSERT INTO kb_chunks (id, content, embedding, tenant_id, source) VALUES (?, ?, ?::vector, ?, ?)"
+)
 
 
 def insert_chunks(
@@ -2194,24 +2345,28 @@ def insert_chunks(
     ``rows`` 是 ``(content, embedding, source)``；``explicit_ids=True`` 时是
     ``(id, content, embedding, source)``——sqlite → pg 迁移要保 rowid，两边 id 对齐。
     embedding 是 float 序列，这里转成 pgvector 字面量后按 ``?::vector`` 传入。
+
+    写入走 :func:`_scoped_session` 开的事务：RLS 的 ``WITH CHECK`` 要和 ``USING`` 一样
+    校验租户，会话租户没设（或设的不是这个值）INSERT 直接被库拒（42501），
+    所以入库和检索一样都得先设会话租户。空 ``rows`` 是空操作（psycopg 不吃空参数列表）。
     """
-    con.set_tenant(tenant_id)
+    pg_con = _require_postgres(con)
     prepared: list[tuple[Any, ...]] = []
     for row in rows:
         if explicit_ids:
             row_id, content, embedding, source = row
-            prepared.append((int(row_id), content, vector_literal(embedding, dim=dim), int(tenant_id), source))
+            prepared.append(
+                (int(row_id), content, vector_literal(embedding, dim=dim), int(tenant_id), source)
+            )
         else:
             content, embedding, source = row
             prepared.append((content, vector_literal(embedding, dim=dim), int(tenant_id), source))
-    sql = (
-        "INSERT INTO kb_chunks (id, content, embedding, tenant_id, source) "
-        "VALUES (?, ?, ?::vector, ?, ?)"
-        if explicit_ids
-        else "INSERT INTO kb_chunks (content, embedding, tenant_id, source) VALUES (?, ?::vector, ?, ?)"
-    )
-    cur = con.executemany(sql, prepared)
-    return int(cur.rowcount or 0)
+    if not prepared:
+        return 0
+    with _scoped_session(pg_con, tenant_id=tenant_id):
+        cur = pg_con.executemany(_INSERT_CHUNKS_SQL_IDS if explicit_ids else _INSERT_CHUNKS_SQL, prepared)
+        count = int(cur.rowcount or 0)  # 事务还没提交时读，避免读已释放的游标状态
+    return count
 
 
 # ================================================================ 自测

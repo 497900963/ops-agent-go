@@ -274,20 +274,24 @@ CREATE TABLE IF NOT EXISTS public.kb_chunks(
 --
 -- 两个 HNSW 索引，操作符类不同，各管一个距离算子：
 --
---   idx_kb_chunks_embedding_hnsw         vector_l2_ops     →  `<->`（L2 距离，应用在用）
---   idx_kb_chunks_embedding_hnsw_cosine  vector_cosine_ops →  `<=>`（余弦距离，卡面要求）
+--   idx_kb_chunks_embedding_hnsw         vector_l2_ops     →  `<->`（L2 距离）
+--   idx_kb_chunks_embedding_hnsw_cosine  vector_cosine_ops →  `<=>`（余弦距离，应用在用）
 --
--- 为什么要两个：pgvector 的索引按**操作符类**绑定算子，`<->` 只能用 l2 类的索引。
--- 只留 cosine 一个的话，search_chunks 那句 `ORDER BY embedding <-> ?` 会退化成全表顺序
--- 扫描，top-k 走不了索引。
+-- **应用侧（search_chunks，卡 t_59e9d6bb）用 ``<=>``**（cosine distance），所以真正驱动
+-- top-k 的是 cosine 那个索引。l2 那个索引是为「``<->`` 也能走索引」保留的余量——当前应用
+-- 不再用 ``<->``，它对检索路径没有贡献，删掉不影响功能（``IF NOT EXISTS`` 跳过已存在的
+-- 索引，所以在本文件里保留它不会重建、也不会出错）。要精简就 DROP 那个 l2 索引，
+-- 但那是迁移/清理卡的活，不在本卡范围内动 DDL。
 --
--- 应用侧为什么用 `<->` 而不是 `<=>`：sqlite-vec 的 `distance` 是 **L2 范数**，`<->` 才是
--- 它的等价物。换成余弦会让两条后端的 distance / similarity 数值不一致（向量已 L2 归一化时
--- 两个排序方向相同，但不是同一个数）——卡 t_018d2f65 要求「相同的相似度换算公式」，
--- 所以这里跟着 sqlite-vec 走 L2。等 sqlite-vec 侧也统一改成余弦再删 l2 那个索引。
+-- 为什么 pgvector 侧用 ``<=>`` 而 sqlite-vec 侧用 L2：sqlite-vec 0.1.9 的 ``vec0`` 不支持
+-- 切度量（``distance_metric`` 选项它不认），``distance`` 列恒为 L2 范数；pgvector 这边卡面
+-- 要求 ``<=>``。两边距离语义不同、数值不再可比，但向量都 L2 归一化，算出的 ``similarity``
+-- 都是 ``cos``（sqlite-vec ``1 - d²/2`` / pgvector ``1 - d``）——对齐落在 ``similarity`` 字段，
+-- 不是 ``distance``。见 ``ops_agent/store/postgres.py`` 的 :func:`similarity` 注释。
 --
 -- 代价：768 维建两个 HNSW 索引，入库写入开销约翻倍。知识库是低频批量写入，
--- 换「两个算子都能走索引」这笔账是划算的。
+-- 换「两个算子都能走索引」这笔账是划算的（即便 l2 那个当前闲置，保留它不增加运行期成本，
+-- 只增加写入成本；删与否留给清理卡）。
 --
 -- ---- 召回：HNSW 是**近似**最近邻，不是精确的，这里写清楚别按精确理解 ----
 -- * 候选数由会话 GUC `hnsw.ef_search` 控制，pgvector 默认 40。实测 3000 条 768 维、top-5：
