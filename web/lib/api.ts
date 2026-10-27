@@ -5,12 +5,101 @@
 
 export class ApiError extends Error {
   status: number;
+  /** 原始 `detail`（FastAPI 的 detail 可能是字符串 / 数组 / 对象），保留供调试与单测断言。 */
+  readonly detail: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, detail: unknown = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.detail = detail;
   }
+}
+
+/**
+ * 把 FastAPI / 后端的 `detail` 统一提取成给用户看的单行文案。
+ *
+ * 后端 `detail` 有三种形状：
+ * - 字符串：`HTTPException`（如「服务器不存在：id=…」），直接用；
+ * - 数组：FastAPI 422 校验错误 `[{type, loc, msg, input}, ...]`，逐条取 `msg` 并带字段名；
+ * - 对象：部分包装，按 `message` → `detail` → `msg` 取第一个非空字符串。
+ *
+ * 提取不到（缺失 / 非 JSON / 空串）一律走兜底 `请求失败（HTTP <status>）`。
+ * 这是仓库里**唯一**把 `detail` 转成 `Error.message` 的入口——别处不得再直接字符串化 detail。
+ */
+export function detailToMessage(detail: unknown, status: number): string {
+  // detail 为字符串：去首尾空白后直接用，空串视为无文案走兜底。
+  if (typeof detail === "string") {
+    const msg = detail.trim();
+    if (msg) return collapseWhitespace(msg);
+    return fallback(status);
+  }
+
+  // detail 为数组（FastAPI 422）：逐条取 msg，带字段名前缀，多条用「；」拼接、过滤空项并去重。
+  if (Array.isArray(detail)) {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    for (const item of detail) {
+      const msg = readStr(item, "msg");
+      if (!msg) continue;
+      const field = lastStringSegment(readArr(item, "loc"));
+      const line = field ? `${field}: ${msg}` : msg;
+      const collapsed = collapseWhitespace(line);
+      if (collapsed && !seen.has(collapsed)) {
+        seen.add(collapsed);
+        parts.push(collapsed);
+      }
+    }
+    if (parts.length) return parts.join("；");
+    return fallback(status);
+  }
+
+  // detail 为对象：按 message → detail → msg 取第一个非空字符串字段。
+  if (detail && typeof detail === "object") {
+    for (const key of ["message", "detail", "msg"] as const) {
+      const msg = readStr(detail, key);
+      if (msg) return collapseWhitespace(msg);
+    }
+    return fallback(status);
+  }
+
+  return fallback(status);
+}
+
+function fallback(status: number): string {
+  return `请求失败（HTTP ${status}）`;
+}
+
+/** 取对象上某个字段，是字符串则去空白返回，否则返回空串。 */
+function readStr(obj: unknown, key: string): string {
+  if (obj && typeof obj === "object" && key in (obj as Record<string, unknown>)) {
+    const v = (obj as Record<string, unknown>)[key];
+    if (typeof v === "string") return v.trim();
+  }
+  return "";
+}
+
+/** 取对象上某个数组字段；非数组返回空数组。 */
+function readArr(obj: unknown, key: string): unknown[] {
+  if (obj && typeof obj === "object" && key in (obj as Record<string, unknown>)) {
+    const v = (obj as Record<string, unknown>)[key];
+    if (Array.isArray(v)) return v;
+  }
+  return [];
+}
+
+/** `loc` 里最后一个字符串段作为字段名（如 `["body","tenant_id"]` → `tenant_id`）。 */
+function lastStringSegment(arr: unknown[]): string {
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const seg = arr[i];
+    if (typeof seg === "string" && seg.trim()) return seg.trim();
+  }
+  return "";
+}
+
+/** 换行 / 连续空白压成单个空格，避免撑破错误条（只处理文本，不改样式）。 */
+function collapseWhitespace(s: string): string {
+  return s.replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -66,10 +155,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
   if (!res.ok) {
     const detail =
-      (data && typeof data === "object" && "detail" in data
-        ? String((data as { detail: unknown }).detail)
-        : "") || `请求失败（HTTP ${res.status}）`;
-    throw new ApiError(res.status, detail);
+      data && typeof data === "object" && "detail" in data
+        ? (data as { detail: unknown }).detail
+        : null;
+    throw new ApiError(res.status, detailToMessage(detail, res.status), detail ?? null);
   }
   return data as T;
 }
