@@ -175,6 +175,13 @@ def _engine_report_module() -> Any:
     return engine_report
 
 
+def _engine_evidence_module() -> Any:
+    """懒取「结论 ↔ 证据」校验模块（看板卡 t_94a82fa1）：与 :func:`_engine_report_module` 同一口径。"""
+    from ..engine import evidence as engine_evidence  # noqa: PLC0415 —— 刻意懒导入
+
+    return engine_evidence
+
+
 def _unbound_server() -> dict[str, Any]:
     """没绑定机器的步骤（计划 / 报告 / 机器清单 / 客户级任务）显示的机器信息。"""
     return {"id": None, "name": _engine_report_module().UNBOUND_SERVER_NAME, "host": "—"}
@@ -650,13 +657,25 @@ async def approve_task(
 
 
 def _build_report(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
-    """报告 = 原有结论 + 「证据」段（在哪台机器上、哪条命令、哪段输出）。
+    """报告 = 模板正文 + 每条结论绑定证据 + 未核实结论单列（看板卡 t_94a82fa1）。
 
-    结论里的结构化指标只取同名命令的**第一次**出现，跨机器排查时容易张冠李戴，
-    所以把每条证据指回具体的机器 / 命令 / 输出片段（看板卡 t_3e93b993）。
+    生成口径（docs §排查引擎「报告口径」）：正文用**确定性模板**拼，不调 LLM；
+    每条结论的 ``quote`` 必须真出现在对应 ``task_steps.output`` 里（去空白后子串匹配），
+    校验不过 → 结论进 ``unverified`` 列表（页面标红），**不静默丢弃、也不当作事实**；
+    无证据的结论不进 ``sections``。
+
+    报告里另外保留两块既有口径：
+    - 「证据」段指回具体的机器 / 命令 / 输出片段（看板卡 t_3e93b993）；
+    - LLM 模式的模型结论摘要单独标「AI 生成」，不替换模板结论、不参与证据校验。
+
+    字段向后兼容：``task_id`` / ``headline`` / ``metrics`` / ``sections``（含 ``key``/``title``/``body``）/
+    ``markdown`` 全都在，新增的是 ``sections[].evidence`` / ``unverified`` / ``generated_by`` / ``verification``。
     """
-    report = diagnose.build_report(task=task, steps=steps, description=str(task.get("title") or ""))
-    return _engine_report_module().attach_evidence(report, steps)
+    return _engine_evidence_module().build_report(
+        task=task,
+        steps=steps,
+        description=str(task.get("title") or ""),
+    )
 
 
 @router.get("/{task_id}/report", summary="排查报告（结构化 sections + metrics + 可读 markdown）")
