@@ -127,15 +127,24 @@ def test_local_executor_refuses_to_really_run_dangerous_command_by_default():
     assert "[说明]" in result.as_output()
 
 
-def test_unavailable_executor_reports_it_did_not_run():
-    result = diagnose.resolve_executor({"host": "10.0.1.11"}).run("df -h")
+def test_unavailable_executor_reports_real_reason_not_placeholder():
+    """兜底执行器只在实际拿不到执行器时出现，且必须写明真实原因（不再是「尚未接入」占位）。"""
+    result = diagnose.UnavailableExecutor(note="凭证不可用：age 身份文件不存在").run("df -h")
     assert result.exit_code is None
-    assert "SSH 执行后端尚未接入" in (result.note or "")
+    assert "凭证不可用" in (result.note or "")
+    assert "SSH 执行后端尚未接入" not in (result.note or "")
+    assert "[说明]" in result.as_output()
 
 
 def test_resolve_executor_uses_local_for_loopback():
-    assert isinstance(diagnose.resolve_executor({"host": "127.0.0.1"}), diagnose.LocalExecutor)
-    assert isinstance(diagnose.resolve_executor({"host": "10.0.1.11"}), diagnose.UnavailableExecutor)
+    # 本机走 LocalExecutor；非本机目标的分流（SshExecutor）见 tests/test_diagnose_ssh_wiring.py。
+    # 本机分支不触碰 con / tenant_id（直接返回 LocalExecutor），这里用一个内存库占位即可。
+    import sqlite3
+
+    assert isinstance(
+        diagnose.resolve_executor({"host": "127.0.0.1"}, tenant_id=1, con=sqlite3.connect(":memory:")),
+        diagnose.LocalExecutor,
+    )
 
 
 # --------------------------------------------------------------------- 报告
@@ -180,9 +189,10 @@ def test_report_parses_metrics_and_reports_risk():
     assert report["status_label"] == "已拒绝"
 
 
-def test_report_marks_skipped_checks_when_ssh_backend_missing():
+def test_report_marks_skipped_checks_when_target_unreachable():
+    """非本机目标连不上：检查没在目标上真实执行，报告写明真实原因（不再是「未接入」占位）。"""
     steps = [
-        _step(1, diagnose.STEP_CHECK, "df -h", "[说明] 未在 10.0.1.11 上执行：SSH 执行后端尚未接入"),
+        _step(1, diagnose.STEP_CHECK, "df -h", "[说明] 凭证不可用：age 身份文件不存在"),
         _step(2, diagnose.STEP_REPORT, None, "报告已生成"),
     ]
     report = diagnose.build_report(
@@ -191,7 +201,8 @@ def test_report_marks_skipped_checks_when_ssh_backend_missing():
         description="帮我看看",
     )
     findings = next(section for section in report["sections"] if section["key"] == "findings")["body"]
-    assert "SSH 执行后端未接入" in findings
+    assert "未在目标机器上真实执行" in findings
+    assert "SSH 执行后端未接入" not in findings
 
 
 def test_step_title_uses_check_catalog():

@@ -334,12 +334,18 @@ def template_claims(
             continue
         add(text, step, quote_for_metric(key, step.get("output")))
 
-    # ---- 步骤状态结论
-    skipped = [step for step in executed if str(step.get("output") or "").startswith("[说明] 未在")]
-    failed = [step for step in executed if exit_code(step.get("output")) not in (0, None)]
+    # ---- 步骤状态结论（只看只读检查；处置步骤的「未真实执行」在 actions 段另有口径）
+    check_steps = [step for step in executed if step.get("action") == diagnose.STEP_CHECK]
+    # 没在目标上真实执行的检查：output 带 [说明] 且没有 [exit N]（SSH 连不上 ssh 退出码 255
+    # 也算「跑过但失败」，归到 failed）。SSH 执行后端已接入，失败原因是连接失败 / 凭证不可用。
+    skipped = [
+        step for step in check_steps
+        if "[说明]" in str(step.get("output") or "") and exit_code(step.get("output")) is None
+    ]
+    failed = [step for step in check_steps if exit_code(step.get("output")) not in (0, None)]
     if skipped:
         for step in skipped:
-            add(f"{len(skipped)} 项检查未在目标机器上执行（SSH 执行后端未接入）。", step)
+            add(f"{len(skipped)} 项检查未在目标机器上真实执行（连接失败或凭证不可用，详见时间线）。", step)
     if failed:
         for step in failed:
             add(f"{len(failed)} 项检查命令返回非 0 退出码，详见时间线。", step)
