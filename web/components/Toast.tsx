@@ -94,6 +94,9 @@ function ToastCard({
   // 进度条宽度比例：1 → 0，驱动底部红/绿/黄条收缩。
   const [progress, setProgress] = useState(1);
   const rafRef = useRef<number | null>(null);
+  // 后台标签页兜底：rAF 在后台不跑（QA 实测倒计时冻结、toast 永不消失），
+  // 用 500ms interval 补走同一个 tick——tick 按真实流逝时间计算，两条驱动叠加是幂等的。
+  const intervalRef = useRef<number | null>(null);
   const closedRef = useRef(false);
 
   // 倒计时驱动：用 rAF 平滑收缩进度条 + 到点自动关。paused 切换时 effect 重跑，
@@ -119,9 +122,11 @@ function ToastCard({
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
+    intervalRef.current = window.setInterval(tick, 500);
 
     return () => {
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+      if (intervalRef.current != null) window.clearInterval(intervalRef.current);
     };
   }, [paused, item.id, onClose]);
 
