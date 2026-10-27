@@ -1,0 +1,35 @@
+# 构建上下文只送 Dockerfile 真正用到的：web/、ops_agent/、scripts/、pyproject.toml、README.md。
+# 既减体积，也避免把本地库文件 / venv / 前端构建缓存打进镜像。
+.git/
+.gitignore
+.github/
+.venv/
+.pytest_cache/
+.pyright/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+# 本地 SQLite 库与运行期数据绝不进镜像
+*.db
+*.db-wal
+*.db-shm
+data/
+accept_stderr.log
+# 测试与文档不进运行期镜像（wheel 只打包 ops_agent/）
+tests/
+docs/
+# 前端构建缓存：Dockerfile 里从 web/ 源码重新构建，不读本地产物
+web/node_modules/
+web/.next/
+web/out/
+node_modules/
+# 单机版安装器（本卡只做服务器版 Docker，单机版仍走 install.sh）
+install.sh
+install.ps1
+deploy/install.sh
+# 临时脚本与本地验证产物
+scripts/__pycache__/
+*.log

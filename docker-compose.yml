@@ -1,0 +1,67 @@
+# ops-agent 服务器版：app + Postgres(pgvector)（卡 t_a3767aee）
+#
+# 客户内网一套：`docker compose up -d` 拉起。数据落在两个具名卷里，
+# `docker compose down` 不丢数据；**只有 `docker compose down -v` 才会删卷**。
+# 详见 deploy/docker/README.md 的「数据持久化」段。
+#
+# 启动前：cp deploy/docker/.env.example .env，填 POSTGRES_PASSWORD。
+# TLS 由前置 nginx/caddy 反代负责（OPS_AGENT_COOKIE_SECURE=1 要求 HTTPS）。
+
+services:
+  db:
+    image: pgvector/pgvector:pg18
+    container_name: ops-agent-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ops
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?需要在 .env 里设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ops
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ops -d ops"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  app:
+    build:
+      context: .
+      # VARIANT=full（含 sentence-transformers，CPU torch，≤1.5G，知识库可用）
+      # slim 见 deploy/docker/README.md：docker compose build --build-arg VARIANT=slim
+      args:
+        VARIANT: full
+    image: ops-agent:latest
+    container_name: ops-agent-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      OPS_AGENT_MODE: server
+      # Postgres 连接串（口令从 .env 注入，不进镜像、不进 git）
+      OPS_AGENT_DB_URL: postgresql://ops:${POSTGRES_PASSWORD}@db:5432/ops
+      OPS_AGENT_DATA_DIR: /data
+      OPS_AGENT_HOST: 0.0.0.0
+      OPS_AGENT_PORT: "8000"
+      # HTTPS 部署：session cookie 打 Secure，强制走前置反代的 TLS
+      OPS_AGENT_COOKIE_SECURE: "1"
+    ports:
+      # 只绑到回环：外面必须走宿主机上的 nginx/caddy 反代（见 README §TLS）
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # age 私钥、session-secret、录制文件、临时快照——容器重建后仍在
+      - appdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/opsapi/health', timeout=5).status==200 else 1)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  pgdata:
+    name: ops-agent-pgdata
+  appdata:
+    name: ops-agent-appdata

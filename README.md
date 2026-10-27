@@ -392,7 +392,41 @@ ops-agent create-user --username admin
 ops-agent serve
 ```
 
-要开机自启：macOS 用 launchd，Windows 用计划任务/NSSM；要三平台同一条命令，建议用 Docker Compose（仓库目前还没内置 Dockerfile，需要的话可以补）。
+要开机自启：macOS 用 launchd，Windows 用计划任务/NSSM；要三平台同一条命令，建议用 Docker Compose（见下文「Docker 部署（服务器版）」）。
+
+## Docker 部署（服务器版）
+
+服务器版（`OPS_AGENT_MODE=server`）交付形态：客户内网部署一套，`docker compose up -d`
+拉起 **app + Postgres(pgvector)** 两个服务，数据落在两个具名卷里（`down` 不丢、`down -v` 才删）。
+这一套带真正的数据库，**不是 SQLite 文件**。完整部署 / 升级 / 备份 / TLS 手册见
+[deploy/docker/README.md](deploy/docker/README.md)，要点：
+
+```bash
+cd /opt/ops-agent
+cp deploy/docker/.env.example .env       # 至少填 POSTGRES_PASSWORD（openssl rand -base64 24）
+docker compose up -d                      # 起 db(pgvector) + app，app 等 db 健康后再起
+curl -s http://127.0.0.1:8000/opsapi/health                # ok
+curl -s http://127.0.0.1:8000/opsapi/version | jq          # mode=server, db_backend=postgres
+
+# 一次性：生成 age 私钥 + 建管理员（都写进具名卷 / Postgres）
+docker compose exec app ops-agent init-age-key
+docker compose exec -it app ops-agent create-user --username admin --role admin
+```
+
+镜像形态（多阶段 `Dockerfile`）：
+
+- **构建期**：Node 构建 Next.js static export → 把带前端产物的 `ops_agent` 打成 wheel；
+- **运行期**：精简 Python 镜像，**无 Node 常驻**，非 root 用户（`opsagent`）跑；
+- **持久化**：`pgdata`（业务数据）+ `appdata`（age 私钥、session-secret、录制文件）两个具名卷；
+- **健康**：`HEALTHCHECK` 打 `/opsapi/health`，`app` `depends_on` `db` 健康后才起；
+- **两个 tag**：默认 `full`（含 `sentence-transformers`，CPU torch，≤1.5G，知识库可用）；
+  `--build-arg VARIANT=slim` 出 slim（~200M，不含知识库 embedding，启动日志说明）。
+
+备份两条都做：`docker compose exec -T db pg_dump -U ops ops > backup.sql` 管 Postgres，
+`docker compose exec -T app cat /data/age-identity.txt > age-identity.txt` 管 age 私钥
+（**丢了私钥，库里所有凭证密文都解不开**）。TLS 走前置 nginx/caddy 反代 + `OPS_AGENT_COOKIE_SECURE=1`。
+
+单机版（`OPS_AGENT_MODE=single`，SQLite 单文件）不受影响，仍用上方的 `install.sh` / `deploy/install.sh`。
 
 ## 登录与会话（账号由管理员建）
 
