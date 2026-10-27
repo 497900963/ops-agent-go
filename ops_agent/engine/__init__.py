@@ -14,6 +14,14 @@
 - :mod:`ops_agent.engine.graph`         StateGraph：``plan → act ⇄ decide → propose(interrupt) → finish``。
 - :mod:`ops_agent.engine.report`        报告「证据」段：机器 + 命令 + 输出片段。
   刻意不依赖 langgraph——接口层在请求路径上懒导入它，不把 langgraph 拖进启动路径。
+- :mod:`ops_agent.engine.evidence`      报告「结论 ↔ 证据」绑定与校验 + 模板报告（看板卡
+  t_94a82fa1）：每条结论的 ``quote``` 必须真出现在对应 ``task_steps.output``` 里（去空白后
+  子串匹配），校验不过的结论进 ``unverified``` 而不进 ``sections```；报告正文由模板生成，不调 LLM。
+  同样刻意不依赖 langgraph。
+- :mod:`ops_agent.engine.record`        LLM 会话录制 / 回放（同上）：``OPS_AGENT_RECORD=1`` 落
+  ``~/.ops-agent/recordings/<task_id>.jsonl```（输入摘要 + 输出，0600），
+  ``OPS_AGENT_REPLAY=<file>``` 按录制顺序喂模型输出、不发真实请求；trace 比对保证工具调用与
+  审批行为一致。挂在 ``planner_llm.LlmPlanner`` 的模型调用注入点上，图与工具层不感知。
 
 降级开关 ``OPS_AGENT_ENGINE=rules|llm``：两种都已实现，拼错取值直接报错（不静默降级）。
 ``llm`` 模式下模型永远提不出绕过审批的执行通道——危险动作只能走 ``propose_fix``。

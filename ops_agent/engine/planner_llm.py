@@ -40,7 +40,7 @@ from typing import Any, Callable, Mapping, Sequence, cast
 from langgraph.errors import GraphInterrupt
 
 from .. import diagnose, model_config
-from . import planner_rules, prompts, tools
+from . import planner_rules, prompts, record, tools
 from ..llm import Completion, Timeouts, Usage, make_adapter
 
 __all__ = [
@@ -601,7 +601,12 @@ class LlmPlanner(StepwisePlanner):
             raise ValueError("LlmPlanner 需要 EngineContext（工具上下文）")
         self.ctx = ctx
         self.rules = rules or planner_rules.RulesPlanner()
-        self.model_call = model_call or default_model_call(ctx)
+        # 录制 / 回放在这里装上（看板卡 t_94a82fa1）：``OPS_AGENT_REPLAY`` 时换成回放调用（不发
+        # 真实请求），``OPS_AGENT_RECORD=1`` 时把每次调用的输入摘要 + 输出落 jsonl。
+        # 注入的 ``model_call`` 同样会被包上，所以假模型跑的会话也能录成回归夹具。
+        self.model_call = record.install(ctx, model_call or default_model_call(ctx))
+        self.replaying = record.replay_path() is not None
+        self.recording = record.record_enabled()
         self.max_steps = default_max_steps() if max_steps is None else int(max_steps)
         if not 1 <= self.max_steps <= MAX_STEPS_HARD_CAP:
             raise ValueError(f"max_steps 必须在 1~{MAX_STEPS_HARD_CAP} 之间（收到 {self.max_steps}）")
@@ -847,6 +852,9 @@ class LlmPlanner(StepwisePlanner):
             if reason:
                 lines.append(f"依据：{reason}")
         lines.append(f"用量：{_usage_text(usage)}；耗时 {duration_ms}ms")
+        if self.replaying:
+            # 回放模式必须在时间线上看得见：这次「模型决策」是录好的固定输出，不是模型给的
+            lines.append(f"{record.REPLAY_MARKER}：模型输出取自 {record.REPLAY_ENV} 指向的录制，没有调用模型")
         if dropped:
             indexes = "、".join(str(index) for index in dropped)
             lines.append(

@@ -47,11 +47,10 @@ from ..diagnose import (
     STEP_CHECK,
     TASK_PENDING_APPROVAL,
     TASK_RUNNING,
-    load_steps,
     load_task,
 )
 from . import checkpoint as cp
-from . import planner_llm, planner_rules, tools
+from . import planner_llm, planner_rules, record, tools
 from .tools import DEFAULT_READ_LINES
 
 __all__ = [
@@ -636,7 +635,9 @@ class Engine:
             "finish_report": None,
         }
         self.app.invoke(initial, self.config())
-        return self.snapshot()
+        snapshot = self.snapshot()
+        record.finish(self.ctx, snapshot)  # 录制收尾（非录制模式是 no-op）
+        return snapshot
 
     def resume(self, decision: str, *, note: str | None = None) -> dict[str, Any]:
         """审批后续跑：批准执行该危险命令，拒绝则终止该步并记录原因。
@@ -684,6 +685,7 @@ class Engine:
         )
         snapshot = self.snapshot()
         snapshot["handled"] = True
+        record.finish(self.ctx, snapshot)  # 录制收尾：批准后从检查点续跑到终态才算一次会话结束
         return snapshot
 
     def snapshot(self) -> dict[str, Any]:
@@ -699,7 +701,9 @@ class Engine:
         con = db.connect_writable(self.ctx.db_path)
         try:
             status = tools.task_status(con, task_id=self.ctx.task_id, tenant_id=self.ctx.tenant_id)
-            steps = load_steps(con, self.ctx.task_id)
+            # 带上 server_id：录制回放的 trace 比对要能看出「同一台机器上的同一条命令」
+            # （跨机器排查里同一命令可能在两台机器上各跑一遍）
+            steps = tools.load_steps_with_server(con, self.ctx.task_id, tenant_id=self.ctx.tenant_id)
             pending = (
                 tools.pending_approvals(con, tenant_id=self.ctx.tenant_id, task_id=self.ctx.task_id)
                 if status == TASK_PENDING_APPROVAL
