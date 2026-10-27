@@ -2272,17 +2272,20 @@ def search_chunks(
       ``schema_pg.sql`` 的策略谓词 ``tenant_id = current_tenant_id()`` 去执行它——
       应用层不复述这条谓词，避免「RLS 和手拼 WHERE 各写一份、以后改坏一边」。
 
-    ``tenant_id`` 的取值（Postgres 侧与 sqlite-vec 唯一的口径差异，见下面「与 sqlite-vec
-    的差异」）：
+    - ``tenant_id`` 的取值（Postgres 侧与 sqlite-vec 唯一的口径差异，见下面「与 sqlite-vec
+      的差异」）：
 
     - 默认 ``0`` = 共享池（卡 t_2c93395a：入库一律写 0）。共享池就是整个知识库，
       所以这是「全库召回」，对应 :func:`ops_agent.kb.search` 的实际行为；
     - 正整数 = 只看那个租户的行；
-    - ``None`` = **不设定租户上下文** → 策略谓词 ``tenant_id = NULL`` 恒为 NULL
-      → 返回 ``[]``。这是「不设租户就一行都取不到」的隔离下界（fail-closed），
-      跟本模块其余仓储的口径一致。**不是**「跨租户看全部」——那要换成
-      :meth:`Store.connect_admin` 拿一条 admin 角色连接（挂全租户策略），
-      而不是在这里偷偷提权：``ops_agent`` 角色没有对 ``ops_agent_admin`` 的 SET 权限。
+    - ``None`` = **回落到共享池**（:data:`SHARED_POOL_TENANT` = 0）。检索的默认入口是
+      共享池（老调用方从 ``kb.search`` 迁移过来不传 tenant_id），``None`` 与 ``0``
+      同义、不走「不设租户就一行都取不到」的 fail-closed：那是对**裸多租户表查询**
+      的隔离下界（见 ``test_rls_fails_closed_without_a_tenant_context``），向量检索
+      是共享资源，默认就是全库召回，``None`` 表达的是「调用方没指定」而不是「拒绝召回」。
+      要真正跨租户看全部且不被 RLS 收口，走 :meth:`Store.connect_admin` 拿一条 admin
+      角色连接（挂全租户策略），而不是在这里偷偷提权：``ops_agent`` 角色没有对
+      ``ops_agent_admin`` 的 SET 权限。
 
     与 sqlite-vec 的差异（必须说清的两条）：
 
@@ -2309,7 +2312,9 @@ def search_chunks(
         raise ValueError("k 必须为正整数")
     pg_con = _require_postgres(con)
     literal = vector_literal(embedding)  # 维度 / NaN 校验在这里，先于任何一次往返
-    with _scoped_session(pg_con, tenant_id=tenant_id):
+    # ``None`` = 调用方没指定 → 回落共享池（0），不是 fail-closed（见上「tenant_id 的取值」）。
+    scope_tenant = SHARED_POOL_TENANT if tenant_id is None else tenant_id
+    with _scoped_session(pg_con, tenant_id=scope_tenant):
         rows = pg_con.execute(_SEARCH_CHUNKS_SQL, (literal, literal, int(k))).fetchall()
     return [
         {
