@@ -24,6 +24,7 @@ import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 import styles from "./diagnose.module.css";
 
@@ -197,6 +198,7 @@ function formatDateTime(iso: string | null): string {
 
 export default function DiagnoseView() {
   const router = useRouter();
+  const toast = useToast();
 
   const [servers, setServers] = useState<ServerOption[]>([]);
   const [serverId, setServerId] = useState<string>("");
@@ -208,6 +210,8 @@ export default function DiagnoseView() {
 
   const [booting, setBooting] = useState(true);
   const [busy, setBusy] = useState(false);
+  // 排查页保留内嵌错误条（卡 t_0b1d548f：原 .form-error 可保留），同时所有 API 错误
+  // 也走右上角 toast——toast 是统一出口，内嵌条是页面上下文的辅助显示。
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState<"idle" | "live" | "closed" | "reconnecting">("idle");
   const [note, setNote] = useState("");
@@ -224,9 +228,12 @@ export default function DiagnoseView() {
         router.replace("/login/"); // 会话过期：排查数据不公开
         return;
       }
-      setError(err instanceof Error ? err.message : fallback);
+      // 错误同时落到右上角 toast（统一出口，卡 t_0b1d548f）与页内错误条（上下文可见）。
+      const message = err instanceof Error ? err.message : fallback;
+      setError(message);
+      toast.error(message);
     },
-    [router],
+    [router, toast],
   );
 
   const loadHistory = useCallback(async (): Promise<TaskSummary[]> => {

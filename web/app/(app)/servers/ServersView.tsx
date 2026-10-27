@@ -47,6 +47,7 @@ import {
   type RoleInfo,
 } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 /** GET /opsapi/servers 的一行（表结构 servers：id / name / host / port / ssh_user / created_at）。 */
 type ServerRow = {
@@ -148,7 +149,7 @@ function ServerFormModal({
       : EMPTY_FORM,
   );
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
   const editing = mode.mode === "edit";
 
   useEffect(() => {
@@ -166,7 +167,6 @@ function ServerFormModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    setError(null);
     setBusy(true);
     try {
       await onSubmit(form);
@@ -178,7 +178,8 @@ function ServerFormModal({
         password: "",
       }));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "提交失败");
+      // 错误统一走右上角 toast（卡 t_0b1d548f），不再用弹窗内嵌错误条。
+      toast.error(err instanceof Error ? err.message : "提交失败");
     } finally {
       setBusy(false);
     }
@@ -332,12 +333,6 @@ function ServerFormModal({
             )}
           </div>
 
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
         </form>
 
         <div className="modal-foot">
@@ -414,6 +409,7 @@ function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
   const [saving, setSaving] = useState(false);
   const [savedCount, setSavedCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
 
   /** 角色下拉只收 configurable 的角色：admin 隐含全部机器，不给勾选入口。 */
   useEffect(() => {
@@ -487,8 +483,10 @@ function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
       const body = await setRoleServers(role, ids);
       setBaseline(body.server_ids);
       setSavedCount(body.server_ids.length);
+      toast.success(`已保存「${role}」角色授权：${body.server_ids.length} 台`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存失败");
+      // 保存是动作类错误，走 toast（读取失败仍留在下方横幅，带重试）。
+      toast.error(err instanceof Error ? err.message : "保存失败");
     } finally {
       setSaving(false);
     }
@@ -625,6 +623,7 @@ function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
 
 export function ServersView() {
   const router = useRouter();
+  const toast = useToast();
   const [rows, setRows] = useState<ServerRow[]>([]);
   const [credentials, setCredentials] = useState<CredentialMeta[]>([]);
   const [loading, setLoading] = useState(true);
@@ -774,6 +773,11 @@ export function ServersView() {
       }
 
       setModal(null);
+      toast.success(
+        modal?.mode === "edit"
+          ? `已保存服务器「${form.name.trim()}」`
+          : `已登记服务器「${form.name.trim()}」`,
+      );
       await load();
     } finally {
       setBusy(false);
@@ -788,14 +792,15 @@ export function ServersView() {
         await apiFetch(`/servers/${row.id}?cascade=true`, { method: "DELETE" });
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
-          window.alert(`删除被后端拒绝：${err.message}`);
+          toast.error(err.message);
           return;
         }
         throw err;
       }
+      toast.success(`已删除服务器「${row.name}」`);
       await load();
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "删除失败");
+      toast.error(err instanceof Error ? err.message : "删除失败");
     } finally {
       setBusy(false);
     }
@@ -806,9 +811,10 @@ export function ServersView() {
     setBusy(true);
     try {
       await apiFetch(`/credentials/${row.id}`, { method: "DELETE" });
+      toast.success(`已删除「${row.name}」的凭证`);
       await load();
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "删除凭证失败");
+      toast.error(err instanceof Error ? err.message : "删除凭证失败");
     } finally {
       setBusy(false);
     }

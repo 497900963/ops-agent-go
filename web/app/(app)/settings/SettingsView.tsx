@@ -49,6 +49,7 @@ import {
   type ModelTestResult,
 } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 /** 协议取值与后端同一口径（`ops_agent.model_config.PROTOCOLS`）。 */
 type Protocol = "anthropic" | "openai";
@@ -193,12 +194,10 @@ function KeyBadge({ entry }: { entry: ModelMeta }) {
 /** 新建 / 编辑弹窗。提交后密钥字段立刻清空——明文只在提交瞬间存在于内存里。 */
 function ModelModal({
   modal,
-  error,
   onSubmit,
   onCancel,
 }: {
   modal: ModalState;
-  error: string | null;
   onSubmit: (form: ModelForm) => Promise<void>;
   onCancel: () => void;
 }) {
@@ -384,12 +383,6 @@ function ModelModal({
             </label>
           </div>
 
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
         </form>
 
         <div className="modal-foot">
@@ -411,12 +404,12 @@ function ModelModal({
 
 export function SettingsView() {
   const router = useRouter();
+  const toast = useToast();
   const [items, setItems] = useState<ModelMeta[]>([]);
   const [active, setActive] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<LoadError | null>(null);
   const [modal, setModal] = useState<ModalState | null>(null);
-  const [modalError, setModalError] = useState<string | null>(null);
   /** 启用 / 取消启用 / 删除共用的互斥锁：一次只放一条写操作出去 */
   const [busyId, setBusyId] = useState<number | null>(null);
   const [testingId, setTestingId] = useState<number | null>(null);
@@ -459,18 +452,15 @@ export function SettingsView() {
   }, [busyId, confirm]);
 
   function openCreate() {
-    setModalError(null);
     setModal({ mode: "create" });
   }
 
   function openEdit(entry: ModelMeta) {
-    setModalError(null);
     setModal({ mode: "edit", entry });
   }
 
   async function handleSubmit(form: ModelForm) {
     const editing = modal?.mode === "edit" ? modal.entry : null;
-    setModalError(null);
 
     const payload: ModelInput = {
       name: form.name.trim(),
@@ -486,13 +476,16 @@ export function SettingsView() {
     try {
       if (editing) {
         await updateModel(editing.id, payload);
+        toast.success(`已保存模型「${form.name.trim()}」`);
       } else {
         await createModel(payload);
+        toast.success(`已添加模型「${form.name.trim()}」`);
       }
       setModal(null);
       await load();
     } catch (err) {
-      setModalError(describeError(err, "保存失败"));
+      // 表单错误统一走右上角 toast（卡 t_0b1d548f），后端 422 等可读原因原样透传。
+      toast.error(describeError(err, "保存失败"));
     }
   }
 
@@ -502,9 +495,10 @@ export function SettingsView() {
       if (entry.enabled) await deactivateModel(entry.id);
       else await activateModel(entry.id);
       setOutcome(null);
+      toast.success(entry.enabled ? `已取消启用「${entry.name}」` : `已启用模型「${entry.name}」`);
       await load();
     } catch (err) {
-      window.alert(describeError(err, "启用状态切换失败"));
+      toast.error(describeError(err, "启用状态切换失败"));
     } finally {
       setBusyId(null);
     }
@@ -528,9 +522,10 @@ export function SettingsView() {
     try {
       await deleteModel(entry.id);
       setOutcome((prev) => (prev && prev.id === entry.id ? null : prev));
+      toast.success(`已删除模型「${entry.name}」`);
       await load();
     } catch (err) {
-      window.alert(describeError(err, "删除失败"));
+      toast.error(describeError(err, "删除失败"));
     } finally {
       setBusyId(null);
     }
@@ -715,7 +710,6 @@ export function SettingsView() {
 
       {modal ? (
         <ModelModal
-          error={modalError}
           modal={modal}
           onCancel={() => setModal(null)}
           onSubmit={(form) => handleSubmit(form)}

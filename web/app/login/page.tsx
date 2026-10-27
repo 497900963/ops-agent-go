@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 
 import { Logo } from "@/components/Logo";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 import { apiFetch, ApiError, type SessionUser } from "@/lib/api";
 
 /**
@@ -27,11 +28,11 @@ const FEATURES: Array<{ icon: "shield" | "bolt" | "lock"; title: string; text: s
 
 export default function LoginPage() {
   const router = useRouter();
+  const toast = useToast();
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [healthFailed, setHealthFailed] = useState(false);
@@ -52,7 +53,6 @@ export default function LoginPage() {
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setError(null);
     setPending(true);
     try {
       await apiFetch<{ user: SessionUser }>("/auth/login", {
@@ -61,7 +61,8 @@ export default function LoginPage() {
       });
       router.replace("/");
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "登录失败，请稍后再试");
+      // 错误文案统一走右上角 toast（卡 t_0b1d548f），不再用弹窗内嵌错误条。
+      toast.error(err instanceof ApiError ? err.message : "登录失败，请稍后再试");
       setPending(false);
     }
   }
@@ -174,13 +175,6 @@ export default function LoginPage() {
                 </button>
               </div>
             </label>
-
-            {error ? (
-              <div className="form-error" role="alert">
-                <Icon name="alert" size={16} />
-                <span>{error}</span>
-              </div>
-            ) : null}
 
             <button className="primary-button" disabled={pending} type="submit">
               {pending ? <span className="spinner" aria-hidden="true" /> : null}
