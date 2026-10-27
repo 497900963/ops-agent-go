@@ -324,7 +324,19 @@ export default function OverviewView() {
   const [data, setData] = useState<Overview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<LoadError | null>(null);
+  const [health, setHealth] = useState<{ version: string } | null>(null);
+  const [healthFailed, setHealthFailed] = useState(false);
   const flight = useRef<AbortController | null>(null);
+
+  const loadHealth = useCallback(async () => {
+    try {
+      const body = await apiFetch<{ version: string }>("/health");
+      setHealth(body);
+      setHealthFailed(false);
+    } catch {
+      setHealthFailed(true);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     // 上一次还没回来的请求先掐掉：手动刷新和定时刷新撞车时，旧的响应不能覆盖新的
@@ -354,12 +366,13 @@ export default function OverviewView() {
 
   useEffect(() => {
     void load();
+    void loadHealth();
     const timer = setInterval(() => void load(), REFRESH_MS);
     return () => {
       flight.current?.abort();
       clearInterval(timer);
     };
-  }, [load]);
+  }, [load, loadHealth]);
 
   const summary = data?.summary;
   const servers = data?.servers ?? [];
@@ -393,6 +406,27 @@ export default function OverviewView() {
   return (
     <main className="page">
       <div className="page-stack">
+        <div className="page-intro">
+          <p>先看到机器都好着，再处理真正需要你的事。</p>
+          <div className="intro-actions">
+            <span className="connection-tag">
+              <span className={`mini-dot ${health ? "is-good" : "is-bad"}`} />
+              {health ? `已连接 · v${health.version}` : healthFailed ? "连接失败" : "连接中"}
+            </span>
+            <button
+              className="icon-button bordered"
+              onClick={() => {
+                void load();
+                void loadHealth();
+              }}
+              title="刷新健康状态"
+              type="button"
+            >
+              <Icon name="refresh" size={16} />
+            </button>
+          </div>
+        </div>
+
         <section className="hero-card">
           <div className="hero-copy">
             <span className="eyebrow">ALL SYSTEMS, ONE GLANCE</span>

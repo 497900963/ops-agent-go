@@ -47,6 +47,7 @@ const KICKERS: Kicker[] = [
   { prefix: "/tenants/", kicker: "TENANTS", title: "租户", singleTitle: "客户" },
   { prefix: "/diagnose/", kicker: "SMART DIAGNOSE", title: "智能排查" },
   { prefix: "/audit/", kicker: "AUDIT TRAIL", title: "审计日志" },
+  { prefix: "/knowledge/", kicker: "KNOWLEDGE BASE", title: "知识库" },
   { prefix: "/settings/", kicker: "MODEL POOL", title: "模型配置" },
 ];
 

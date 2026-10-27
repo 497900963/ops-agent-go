@@ -385,6 +385,13 @@ export default function DiagnoseView() {
 
   return (
     <main className="page">
+      <div className="page-intro">
+        <p>描述现象，Agent 给出计划；危险操作先审批，再执行。</p>
+        <div className="intro-actions">
+          <span className={`badge ${liveTone}`}>{liveText}</span>
+        </div>
+      </div>
+
       <section className="panel page-hero-panel">
         <div>
           <span className="eyebrow">HUMAN IN THE LOOP</span>
@@ -394,7 +401,6 @@ export default function DiagnoseView() {
             <span>变成一条时间线。</span>
           </h2>
           <p>说现象，agent 动手排查；危险操作先问你。时间线按 seq 回放，审批只回传你的决定。</p>
-          <span className={`badge ${liveTone}`}>{liveText}</span>
         </div>
         <div className="diagnose-steps">
           {[

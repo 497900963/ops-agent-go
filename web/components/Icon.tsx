@@ -29,7 +29,8 @@ export type IconName =
   | "chevron"
   | "info"
   | "history"
-  | "book";
+  | "book"
+  | "library";
 
 interface IconProps {
   name: IconName;
@@ -213,6 +214,13 @@ export function Icon({ name, size = 18, className }: IconProps) {
           <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
           <path d="M3 3v5h5" />
           <path d="M12 7v5l3 2" />
+        </svg>
+      );
+    case "library":
+      return (
+        <svg {...common}>
+          <path d="M12 6.5C10.2 4.9 7.9 4.3 5 4.3v13.9c2.9 0 5.2.6 7 2.2 1.8-1.6 4.1-2.2 7-2.2V4.3c-2.9 0-5.2.6-7 2.2Z" />
+          <path d="M12 6.5v13.9" />
         </svg>
       );
     case "book":

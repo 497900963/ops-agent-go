@@ -1,10 +1,10 @@
 "use client";
 
 /**
- * 应用外壳的导航：桌面左侧栏 / 窄屏底部标签栏共用同一份定义（6 条路由，不合并成单页）。
+ * 应用外壳的导航：桌面左侧栏 / 窄屏底部标签栏共用同一份定义（7 条路由，不合并成单页）。
  *
  * 页面对照：总览 / · 服务器 /servers · 用户 /users · 租户 /tenants · 智能排查 /diagnose ·
- * 审计日志 /audit。
+ * 审计日志 /audit · 知识库 /knowledge。
  *
  * 显隐由两个维度决定，两个值都由后端下发（前端不自己判定）：
  * - `SessionUser.role`：只对 admin 显示的条目（`adminOnly`），member 直接访问 → 403 页；
@@ -58,6 +58,7 @@ export const NAV_ITEMS: NavItem[] = [
   },
   { href: "/diagnose/", label: "智能排查", hint: "对话与执行", icon: "spark" },
   { href: "/audit/", label: "审计日志", hint: "谁做了什么", icon: "shield", adminOnly: true },
+  { href: "/knowledge/", label: "知识库", hint: "SOP 与案例", icon: "library" },
   {
     // 模型池（卡 t_586205e6 / t_8cc14896）：全局多套模型、同一时刻单选启用，
     // 不按租户也不按产品线划分（docs/垂直Agent数据库-SQLite模式.md §模型配置），
