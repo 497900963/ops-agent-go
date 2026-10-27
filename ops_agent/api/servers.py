@@ -4,9 +4,16 @@
 - docs/垂直Agent数据库-SQLite模式.md §表结构（servers 字段：name / host / port 默认 22 / ssh_user）
 - 任务卡「服务器管理 API」验收标准：租户隔离 + 删除时对 credentials 有明确处理
 
-租户口径：``tenant_id`` **只从 session 取**（``Depends(auth.current_user)``），请求体里
-带 ``tenant_id`` 一律 422（``extra="forbid"``），查询参数也不接受——跨租户的 id 与
-不存在的 id 一样回 404，不泄露「这台机器存在但不属于你」。
+租户口径：``tenant_id`` 默认只从 session 取（``Depends(auth.current_user)``），查询参数
+不接受——跨租户的 id 与不存在的 id 一样回 404，不泄露「这台机器存在但不属于你」。
+
+请求体里的 ``tenant_id`` 按 mode 分两条口径（卡 t_09a5f9f6）：
+- **single**：单机版「新增服务器」要按所选客户归属，请求体里**可以**带可选 ``tenant_id``，
+  后端校验该租户在 ``tenants`` 表里存在后用它作为归属租户；不带则回落会话租户。
+  这条例外只对 single 开——单机版会话租户是登录账号的租户，不是用户在弹窗里选的客户，
+  不接受请求体就会让服务器归错客户。
+- **server**：机器挂会话租户，请求体里出现 ``tenant_id`` 一律 422（``extra="forbid"``），
+  会话租户**不能**被请求体覆盖——隔离不因这次改动被削弱。
 
 删除口径（写进 README「服务器管理」一节）：
 - 有凭证（credentials）→ 默认 **409 拒绝**，响应里给出条数；``?cascade=true`` 才在同一
@@ -28,7 +35,7 @@ from typing import Any, Iterator
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .. import auth, roles, servers, store
+from .. import auth, config, roles, servers, store
 from ..servers import DEFAULT_PORT
 
 router = APIRouter(prefix="/servers", tags=["servers"])
@@ -47,14 +54,23 @@ def _clean_text(value: str, *, label: str, allow_space: bool = False) -> str:
 
 
 class ServerCreate(BaseModel):
-    """新增服务器。``port`` 缺省即文档里的 22。"""
+    """新增服务器。``port`` 缺省即文档里的 22。
 
-    model_config = ConfigDict(extra="forbid")  # 请求体里出现 tenant_id / id 等字段直接 422
+    ``tenant_id`` 只在 **single** 模式下有意义（卡 t_09a5f9f6）：单机版「新增服务器」
+    按所选客户归属时由前端随请求体送来，可选；``server`` 模式下后端会拒绝请求体里的
+    ``tenant_id``（见 :func:`create_server`），归属一律取会话租户。
+    """
+
+    model_config = ConfigDict(extra="forbid")  # 请求体里出现 id 等未声明字段直接 422
 
     name: str = Field(..., min_length=1, max_length=128, description="显示名，例如「生产 web-01」")
     host: str = Field(..., min_length=1, max_length=255, description="主机名或 IP")
     port: int = Field(DEFAULT_PORT, ge=1, le=65535, description="SSH 端口，默认 22")
     ssh_user: str = Field(..., min_length=1, max_length=64, description="SSH 登录用户")
+    tenant_id: int | None = Field(
+        None,
+        description="仅 single 模式：按所选客户归属；server 模式后端拒绝请求体里的这个字段",
+    )
 
     @field_validator("name")
     @classmethod
@@ -163,10 +179,35 @@ def list_servers(user: auth.SessionUser = Depends(auth.current_user)) -> dict[st
 
 @router.post("", status_code=201, summary="登记服务器（port 默认 22）")
 def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+    # 归属租户按 mode 分口径（卡 t_09a5f9f6）：
+    # - single：请求体带了 tenant_id 就按所选客户归属（先校验租户存在），否则回落会话租户；
+    # - server：请求体里只要出现 tenant_id 就 422——会话租户不能被请求体覆盖（隔离不削弱）。
+    if config.mode() == config.MODE_SERVER:
+        if payload.tenant_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="请求体里不能带 tenant_id（服务器版租户只从会话取，杜绝越权登记）",
+            )
+        owner = tenant
+    elif payload.tenant_id is not None:
+        owner = int(payload.tenant_id)
+    else:
+        owner = tenant
+
     with _connection() as con:
+        if payload.tenant_id is not None and config.mode() == config.MODE_SINGLE:
+            # 校验所选客户在 tenants 表里存在——别让 FK 异常冒成 500。
+            row = con.execute(
+                "SELECT 1 FROM tenants WHERE id = ?", (owner,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"租户不存在：id={owner}（请先在「客户」里建好再登记服务器）",
+                )
         created = servers.create_server(
             con,
-            tenant_id=tenant,
+            tenant_id=owner,
             name=payload.name,
             host=payload.host,
             port=payload.port,
