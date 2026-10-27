@@ -17,7 +17,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?需要在 .env 里设置 POSTGRES_PASSWORD}
       POSTGRES_DB: ops
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # 2026-10-27 修：pgvector/pgvector:pg18 沿用官方 postgres 18 镜像的布局变更——
+      # 数据目录变成 /var/lib/postgresql/<major>/docker，卷必须挂到 **/var/lib/postgresql**。
+      # 挂 /var/lib/postgresql/data 会命中镜像的「数据目录非空」检查，容器反复重启。
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ops -d ops"]
       interval: 10s

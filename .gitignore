@@ -15,3 +15,8 @@ web/node_modules/
 web/.next/
 web/out/
 node_modules/
+
+# 部署密钥（compose 用；2026-10-27 加，之前漏了，.env 会显示成未跟踪文件）
+.env
+.env.*
+!.env.example

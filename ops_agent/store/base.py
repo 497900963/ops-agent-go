@@ -790,7 +790,8 @@ class BackendSpec:
 
     @property
     def implemented(self) -> bool:
-        return self.name == SQLITE_SCHEME
+        # 2026-10-27：Postgres 后端（PostgresStore）已接线，两个后端都算已实现。
+        return self.name in (SQLITE_SCHEME, "postgres")
 
 
 def parse_db_url(url: str) -> BackendSpec:
@@ -874,6 +875,13 @@ def get_store(
             f"本版本尚未实现：只支持 {SQLITE_SCHEME}:///path。"
             f"Postgres 实现见下一张卡（卡 t_04f83b09 只做抽象层）。"
         )
+    if spec.name == "postgres":
+        # 2026-10-27 接线：PostgresStore 早就写好了（卡 t_1b4f0a27），但工厂一直只认
+        # sqlite —— 服务器版 docker compose 起来后登录直接 500（BackendNotImplemented），
+        # 因为 api 层全都经 get_store()。这里补上分支，延迟导入避免 psycopg 变成硬依赖。
+        from .postgres import PostgresStore
+
+        return PostgresStore(spec.url)
     assert spec.sqlite_path is not None  # parse_db_url 对 sqlite scheme 一定给路径
     return _make_sqlite_store(spec.sqlite_path)
 
