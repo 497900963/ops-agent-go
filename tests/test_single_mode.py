@@ -199,7 +199,7 @@ def test_last_diagnose_at_tracks_the_newest_task(single_world):
 
 
 def test_nav_hides_users_and_adds_model_config_in_single_mode():
-    """single 导航 = 总览 / 服务器 / 客户 / 智能排查 / 审计日志 / 模型配置，没有用户。"""
+    """single 导航 = 总览 / 服务器 / 客户 / 智能排查 / 审计日志 / 模型，没有用户。"""
     nav = _read(WEB / "components" / "Nav.tsx")
 
     # 「用户」是 serverOnly：单机版后端压根没注册 /opsapi/users*，导航连入口都不给
@@ -209,8 +209,10 @@ def test_nav_hides_users_and_adds_model_config_in_single_mode():
 
     # 模型配置：两条产品线都显示（全局模型池），既不是 serverOnly 也没有 singleLabel
     settings_block = nav_item_block(nav, "/settings/")
-    assert settings_block, "导航里缺少「模型配置」"
-    assert 'label: "模型配置"' in settings_block
+    assert settings_block, "导航里缺少「模型」"
+    # 2026-10-26 口径：导航项文案定为「模型」（hint 是「全局模型池」），不再叫「模型配置」
+    assert 'label: "模型"' in settings_block
+    assert 'hint: "全局模型池"' in settings_block
     assert "serverOnly" not in settings_block, "模型配置不该是 serverOnly（两版都是全局模型池）"
     assert "singleLabel" not in settings_block, "模型配置文案两版一致，不该有 singleLabel"
 
@@ -294,15 +296,16 @@ def test_model_page_is_a_global_pool_not_a_tenant_setting():
     assert "全局模型池" in view
     assert "本租户" not in view, "模型配置不该再叫「本租户模型配置」"
 
-    # 多套 + 单选启用：radio 而不是 checkbox，name 固定一个
-    assert 'type="radio"' in view and 'name="enabled-model"' in view
+    # 多套 + 单选启用：走 activate/deactivate 接口（后端同事务让位），不是 checkbox 多选
+    assert "/activate" in view and "/deactivate" in view
+    assert 'type="checkbox"' not in view, "启用是单选，不该用 checkbox"
     assert "添加模型" in view and "启用" in view
     # 密钥只收明文、只回元数据（指纹/有无），页面不回显
     assert "api_key_set" in view and "api_key_fingerprint" in view
     assert not re.search(r"value=\{[^}]*api_key\}", view.replace("form.api_key", ""))
 
     # 连通性测试 + 池/单条两种后端形态都能读
-    assert "/model-configs" in view and "/model-config" in view
+    assert "/opsapi/models" in view, "模型池接口应统一走 /opsapi/models"
 
 
 # ------------------------------------------------------------- 3. 构建产物

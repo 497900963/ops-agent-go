@@ -39,6 +39,7 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 
 from ops_agent import audit
+from ops_agent.config import MODE_ENV
 from ops_agent.store import base
 
 # psycopg 是可选依赖（pip install ops-agent[server]）：没装就不在 conftest 里报错，
@@ -136,8 +137,8 @@ def seed_parent_tables(con: base.StoreConnection) -> None:
 # ================================================================ SQLite 夹具
 
 
-@pytest.fixture(scope="session")
-def _pin_server_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(scope="session", autouse=True)
+def _pin_server_mode() -> Iterator[None]:
     """既有用例跑在 server 模式上（卡 t_c57b1a0a 引入 OPS_AGENT_MODE 后必须显式固定）。
 
     ``OPS_AGENT_MODE`` 的默认值是 ``single``（单机版：不注册用户/角色路由、登录即
@@ -148,8 +149,21 @@ def _pin_server_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     这里给整个用例集固定 ``server``，等于声明「这套用例是服务器版的验收」。
     单机版的开关骨架（路由 404、登录即 admin、全局作用域、非法值报错）由
     ``tests/test_mode_switch.py`` 单独覆盖——那边的 fixture 会覆盖这个默认值。
+
+    2026-10-27 修：这个夹具当初写成「非 autouse + session 作用域 + monkeypatch」，
+    既不会被任何用例请求（全库无引用），session 作用域配 monkeypatch 本身也非法，
+    结果整套用例跑在默认 single 模式下 → 101 个用例失败而没人发现。
+    改为 autouse + 直接写 os.environ（会话级生效，单测内的 monkeypatch.setenv 仍可覆盖）。
     """
-    monkeypatch.setenv("OPS_AGENT_MODE", "server")
+    prev = os.environ.get(MODE_ENV)
+    os.environ[MODE_ENV] = "server"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(MODE_ENV, None)
+        else:
+            os.environ[MODE_ENV] = prev
 
 
 @pytest.fixture()
