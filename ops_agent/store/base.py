@@ -42,6 +42,26 @@ ENV_DB_URL = "OPS_AGENT_DB_URL"
 SQLITE_SCHEME = "sqlite"
 #: Postgres 后端的 scheme（两种写法都收；本卡都报未实现）
 POSTGRES_SCHEMES = ("postgres", "postgresql")
+#: Postgres 后端解析后的统一名字（``BackendSpec.name`` 不分两种写法）
+POSTGRES_NAME = "postgres"
+
+#: 已实现的后端名字。这是**接口声明**：``ops_agent/store/postgres.py`` 已经落地
+#: （连接池 / 配置 / 重试 / init_db / 类型转换），所以 Postgres 在集合里；
+#: :meth:`BackendSpec.implemented` 与 :func:`get_store` 的接线（拿到 postgres URL 时
+#: 返回 PostgresStore 而不是抛 :class:`BackendNotImplemented`）是后续卡的活，
+#: 接线之前这个集合只被引用、不改变任何行为。
+IMPLEMENTED_BACKENDS: tuple[str, ...] = (SQLITE_SCHEME, POSTGRES_NAME)
+
+#: Postgres 的角色名（定义在 ``ops_agent/store/schema_pg.sql``）。
+#: 这两个常量是契约：``SET ROLE`` 是拼 SQL，只允许取这两个字面值，所以放在抽象层，
+#: 两条后端的实现和文档都引用这里，不各写一份。
+#:
+#: - ``APP_ROLE``：应用默认角色，只挂本租户 RLS 策略，必须显式 :meth:`StoreConnection.set_tenant`
+#:   才有数据可见；
+#: - ``ADMIN_ROLE``：跨租户角色，登录鉴权 / 租户列表 / 审计跨租户导出这类必须看多个租户
+#:   的路径用它——**不靠关 RLS 达成，只能靠单独角色 + 单独策略**。
+APP_ROLE = "ops_agent"
+ADMIN_ROLE = "ops_agent_admin"
 
 
 # --------------------------------------------------------------------- 错误类型
@@ -199,6 +219,41 @@ class Cursor(Protocol):
     def __iter__(self) -> Iterator[Row]: ...
 
 
+def validate_tenant_id(tenant_id: int | str | None) -> int | None:
+    """统一的 tenant_id 校验：返回可落库的正整数，或 None（表示「清掉租户上下文」）。
+
+    两条后端的隔离入口（Postgres 的 ``SET LOCAL app.tenant_id``、SQLite 的 WHERE 条件）
+    都从这里过一遍，所以「什么算合法租户」只有一个口径：
+
+    - ``int`` / 纯数字字符串 → 原值（数字字符串只在会话上下文一处会碰到，宽松收下）；
+    - ``None`` → None，表示没有租户上下文。Postgres 清空后**一行都查不到**
+      （RLS 谓词 ``NULL = current_tenant_id()`` 恒为 NULL），这是隔离下界而不是 bug；
+    - 其余（浮点、0、负数、空串、非数字）→ :class:`ConfigurationError`，不猜。
+
+    返回 int 而不是原对象：Postgres 要把值写进 GUC，得先 ``int()``，集中在这里做，
+    调用方就不会写出「一半传字符串一半传 int」的代码。
+    """
+    if tenant_id is None:
+        return None
+    if isinstance(tenant_id, bool):
+        raise ConfigurationError(f"tenant_id 不合法：不接受布尔值 {tenant_id!r}")
+    if isinstance(tenant_id, int):
+        value = tenant_id
+    else:
+        try:
+            value = int(str(tenant_id).strip())
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"tenant_id 不合法：{tenant_id!r} 不是整数（tenant_id 是隔离键，拼错一个字符 "
+                f"整条查询都会静默查不到数据）"
+            ) from exc
+        if str(value) != str(tenant_id).strip():
+            raise ConfigurationError(f"tenant_id 不合法：{tenant_id!r} 含非数字字符")
+    if value <= 0:
+        raise ConfigurationError(f"tenant_id 不合法：必须是正整数，实际 {value}")
+    return value
+
+
 # ---------------------------------------------------------------------- 连接接口
 
 
@@ -245,6 +300,25 @@ class StoreConnection(ABC):
     @abstractmethod
     def raw(self) -> Any:
         """底层 DBAPI 连接。只有真的必须碰方言细节时才用（如装载 sqlite-vec 扩展）。"""
+
+    # ---- 租户上下文 ----
+
+    def set_tenant(self, tenant_id: int | str | None, *, role: str = APP_ROLE) -> None:
+        """设置会话的租户上下文。**默认空操作**——SQLite 后端的隔离靠应用层 WHERE，
+        没有「会话租户」这个概念。
+
+        Postgres 后端把它落成 ``SET LOCAL app.tenant_id``（事务内）/ ``SET app.tenant_id``
+        （事务外），RLS 策略 ``USING (tenant_id = current_tenant_id())`` 读的就是这个值；
+        ``tenant_id=None`` 表示清掉上下文——**清空后一行都查不到**。
+
+        ``role`` 选 Postgres 角色：:data:`APP_ROLE` 或 :data:`ADMIN_ROLE`（跨租户路径用，
+        不靠关 RLS）。SQLite 忽略它。
+
+        非抽象方法是刻意的：业务代码两条后端都要写同一句 ``con.set_tenant(tid)``，
+        SQLite 侧必须有这个入口才不会被 AttributeError 打断。
+        """
+        validate_tenant_id(tenant_id)  # 只校验不取值：SQLite 没有会话租户
+        del role
 
     # ---- 语义方法：方言差异不外泄 ----
 
