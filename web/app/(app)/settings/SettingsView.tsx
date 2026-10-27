@@ -395,10 +395,10 @@ function ModelModal({
         <div className="modal-foot">
           <span className="section-note">新建的模型默认不启用，需要到列表里点「启用」。</span>
           <div className="page-actions">
-            <button className="btn btn-ghost" disabled={closing} onClick={onCancel} type="button">
+            <button className="ghost-button" disabled={closing} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="btn btn-primary" disabled={closing} type="submit">
+            <button className="primary-button" disabled={closing} type="submit">
               {submitting ? <span className="spinner" aria-hidden="true" /> : null}
               {submitting ? "提交中…" : editing ? "保存修改" : "添加模型"}
             </button>
@@ -577,11 +577,11 @@ export function SettingsView() {
         </td>
         <td>
           <div className="row-actions">
-            <button className="btn btn-ghost btn-sm" onClick={() => openEdit(entry)} type="button">
+            <button className="ghost-button compact" onClick={() => openEdit(entry)} type="button">
               编辑
             </button>
             <button
-              className="btn btn-ghost btn-sm"
+              className="ghost-button compact"
               disabled={testingId !== null}
               onClick={() => void handleTest(entry)}
               type="button"
@@ -589,7 +589,7 @@ export function SettingsView() {
               {testingId === entry.id ? "测试中…" : "测试"}
             </button>
             <button
-              className={`btn btn-sm ${isOn ? "btn-ghost" : "btn-primary"}`}
+              className={isOn ? "ghost-button compact" : "primary-button small"}
               disabled={busy}
               onClick={() => void handleToggle(entry)}
               type="button"
@@ -597,7 +597,7 @@ export function SettingsView() {
               {isOn ? "取消启用" : "启用"}
             </button>
             <button
-              className="btn btn-danger btn-sm"
+              className="ghost-button compact danger"
               disabled={busy}
               onClick={() => setConfirm(entry)}
               type="button"
@@ -621,11 +621,11 @@ export function SettingsView() {
           </p>
         </div>
         <div className="page-actions">
-          <button className="btn btn-ghost" disabled={busyId !== null} onClick={() => void load()} type="button">
+          <button className="ghost-button" disabled={busyId !== null} onClick={() => void load()} type="button">
             <Icon name="refresh" size={15} />
             {loading ? "刷新中…" : "刷新"}
           </button>
-          <button className="btn btn-primary" disabled={busyId !== null} onClick={openCreate} type="button">
+          <button className="primary-button" disabled={busyId !== null} onClick={openCreate} type="button">
             <Icon name="plus" size={16} />
             添加模型
           </button>
@@ -638,7 +638,7 @@ export function SettingsView() {
             <strong>读取模型池失败{error.status > 0 ? `（HTTP ${error.status}）` : ""}</strong>
             <p className="alert-detail">{error.message}</p>
           </div>
-          <button className="btn btn-ghost" disabled={loading} onClick={() => void load()} type="button">
+          <button className="ghost-button" disabled={loading} onClick={() => void load()} type="button">
             重试
           </button>
         </div>
@@ -769,7 +769,7 @@ export function SettingsView() {
               </span>
               <div className="page-actions">
                 <button
-                  className="btn btn-ghost"
+                  className="ghost-button"
                   disabled={busyId !== null}
                   onClick={() => setConfirm(null)}
                   type="button"
@@ -777,7 +777,7 @@ export function SettingsView() {
                   取消
                 </button>
                 <button
-                  className="btn btn-danger"
+                  className="ghost-button danger"
                   disabled={busyId !== null}
                   onClick={() => void handleDelete(confirm)}
                   type="button"

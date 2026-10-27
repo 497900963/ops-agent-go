@@ -385,21 +385,45 @@ export default function DiagnoseView() {
 
   return (
     <main className="page">
-      <div className="page-intro">
-        <p>说现象，agent 动手排查；危险操作先问你。时间线按 seq 回放，审批只回传你的决定。</p>
-        <div className="intro-actions">
+      <section className="panel page-hero-panel">
+        <div>
+          <span className="eyebrow">HUMAN IN THE LOOP</span>
+          <h2>
+            让排查过程
+            <br />
+            <span>变成一条时间线。</span>
+          </h2>
+          <p>说现象，agent 动手排查；危险操作先问你。时间线按 seq 回放，审批只回传你的决定。</p>
           <span className={`badge ${liveTone}`}>{liveText}</span>
         </div>
-      </div>
+        <div className="diagnose-steps">
+          {[
+            ["01", "描述现象", "贴日志、说症状，或直接选一台机器"],
+            ["02", "生成计划", "Agent 拆步骤，标注风险与影响"],
+            ["03", "审批执行", "危险操作停下来，等你确认"],
+            ["04", "输出报告", "时间线、结论与可回放记录"],
+          ].map(([num, title, text]) => (
+            <div className="diagnose-step" key={num}>
+              <span>{num}</span>
+              <div>
+                <strong>{title}</strong>
+                <small>{text}</small>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
 
       <div className={styles.layout}>
         <div className={styles.main}>
           {/* ───────────── 对话框：描述现象 ───────────── */}
-          <section className="section" style={{ marginTop: 0 }}>
-            <div className="card card-pad">
-              <div className={styles.composerHead}>
-                <span className={styles.composerLabel}>描述现象</span>
-                <span className={styles.hint}>越具体越好：哪台机器、什么时间、什么报错</span>
+          <section className="panel composer-panel">
+              <div className="panel-head">
+                <div>
+                  <h3>描述现象</h3>
+                  <p>越具体越好：哪台机器、什么时间、什么报错</p>
+                </div>
+                <span className="mini-tag">排查对话</span>
               </div>
               <textarea
                 className="textarea"
@@ -427,7 +451,7 @@ export default function DiagnoseView() {
                 </label>
                 <div className={styles.composerActions}>
                   <button
-                    className="btn"
+                    className="ghost-button"
                     type="button"
                     onClick={() => setDescription("")}
                     disabled={busy || !description}
@@ -435,7 +459,7 @@ export default function DiagnoseView() {
                     清空
                   </button>
                   <button
-                    className="btn btn-primary"
+                    className="primary-button"
                     type="button"
                     onClick={() => void startInvestigation()}
                     disabled={busy || !description.trim() || !hasServers}
@@ -450,31 +474,36 @@ export default function DiagnoseView() {
                 </p>
               ) : null}
               {error ? <p className="form-error">{error}</p> : null}
-            </div>
           </section>
 
           {/* ───────────── 执行时间线 ───────────── */}
-          <section className="section">
-            <div className="section-head">
-              <h2 className="section-title">执行时间线</h2>
-              <span className="section-note">
-                {task ? `${task.step_count} 步 · ${formatDateTime(task.created_at)} 开始` : "每一步的命令与输出都留在这里，可回放"}
-              </span>
+          <section className="panel">
+            <div className="panel-head">
+              <div>
+                <h3>执行时间线</h3>
+                <p>
+                  {task
+                    ? `${task.step_count} 步 · ${formatDateTime(task.created_at)} 开始`
+                    : "每一步的命令与输出都留在这里，可回放"}
+                </p>
+              </div>
+              {task ? <span className="mini-tag">{task.status_label}</span> : null}
             </div>
 
             {!task ? (
-              <div className="card card-pad">
-                <div className={styles.empty}>
-                  <p className="empty-title">{booting ? "正在加载排查记录…" : "还没有排查记录"}</p>
+                <div className={`empty ${styles.empty}`}>
+                  <span className="empty-icon">
+                    <Icon name="spark" size={22} />
+                  </span>
+                  <h4 className="empty-title">{booting ? "正在加载排查记录…" : "还没有排查记录"}</h4>
                   <p className="empty-desc">
                     {booting
                       ? "从 /opsapi/tasks 读取你在这个租户下的历史排查，稍等。"
                       : "开始一次排查后，这里按时间顺序长出每一步：排查计划、只读检查的命令与输出、审批卡、处置结果和最后的报告；危险操作会停下来等你确认。"}
                   </p>
                 </div>
-              </div>
             ) : (
-              <div className="card card-pad">
+              <>
                 <div className={styles.bubbleRow}>
                   <div className={styles.bubble}>
                     <span className={styles.bubbleRole}>你</span>
@@ -523,7 +552,7 @@ export default function DiagnoseView() {
                             </label>
                             <div className="approval-actions">
                               <button
-                                className="btn btn-primary"
+                                className="primary-button"
                                 type="button"
                                 onClick={() => void decide("approve")}
                                 disabled={busy}
@@ -531,7 +560,7 @@ export default function DiagnoseView() {
                                 批准执行
                               </button>
                               <button
-                                className="btn btn-ghost"
+                                className="ghost-button"
                                 type="button"
                                 onClick={() => void decide("reject")}
                                 disabled={busy}
@@ -552,32 +581,33 @@ export default function DiagnoseView() {
                 {task.is_terminal ? (
                   <div className={styles.reportBar}>
                     <button
-                      className="btn btn-sm"
+                      className="ghost-button compact"
                       type="button"
                       onClick={() => void loadReport(task.id)}
                       disabled={busy}
                     >
                       {report ? "重新生成报告" : "生成排查报告"}
                     </button>
-                    <a className="btn btn-ghost btn-sm" href={`/opsapi/tasks/${task.id}/report.md`}>
+                    <a className="ghost-button compact" href={`/opsapi/tasks/${task.id}/report.md`}>
                       下载 Markdown
                     </a>
                   </div>
                 ) : null}
-              </div>
+              </>
             )}
           </section>
 
           {/* ───────────── 排查报告 ───────────── */}
           {report ? (
-            <section className="section">
-              <div className="section-head">
-                <h2 className="section-title">排查报告</h2>
-                <span className="section-note">
-                  {report.status_label} · 生成于 {formatDateTime(report.generated_at)}
-                </span>
+            <section className="panel">
+              <div className="panel-head">
+                <div>
+                  <h3>排查报告</h3>
+                  <p>
+                    {report.status_label} · 生成于 {formatDateTime(report.generated_at)}
+                  </p>
+                </div>
               </div>
-              <div className="card card-pad">
                 <h3 className={styles.reportTitle}>{report.title}</h3>
                 <p className={styles.reportMeta}>
                   {report.server.name}（{report.server.host}） · {formatDateTime(report.created_at)} →{" "}
@@ -658,21 +688,22 @@ export default function DiagnoseView() {
                     </ul>
                   </div>
                 ) : null}
-              </div>
             </section>
           ) : null}
         </div>
 
         {/* ───────────── 任务历史（从排查记录里长出来） ───────────── */}
         <aside className={styles.side}>
-          <div className="section-head">
-            <h2 className="section-title">排查记录</h2>
-            <span className="section-note">{history.length} 条</span>
-          </div>
-          {history.length === 0 ? (
-            <div className="card card-pad">
-              <p className={styles.hint}>还没有记录。发起一次排查后，这里可以随时回放。</p>
+          <section className="panel">
+            <div className="panel-head">
+              <div>
+                <h3>排查记录</h3>
+                <p>点开任意一条回放全过程。</p>
+              </div>
+              <span className="mini-tag">{history.length} 条</span>
             </div>
+          {history.length === 0 ? (
+              <p className={styles.hint}>还没有记录。发起一次排查后，这里可以随时回放。</p>
           ) : (
             <ul className={styles.history}>
               {history.map((item) => (
@@ -693,8 +724,9 @@ export default function DiagnoseView() {
               ))}
             </ul>
           )}
+          </section>
 
-          <div className={`card card-pad ${styles.promise}`}>
+          <div className={`panel ${styles.promise}`}>
             <p className={styles.promiseTitle}>没经你同意，不动手</p>
             <p className={styles.hint}>
               命中危险命令（删除文件、重启服务、改权限…）时，agent 会停下来弹出审批卡；
