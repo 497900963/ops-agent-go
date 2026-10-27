@@ -49,12 +49,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from . import config
+
+if TYPE_CHECKING:
+    from .store.base import StoreConnection
 
 __all__ = [
     "COOKIE_NAME",
@@ -461,13 +465,28 @@ def read_session(token: str | None) -> Session | None:
 # --------------------------------------------------------------------- 用户查询
 
 
-def _read_connection() -> sqlite3.Connection:
+def _read_connection() -> StoreConnection:
+    """鉴权通道：登录 / 会话校验走它，**不经过租户 RLS**（卡 t_bb5422ac）。
+
+    Postgres 下 ``connect_readonly`` 是 ``SET ROLE ops_agent``（无租户上下文），RLS 谓词
+    ``tenant_id = current_tenant_id()`` 一行都放不过——登录是「还不知道是哪个租户」的场景，
+    必须先跨租户按用户名查到人。这里走 :func:`db.connect_auth`：Postgres 换
+    ``ops_agent_admin`` 全租户角色（不是关 RLS），SQLite 等同只读连接（没有库级 RLS）。
+
+    业务查询**不走**这条通道——它们继续用 ``connect_readonly`` / ``connect_writable``，
+    受 RLS 约束不变；隔离用例守住 ``ops_agent`` 角色只看本租户。
+    """
     from . import db  # 延迟导入：db 模块不依赖 auth，避免环
+    from . import store
 
     try:
-        return db.connect_readonly()
+        return db.connect_auth()
     except FileNotFoundError as exc:
         raise DatabaseUnavailable(f"数据库不存在：{config.db_path()}（先执行 ops-agent init-db）") from exc
+    except store.ACCESS_ERRORS as exc:
+        # Postgres 连接失败 / 角色切换失败等：也归到 503（库不可用），不是 401 也不是 500。
+        # 异常文案只取主消息（psycopg 的 DETAIL 带行值，store 层已剥过），连接串不进文案。
+        raise DatabaseUnavailable(f"鉴权通道不可用：{exc}") from exc
 
 
 def _users_table_error(exc: sqlite3.OperationalError) -> DatabaseUnavailable:

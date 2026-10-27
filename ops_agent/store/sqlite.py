@@ -314,6 +314,15 @@ class SqliteStore(Store):
         con.execute("PRAGMA foreign_keys=ON")  # 文档 §表结构 的 REFERENCES 真正生效
         return SqliteConnection(con)
 
+    def connect_auth(self) -> StoreConnection:
+        """鉴权通道：SQLite 下等同 :meth:`connect_readonly`。
+
+        SQLite 没有库级 RLS，隔离全靠应用层 WHERE；登录查询本来就跨租户按用户名取
+        （``users`` 表在单机版/服务器版 SQLite 都是普通表），不需要单独通道。
+        Postgres 后端在这里换成 ``ops_agent_admin`` 跨租户角色（见 :meth:`Store.connect_auth`）。
+        """
+        return self.connect_readonly()
+
     # ---- 建库 / 迁移 ----
 
     def init_db(self) -> Path:

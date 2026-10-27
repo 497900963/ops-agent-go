@@ -11,7 +11,8 @@
 1. :func:`init_db` —— 按文档原样建表并带上 kb_chunks（vec0 虚拟表，DDL 在 ops_agent.kb），
    幂等可重复执行，并顺手补 audit_logs 的 append-only 触发器；
 2. :func:`connect_readonly` —— 审计日志页的数据源，URI ``mode=ro`` 物理上写不进去；
-3. :func:`connect_writable` —— 业务写入用（WAL + 外键）。
+3. :func:`connect_writable` —— 业务写入用（WAL + 外键）；
+4. :func:`connect_auth` —— 鉴权通道，登录 / 会话校验走它，不经过租户 RLS（卡 t_bb5422ac）。
 
 后端由 ``OPS_AGENT_DB_URL`` 选（``sqlite:///path`` / ``postgresql://...``），未设置回落
 ``OPS_AGENT_DB``（原有口径，见 :func:`ops_agent.config.db_path`）。``postgresql://`` 本卡
@@ -24,6 +25,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import config
+from .store import connect_auth as _connect_auth
 from .store import connect_readonly as _connect_readonly
 from .store import connect_writable as _connect_writable
 from .store import init_db as _init_db
@@ -32,7 +34,7 @@ from .store import init_db as _init_db
 #: 与 `ops-agent serve` / `scripts/backup-db.sh` 同一口径，避免出现两个库文件。
 DEFAULT_DB_PATH = config.db_path()
 
-__all__ = ["DEFAULT_DB_PATH", "connect_readonly", "connect_writable", "init_db"]
+__all__ = ["DEFAULT_DB_PATH", "connect_auth", "connect_readonly", "connect_writable", "init_db"]
 
 
 def init_db(path: str | Path | None = None) -> Path:
@@ -82,6 +84,17 @@ def init_db(path: str | Path | None = None) -> Path:
 def connect_readonly(path: str | Path | None = None):
     """只读连接：URI ``mode=ro``，任何写操作在 SQLite 层就会被拒绝。"""
     return _connect_readonly(path)
+
+
+def connect_auth(path: str | Path | None = None):
+    """鉴权通道：登录 / 会话校验走它，**不经过租户 RLS**（卡 t_bb5422ac）。
+
+    Postgres 下用 ``ops_agent_admin`` 全租户角色（不是关 RLS）；SQLite 等同只读连接。
+    只给 :mod:`ops_agent.auth` 的 ``find_user_by_username`` / 会话校验用，业务查询
+    不走这条通道（继续用 :func:`connect_readonly` / :func:`connect_writable`）。
+    显式传路径时一律当 SQLite 文件（与 :func:`connect_readonly` 同口径）。
+    """
+    return _connect_auth(path)
 
 
 def connect_writable(path: str | Path | None = None):

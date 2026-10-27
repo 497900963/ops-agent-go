@@ -1470,6 +1470,21 @@ class PostgresStore(Store):
         """
         return self._connect(readonly=False, role=ADMIN_ROLE)
 
+    def connect_auth(self) -> StoreConnection:
+        """鉴权通道：``SET ROLE ops_agent_admin`` + 只读，**不经过租户 RLS**。
+
+        登录 / 会话校验专用（卡 t_bb5422ac）。``connect_readonly`` 在 Postgres 下
+        ``SET ROLE ops_agent``（无租户上下文），RLS 谓词 ``tenant_id = current_tenant_id()``
+        一行都放不过——登录是「还不知道是哪个租户」的场景，必须先跨租户按用户名查到人，
+        再决定租户上下文。
+
+        这里换 :data:`ADMIN_ROLE`（全租户策略，不是关 RLS；FORCE RLS 仍然生效），
+        并开 ``default_transaction_read_only``：鉴权只 SELECT ``users``，没有写需求，
+        只读在库层再兜一道。连接池按 ``(url, 只读?)`` 共享，角色在每次 checkout 时由
+        :func:`_prepare_session` 重新 ``SET ROLE``，复用只读池不会串角色。
+        """
+        return self._connect(readonly=True, role=ADMIN_ROLE)
+
     def connect_readonly(self) -> StoreConnection:
         """只读连接：``SET ROLE ops_agent`` + ``default_transaction_read_only``。
 

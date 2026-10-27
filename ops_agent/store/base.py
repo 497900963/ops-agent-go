@@ -748,6 +748,26 @@ class Store(ABC):
         """读写连接：业务写入用（WAL + 外键）。库不存在直接抛 ``FileNotFoundError``。"""
 
     @abstractmethod
+    def connect_auth(self) -> StoreConnection:
+        """鉴权通道：登录 / 会话校验用它，**不经过租户 RLS**。
+
+        登录是「还不知道是哪个租户」的场景——必须先跨租户按用户名查到人，再决定租户
+        上下文。``connect_readonly`` 在 Postgres 下 ``SET ROLE ops_agent``（无租户上下文），
+        RLS 谓词 ``tenant_id = current_tenant_id()`` 一行都放不过，正确密码也登录不了。
+
+        两条后端的落点：
+
+        - **Postgres**：``SET ROLE ops_agent_admin``（:data:`ADMIN_ROLE`，全租户策略——
+          不是关 RLS，是换宽一点的谓词；FORCE RLS 仍然生效）。**只读**：鉴权只 SELECT
+          ``users``，没有写需求，库层 ``default_transaction_read_only`` 再兜一道。
+        - **SQLite**：等同 :meth:`connect_readonly`——SQLite 没有库级 RLS，隔离全靠应用层
+          WHERE，登录查询本来就跨租户按用户名取，不需要专门通道。
+
+        **只给鉴权用**：业务查询继续走 :meth:`connect_readonly` / :meth:`connect_writable`，
+        受 RLS 约束不变。隔离用例（``ops_agent`` 角色只看本租户）守住这条边界。
+        """
+
+    @abstractmethod
     def init_db(self) -> Path:
         """建库建表 + 老库列迁移 + append-only 兜底 + 向量表；幂等。"""
 
@@ -894,6 +914,15 @@ def connect_readonly(path: str | Path | None = None) -> StoreConnection:
 def connect_writable(path: str | Path | None = None) -> StoreConnection:
     """读写连接（等价 ``get_store(path=path).connect_writable()``）。"""
     return get_store(path=path).connect_writable()
+
+
+def connect_auth(path: str | Path | None = None) -> StoreConnection:
+    """鉴权通道（等价 ``get_store(path=path).connect_auth()``）。
+
+    登录 / 会话校验用它，不经过租户 RLS（见 :meth:`Store.connect_auth`）。
+    显式 ``path`` 一律当 SQLite 文件（与 :func:`connect_readonly` 同口径）。
+    """
+    return get_store(path=path).connect_auth()
 
 
 def init_db(path: str | Path | None = None) -> Path:
