@@ -81,7 +81,33 @@ type TaskSummary = {
 };
 
 type ReportMetric = { key: string; label: string; value: string; state: "ok" | "warn" | "danger" };
-type ReportSection = { key: string; title: string; body: string };
+
+/** 一条结论绑的证据：哪条步骤 + 哪段输出（后端校验过 quote 真在该步输出里）。 */
+type ReportEvidence = { step_id: number | null; quote: string; reason?: string };
+
+type ReportSection = {
+  key: string;
+  title: string;
+  body: string;
+  evidence: ReportEvidence[];
+  source?: "template" | "ai";
+  note?: string;
+};
+
+/** 证据校验不过的结论：后端不放行进 sections，单独下发让页面标红（不许静默丢弃）。 */
+type ReportUnverified = {
+  conclusion: string;
+  evidence: ReportEvidence[];
+  reason: string;
+  reason_label: string;
+};
+
+type ReportVerification = {
+  verified_claims: number;
+  unverified_claims: number;
+  evidence_items: number;
+  all_verified: boolean;
+};
 
 type Report = {
   task_id: number;
@@ -95,6 +121,10 @@ type Report = {
   generated_at: string;
   metrics: ReportMetric[];
   sections: ReportSection[];
+  /** 报告正文是模板生成的；模型叙述由用户按需生成，单独标注不替换模板结论。 */
+  generated_by?: string;
+  verification?: ReportVerification;
+  unverified: ReportUnverified[];
   markdown: string;
 };
 
@@ -553,6 +583,12 @@ export default function DiagnoseView() {
                   {report.server.name}（{report.server.host}） · {formatDateTime(report.created_at)} →{" "}
                   {formatDateTime(report.finished_at)}
                 </p>
+                <p className={styles.reportMeta}>
+                  {report.generated_by === "template" ? "模板生成（未调用 LLM）" : report.generated_by}
+                  {report.verification
+                    ? ` · ${report.verification.verified_claims} 条结论已校验 · ${report.verification.evidence_items} 条证据`
+                    : ""}
+                </p>
 
                 {report.metrics.length > 0 ? (
                   <div className={styles.metrics}>
@@ -570,12 +606,58 @@ export default function DiagnoseView() {
                   </div>
                 ) : null}
 
-                {report.sections.map((section) => (
-                  <div key={section.key} className={styles.reportSection}>
-                    <h4 className={styles.reportSectionTitle}>{section.title}</h4>
-                    <pre className={styles.reportBody}>{section.body}</pre>
+                {report.sections.map((section) => {
+                  const evidence = section.evidence ?? [];
+                  const isAi = section.source === "ai";
+                  return (
+                    <div key={section.key} className={styles.reportSection}>
+                      <h4 className={styles.reportSectionTitle}>
+                        {section.title}
+                        {isAi ? <span className={styles.aiTag}>AI 生成</span> : null}
+                      </h4>
+                      <pre className={isAi ? `${styles.reportBody} ${styles.aiBody}` : styles.reportBody}>
+                        {section.body}
+                      </pre>
+                      {isAi && section.note ? (
+                        <p className={styles.aiNote}>{section.note}</p>
+                      ) : null}
+                      {evidence.length > 0 ? (
+                        <ul className={styles.evidenceList}>
+                          {evidence.map((item, index) => (
+                            <li key={index} className={styles.evidenceItem}>
+                              <span className={styles.evidenceRef}>
+                                step {item.step_id ?? "—"}
+                              </span>
+                              <code className={styles.evidenceQuote}>{item.quote}</code>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+                    </div>
+                  );
+                })}
+
+                {report.unverified?.length ? (
+                  <div className={styles.reportSection} role="alert">
+                    <h4 className={styles.unverifiedTitle}>未核实结论（不得当作事实）</h4>
+                    <p className={styles.unverifiedHint}>
+                      证据校验未通过：引用片段不在对应步骤的输出里。系统没有把它们当作事实，也没有静默丢弃。
+                    </p>
+                    <ul className={styles.unverifiedList}>
+                      {report.unverified.map((item, index) => (
+                        <li key={index} className={styles.unverifiedItem}>
+                          <span className={styles.unverifiedConclusion}>{item.conclusion || "（无结论文本）"}</span>
+                          <span className={styles.unverifiedReason}>{item.reason_label || item.reason}</span>
+                          {item.evidence?.map((ev, evIndex) => (
+                            <code key={evIndex} className={styles.unverifiedQuote}>
+                              step {ev.step_id ?? "—"}：{ev.quote}（{ev.reason ?? "未通过"}）
+                            </code>
+                          ))}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
-                ))}
+                ) : null}
               </div>
             </section>
           ) : null}
