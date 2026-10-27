@@ -3,10 +3,12 @@
 依据：docs/垂直Agent开发方案.md §排查引擎「降级：没配模型 / 模型不可用 → 退回规则表
 （``diagnose.py`` 现有实现），保证『至少还能查』」。
 
-**本卡的 planner 不接 LLM**：直接复用 :func:`ops_agent.diagnose.build_plan`（规则表）产出
-计划，再把计划翻译成像素 ``Action``（引擎图可以直接执行的动作）。这样架构、审计、审批卡
-先全部就位；下一张卡只把 :class:`RulesPlanner` 换成 LLM planner（同一个 :class:`Planner`
-接口），出问题可以立刻切回来对比。
+:class:`RulesPlanner` 复用 :func:`ops_agent.diagnose.build_plan`（规则表）产出计划，
+再把计划翻译成像素 ``Action``（引擎图可以直接执行的动作）。
+
+它是**降级路径**：LLM 模式（看板卡 t_d07dedc8）由 :mod:`ops_agent.engine.planner_llm` 提供，
+解析失败 / 模型不可用都会回落到这个 planner，所以它必须永远可用、不能被删。
+LLM planner 走逐步决策（:class:`planner_llm.StepwisePlanner`），不是本模块的一次性 ``build()``。
 
 规则表（关键词 → 检查项 / 处置建议）本身在 :mod:`ops_agent.diagnose`，本模块不复制一份——
 规则只有一处口径，改规则不用动两处。
@@ -178,15 +180,29 @@ def _clip_query(text: str) -> str:
     return " ".join((text or "").split())[:KB_QUERY_MAX_LEN]
 
 
-def planner_for(engine: str) -> Planner:
+def planner_for(engine: str, ctx=None) -> Planner:
     """按 ``OPS_AGENT_ENGINE`` 取 planner。
 
-    ``rules`` → :class:`RulesPlanner`；``llm`` 本卡未实现，抛
-    :class:`ops_agent.engine.EngineNotImplemented`（下一张卡的活儿）。
+    - ``rules`` → :class:`RulesPlanner`（规则表，降级路径，永远可用）；
+    - ``llm``   → :class:`ops_agent.engine.planner_llm.LlmPlanner`（看板卡 t_d07dedc8）。
+
+    取值校验在 :func:`ops_agent.engine.graph.engine_mode`（拼错直接报错，不静默降级）。
+    ``llm`` 分支的导入必须放在函数体里：``planner_llm`` 反过来 import 本模块（回退要用
+    :class:`RulesPlanner`），模块顶层互相对导会撞出「partially initialized module」。
     """
     name = (engine or "").strip().lower()
     if name == "rules":
         return RulesPlanner()
-    from . import EngineNotImplemented, ENGINE_LLM_NOT_IMPLEMENTED
 
-    raise EngineNotImplemented(ENGINE_LLM_NOT_IMPLEMENTED)
+    from . import ENGINE_ENV, ENGINE_LLM
+    from .planner_llm import LlmPlanner
+
+    if name == ENGINE_LLM:
+        if ctx is None:
+            # 没有工具上下文就没法调工具、也没法落 llm_call 步骤：明确报错，不猜一个
+            raise ValueError(
+                f"{ENGINE_ENV}=llm 需要 EngineContext（工具上下文）；请通过 graph.Engine 使用，"
+                "或者直接注入 planner 参数"
+            )
+        return LlmPlanner(ctx)
+    raise ValueError(f"{ENGINE_ENV} 取值不合法：{name!r}（只支持 rules / llm）")

@@ -9,7 +9,7 @@
 - 输出截断（头 50 行 + 尾 200 行 + 总行数），``task_steps.output`` 存完整输出；
 - ``task_steps.seq`` 连续、可回放；
 - 工具集严格 5 个、签名都带 ``server_id``；跨租户 / 不存在的 ``server_id`` 一律按不存在处理；
-- 降级开关 ``OPS_AGENT_ENGINE=rules|llm``（本卡只实现 rules，llm 明确报错）。
+- 降级开关 ``OPS_AGENT_ENGINE=rules|llm``（llm 的实现与验收在 tests/test_engine_llm.py，卡 t_d07dedc8）。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import sqlite3
 import pytest
 
 from ops_agent import db, diagnose
-from ops_agent.engine import graph, planner_rules, tools
+from ops_agent.engine import graph, planner_llm, planner_rules, tools
 
 # ------------------------------------------------------------------ 夹具
 
@@ -648,18 +648,18 @@ def test_engine_mode_defaults_to_rules_and_rejects_unknown_values(env, monkeypat
         graph.engine_mode()
 
 
-def test_llm_mode_is_a_placeholder_that_fails_loudly(env, monkeypatch):
+def test_llm_mode_is_live_and_builds_the_llm_planner(env, monkeypatch):
+    """t_d07dedc8 之后 llm 不再是占位：能建、能跑，planner 是 LlmPlanner。"""
     executor = FakeExecutor()
     _seed(env)
     monkeypatch.setenv(graph.ENGINE_ENV, "llm")
 
-    with pytest.raises(graph.EngineNotImplemented) as excinfo:
-        graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb))
 
-    assert graph.ENGINE_ENV in str(excinfo.value)
-    assert "rules" in str(excinfo.value)
-    assert executor.calls == []
-    assert _load(env) == []
+    assert engine.mode == graph.ENGINE_LLM
+    assert isinstance(engine.planner, planner_llm.LlmPlanner)
+    assert isinstance(engine.planner, planner_llm.StepwisePlanner)
+    assert engine.planner.max_steps == planner_llm.DEFAULT_MAX_STEPS
 
 
 def test_rules_planner_uses_the_existing_rules_table(env):
@@ -678,7 +678,13 @@ def test_rules_planner_uses_the_existing_rules_table(env):
     assert len(plan.queries) <= 3
 
 
-def test_planner_for_rejects_the_llm_mode(env):
+def test_planner_for_wires_the_llm_mode(env):
+    """rules 走规则表；llm 走 LlmPlanner（需要工具上下文，缺失时报错而不是猜一个）。"""
+    ctx = _ctx(env, FakeExecutor(), kb=_kb)
+
     assert isinstance(planner_rules.planner_for("rules"), planner_rules.RulesPlanner)
-    with pytest.raises(graph.EngineNotImplemented):
+    llm_planner = planner_rules.planner_for("llm", ctx)
+    assert isinstance(llm_planner, planner_llm.LlmPlanner)
+    assert llm_planner.ctx is ctx
+    with pytest.raises(ValueError, match="EngineContext"):
         planner_rules.planner_for("llm")

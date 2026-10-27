@@ -7,14 +7,19 @@
   人批准后从检查点续跑；checkpointer 用 SQLite（不引 Redis）；服务重启、盒子挂起后仍能续；
 - **四条硬约束**：证据绑定 / 上下文成本 / 可测性 / 降级。
 
-本卡只实现 ``OPS_AGENT_ENGINE=rules``（规则表 planner）；``llm`` 是占位，明确报错——
-下一张卡只换 planner，出问题能立刻切回来对比。
+两种 planner（降级开关 ``OPS_AGENT_ENGINE=rules|llm``）：
+- ``rules``（默认，骨架卡 t_d1a8bbce）：规则表一次性给出检查项，图按顺序跑；
+- ``llm``（看板卡 t_d07dedc8）：模型自己决定下一步——``decide`` 节点每步问一次模型，
+  模型给结构化决策（``run_readonly / read_file / kb_search / propose_fix / finish``），
+  图把决策翻译成一个动作交给现有节点执行。解析失败回退规则表、超限强制收尾，
+  两条兜底都在 :mod:`ops_agent.engine.planner_llm` 里，图只管翻译与路由。
 
 图的结构（每个节点 = 一次工具调用，节点之间靠条件边路由）::
 
     START → plan ─┬─→ act ─┬─→ act …            （按检查项 / 知识库查询逐个执行）
-                  │        ├─→ propose ─┐
-                  ├─→ propose            │
+                  │        ├─→ decide ─┐        （llm 模式：每步让模型决定下一步）
+                  ├─→ decide ─┐        │
+                  ├─→ propose  ↑        │
                   └─→ finish             ↓
                              finish ←────┘  → END
 
@@ -46,7 +51,7 @@ from ..diagnose import (
     load_task,
 )
 from . import checkpoint as cp
-from . import planner_rules, tools
+from . import planner_llm, planner_rules, tools
 from .tools import DEFAULT_READ_LINES
 
 __all__ = [
@@ -54,9 +59,7 @@ __all__ = [
     "ENGINE_RULES",
     "ENGINE_LLM",
     "ENGINE_MODES",
-    "ENGINE_LLM_NOT_IMPLEMENTED",
     "DEFAULT_RECURSION_LIMIT",
-    "EngineNotImplemented",
     "EngineState",
     "engine_mode",
     "build_graph",
@@ -69,38 +72,25 @@ __all__ = [
 
 # ------------------------------------------------------------------ 降级开关
 
-#: 降级开关：rules = 规则表 planner（本卡），llm = 模型自己定位（下一张卡）
+#: 降级开关：rules = 规则表 planner（骨架卡 t_d1a8bbce），llm = 模型自己定位（t_d07dedc8）
 ENGINE_ENV = "OPS_AGENT_ENGINE"
 ENGINE_RULES = "rules"
 ENGINE_LLM = "llm"
 ENGINE_MODES: frozenset[str] = frozenset({ENGINE_RULES, ENGINE_LLM})
 DEFAULT_MODE = ENGINE_RULES
 
-#: ``llm`` 还没实现时给调用方的明确文案（不静默降级，也不含糊）
-ENGINE_LLM_NOT_IMPLEMENTED = (
-    f"{ENGINE_ENV}={ENGINE_LLM} 还没实现（本卡只交付 {ENGINE_ENV}=rules 的规则表 planner，"
-    f"下一张卡才接 LLM planner）。工具层、图、审批卡、SQLite 检查点都已就位，"
-    f"切回 {ENGINE_ENV}=rules 即可用规则表排查。"
-)
-
 #: 图的重跑上限：检查项 6 条 + 知识库查询 3 条 + 审批 + 收尾，正常用不到 20；
-#: 放宽到 200，避免「检查项多一点就把图跑断」这种和排查无关的失败
+#: llm 模式每步多一个 decide 节点（12 步 = 24 个节点），放宽到 200 才装得下
 DEFAULT_RECURSION_LIMIT = 200
 
 
-class EngineNotImplemented(RuntimeError):
-    """``OPS_AGENT_ENGINE`` 选了一个还没实现的引擎模式。"""
-
-
 def engine_mode() -> str:
-    """读降级开关并校验取值；``llm`` 直接抛 :class:`EngineNotImplemented`。"""
+    """读降级开关并校验取值；两种模式都已实现，拼错取值直接报错（不静默降级）。"""
     value = (os.environ.get(ENGINE_ENV) or DEFAULT_MODE).strip().lower()
     if value not in ENGINE_MODES:
         raise ValueError(
             f"{ENGINE_ENV} 取值不合法：{value!r}（只支持 {' / '.join(sorted(ENGINE_MODES))}）"
         )
-    if value == ENGINE_LLM:
-        raise EngineNotImplemented(ENGINE_LLM_NOT_IMPLEMENTED)
     return value
 
 
@@ -130,6 +120,15 @@ class EngineState(TypedDict, total=False):
     escalate_server_id: int | None
     outcome: str
     step_count: int
+    # llm 模式（看板卡 t_d07dedc8）：模型自己决定下一步
+    llm_mode: bool
+    llm_fallback: bool
+    llm_step_count: int
+    llm_max_steps: int
+    llm_calls: int
+    llm_model: str | None
+    finish_note: str | None
+    finish_report: str | None
 
 
 def _next_kind(state: EngineState) -> str | None:
@@ -146,23 +145,20 @@ def _next_kind(state: EngineState) -> str | None:
     return None
 
 
-def _route_after_plan(state: EngineState) -> str:
-    if state.get("outcome"):
-        return "finish"
-    if state.get("escalate_command"):
-        return "propose"
-    if _next_kind(state) is not None:
-        return "act"
-    if state.get("proposal") is not None:
-        return "propose"
-    return "finish"
+def _route_next(state: EngineState) -> str:
+    """统一路由：plan / act / decide 三个节点共用一份判定，保证两条模式的路径一致。
 
+    顺序是关键：
 
-def _route_after_act(state: EngineState) -> str:
-    """检查项 / 知识库查询跑完后：命中危险命令 → 审批；还有下一步 → 继续；否则收尾。
+    1. ``outcome`` —— 某一步炸掉时 :func:`_run_act` 已经落好失败留痕并置 ``outcome=failed``，
+       这一步的下标没有前进，不拦下来图会一直空转到 recursion limit；
+    2. ``escalate_command`` —— 只读命令命中危险规则，工具层拦下了，必须转审批卡；
+    3. 还有待执行的检查项 / 知识库查询 → 继续 ``act``（llm 模式里这是模型刚点名的那一步）；
+    4. ``proposal`` —— 模型（或规则表）提议了处置，挂审批卡；
+    5. ``llm_mode`` —— 检查项跑完但还没收尾：**回到 ``decide`` 让模型看结果再决定**，
+       这是 LLM planner 和规则表 planner 唯一的结构差别（规则表一次给完计划，没有第 5 步）。
 
-    先看 ``outcome``：某一步炸掉时 :func:`_run_act` 已经落好失败留痕并置 ``outcome=failed``，
-    这一步的下标没有前进，不拦下来的话图会一直在 ``act`` 里空转到 recursion limit。
+    纯函数、无副作用：条件边路由也会调它，所以这里不能落库、不能调工具。
     """
     if state.get("outcome"):
         return "finish"
@@ -172,10 +168,12 @@ def _route_after_act(state: EngineState) -> str:
         return "act"
     if state.get("proposal") is not None:
         return "propose"
+    if state.get("llm_mode"):
+        return "decide"
     return "finish"
 
 
-_ROUTE_TARGETS = {"act": "act", "propose": "propose", "finish": "finish"}
+_ROUTE_TARGETS = {"act": "act", "propose": "propose", "decide": "decide", "finish": "finish"}
 
 
 # ------------------------------------------------------------------ 节点
@@ -202,10 +200,33 @@ def _record_failure(ctx: tools.EngineContext, message: str) -> None:
         con.close()
 
 
+def _plan_update(plan: planner_rules.EnginePlan) -> dict[str, Any]:
+    """一次性计划 → 图状态（检查项 / 知识库查询 / 危险处置建议）。"""
+    return {
+        "plan_text": plan.text,
+        "checks": [action.to_dict() for action in plan.checks],
+        "queries": [action.to_dict() for action in plan.queries],
+        "proposal": plan.proposal.to_dict() if plan.proposal is not None else None,
+        "check_index": 0,
+        "query_index": 0,
+        "observations": [],
+        "actions": [],
+    }
+
+
 def _run_plan(ctx: tools.EngineContext, planner: planner_rules.Planner, tools_: tools.Toolkit):
+    """起始节点：两种 planner 在这里分叉。
+
+    - 规则表 planner：一次性给出计划，图按顺序跑完；
+    - 逐步 planner（LLM）：只给一段「计划说明」，真正要查什么由后面的 ``decide`` 节点逐步决定。
+    """
+
     def node(state: EngineState) -> dict[str, Any]:
         try:
-            plan = planner.build(state["description"])
+            if isinstance(planner, planner_llm.StepwisePlanner):
+                update = planner.boot()
+            else:
+                update = _plan_update(planner.build(state["description"]))
             con = ctx.open()
             try:
                 tools.insert_step(
@@ -213,22 +234,101 @@ def _run_plan(ctx: tools.EngineContext, planner: planner_rules.Planner, tools_: 
                     task_id=ctx.task_id,
                     action=diagnose.STEP_PLAN,
                     command=None,
-                    output=plan.text,
+                    output=update.get("plan_text") or "",
                 )
                 tools.set_status(con, task_id=ctx.task_id, tenant_id=ctx.tenant_id, status=TASK_RUNNING)
                 con.commit()
             finally:
                 con.close()
-            return {
-                "plan_text": plan.text,
-                "checks": [action.to_dict() for action in plan.checks],
-                "queries": [action.to_dict() for action in plan.queries],
-                "proposal": plan.proposal.to_dict() if plan.proposal is not None else None,
-                "check_index": 0,
-                "query_index": 0,
-                "observations": [],
-                "actions": [],
-            }
+            return update
+        except GraphInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _record_failure(ctx, f"{type(exc).__name__}: {exc}")
+            return {"outcome": "failed"}
+
+    return node
+
+
+def _decision_action(decision: planner_llm.Decision) -> dict[str, Any] | None:
+    """模型的下一步决策 → 图状态里的动作 dict（和 :meth:`Action.to_dict` 同形状）。"""
+    kind = str(decision.action or "")
+    if kind not in planner_rules.ACTIONS:
+        return None
+    return {
+        "kind": kind,
+        **{key: value for key, value in (decision.args or {}).items() if value is not None},
+    }
+
+
+def _run_decide(ctx: tools.EngineContext, planner: planner_rules.Planner):
+    """llm 模式：把模型的下一步决策翻译成一个动作，交给现有节点执行。
+
+    本节点**只翻译、不调工具**：执行仍然只发生在 ``act`` / ``propose`` 节点里，
+    危险命令的闸门（``DANGEROUS_RULES`` + ``interrupt()`` 审批卡）一条都没绕——
+    模型自己决定不了执行，也提不出绕过审批的通道。
+    """
+
+    def node(state: EngineState) -> dict[str, Any]:
+        # 只有逐步 planner 才进得这个节点（条件边保证）；不是的话说明图接错了，报失败不留半截
+        stepwise = planner if isinstance(planner, planner_llm.StepwisePlanner) else None
+        try:
+            if stepwise is None:
+                _record_failure(ctx, "decide 节点收到的不是逐步 planner（图配置错误）")
+                return {"outcome": "failed"}
+            step_count = int(state.get("llm_step_count") or 0)
+            max_steps = int(state.get("llm_max_steps") or 0)
+            decision = stepwise.decide(
+                state.get("description") or "",
+                list(state.get("observations") or []),
+                step_count,
+            )
+            update: dict[str, Any] = {}
+            if not decision.force_finish:
+                # 强制收尾 / 回退不算「模型决策了一步」，也不额外计模型调用次数
+                # （attempts 就是这一次决策实际调了几次模型，兜底文案里的步数才不矛盾）
+                update["llm_step_count"] = step_count + 1
+                update["llm_calls"] = int(state.get("llm_calls") or 0) + max(int(decision.attempts or 0), 0)
+            if decision.model:
+                update["llm_model"] = decision.model
+
+            if decision.fallback:
+                # 回退规则表：按规则表的计划跑完就结束，不再问模型
+                plan = decision.fallback_plan
+                update.update(_plan_update(plan))
+                update["llm_mode"] = False
+                update["llm_fallback"] = True
+                return update
+
+            if decision.action == "finish":
+                update["outcome"] = "done"
+                report = str((decision.args or {}).get("report") or "").strip()
+                if report:
+                    update["finish_report"] = report
+                if decision.force_finish:
+                    update["finish_note"] = (
+                        f"本次排查已决策 {step_count} 步，达到循环上限 {max_steps} 步，"
+                        f"{planner_llm.UNCONVERGED_MARKER}：报告只反映已执行的步骤。"
+                    )
+                return update
+
+            action = _decision_action(decision)
+            if action is None:
+                # 兜底：planner 已经按白名单校验过，正常不会走到这里；别让图空转到上限
+                _record_failure(ctx, f"模型给了无法执行的决策：{decision.action!r}")
+                return {"outcome": "failed"}
+
+            if action["kind"] == "propose_fix":
+                # 提议动手：只置 proposal，不放进 checks——路由按 proposal 直接去 propose 节点挂审批卡，
+                # 不经过 act。act 会把 propose_fix 当 run_readonly 分发一次，白落一条「未执行」的
+                # 检查步骤，客户在时间线上会以为命令跑过一次。
+                update.update({"checks": [], "check_index": 0, "queries": [], "query_index": 0})
+                update["proposal"] = action
+            elif action["kind"] == "kb_search":
+                update.update({"checks": [], "check_index": 0, "queries": [action], "query_index": 0})
+            else:
+                update.update({"queries": [], "query_index": 0, "checks": [action], "check_index": 0})
+            return update
         except GraphInterrupt:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -389,6 +489,16 @@ def _run_finish(ctx: tools.EngineContext, tools_: tools.Toolkit):
                 db_path=ctx.db_path,
                 status=status,
             )
+            # llm 模式的收尾补充：模型的结论摘要 + 循环上限说明（都要能指回前面的步骤）
+            extras: list[str] = []
+            report_text = str(state.get("finish_report") or "").strip()
+            if report_text:
+                extras.append(f"## 模型结论\n\n{report_text}")
+            note_text = str(state.get("finish_note") or "").strip()
+            if note_text:
+                extras.append(f"## 说明\n\n{note_text}")
+            if extras:
+                report = report + "\n\n" + "\n\n".join(extras) + "\n"
             con = ctx.open()
             try:
                 step = tools.insert_step(
@@ -420,16 +530,23 @@ def build_graph(
     planner: planner_rules.Planner | None = None,
     toolkit: tools.Toolkit | None = None,
 ) -> StateGraph:
-    """建图（未编译）：``plan → act → propose → finish``。"""
+    """建图（未编译）：``plan → act ⇄ decide → propose → finish``。
+
+    ``decide`` 节点在两种模式下都建（条件边路由只会把 llm 模式送进去），
+    这样检查点的图结构固定，不用按 planner 分叉两套图。
+    """
     toolkit = toolkit or tools.make_toolkit(ctx)
+    planner = planner or planner_rules.RulesPlanner()
     graph = StateGraph(EngineState)
-    graph.add_node("plan", _run_plan(ctx, planner or planner_rules.RulesPlanner(), toolkit))
+    graph.add_node("plan", _run_plan(ctx, planner, toolkit))
     graph.add_node("act", _run_act(ctx, toolkit))
+    graph.add_node("decide", _run_decide(ctx, planner))
     graph.add_node("propose", _run_propose(ctx, toolkit))
     graph.add_node("finish", _run_finish(ctx, toolkit))
     graph.add_edge(START, "plan")
-    graph.add_conditional_edges("plan", _route_after_plan, _ROUTE_TARGETS)
-    graph.add_conditional_edges("act", _route_after_act, _ROUTE_TARGETS)
+    graph.add_conditional_edges("plan", _route_next, _ROUTE_TARGETS)
+    graph.add_conditional_edges("act", _route_next, _ROUTE_TARGETS)
+    graph.add_conditional_edges("decide", _route_next, _ROUTE_TARGETS)
     graph.add_edge("propose", "finish")
     graph.add_edge("finish", END)
     return graph
@@ -466,7 +583,8 @@ class Engine:
     def __post_init__(self) -> None:
         self.mode = engine_mode()
         self.checkpointer = self.checkpointer or cp.SqliteCheckpointer(cp.connect(self.ctx.db_path))
-        self.planner = self.planner or planner_rules.planner_for(self.mode)
+        # llm 模式的 planner 需要工具上下文（调工具、落 llm_call 步骤），所以在构造期拿 ctx 建
+        self.planner = self.planner or planner_rules.planner_for(self.mode, self.ctx)
         self.app = build_graph(self.ctx, self.planner).compile(checkpointer=self.checkpointer)
 
     def close(self) -> None:
@@ -482,10 +600,11 @@ class Engine:
     def run(self, description: str) -> dict[str, Any]:
         """跑一次排查：计划 → 只读检查 → 知识库查询 →（危险处置挂审批卡）→ 报告。
 
+        llm 模式多一个 ``decide`` 节点（模型看结果自己决定下一步），其余路径与规则表模式相同。
         同一个任务已经在跑时不重复发起：``thread_id`` = ``tasks.id``，重复 ``invoke``
         会在同一个线程里重跑一遍 plan（时间线会重号）。
         """
-        engine_mode()  # llm 模式在这里明确报错，不悄悄退回规则表
+        engine_mode()  # 再校验一次：环境变量可能在实例化之后被改过
         if self.app.get_state(self.config()).values:
             raise ValueError(
                 f"任务 #{self.ctx.task_id} 已经有一次排查在跑（检查点已存在）；"
@@ -507,6 +626,14 @@ class Engine:
             "escalate_risk": None,
             "outcome": "",
             "step_count": 0,
+            "llm_mode": False,
+            "llm_fallback": False,
+            "llm_step_count": 0,
+            "llm_max_steps": 0,
+            "llm_calls": 0,
+            "llm_model": None,
+            "finish_note": None,
+            "finish_report": None,
         }
         self.app.invoke(initial, self.config())
         return self.snapshot()
@@ -597,6 +724,15 @@ class Engine:
             "observations": list(values.get("observations") or []),
             "next_nodes": list(state.next),
             "finished": bool(steps and steps[-1].get("action") == diagnose.STEP_REPORT),
+            # llm 模式的执行账（规则表模式下全为 0/False），前端与测试都从这里看
+            "llm": {
+                "enabled": bool(values.get("llm_mode") or values.get("llm_fallback")),
+                "fallback": bool(values.get("llm_fallback")),
+                "step_count": int(values.get("llm_step_count") or 0),
+                "max_steps": int(values.get("llm_max_steps") or 0),
+                "calls": int(values.get("llm_calls") or 0),
+                "model": values.get("llm_model") or None,
+            },
         }
 
 

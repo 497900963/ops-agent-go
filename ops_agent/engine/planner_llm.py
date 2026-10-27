@@ -1,0 +1,870 @@
+"""LLM planner：模型看工具结果，自己决定下一步查什么（看板卡 t_d07dedc8）。
+
+替换规则表（:mod:`ops_agent.engine.planner_rules`）的**逐步**决策器：每执行完一步工具，
+模型拿到「现象描述 + 已完成步骤的摘要（命令 + 截断输出）+ 当前状态」，自己决定下一步。
+
+五条边界（与骨架卡 t_d1a8bbce 的工具层口径一致，一条都不放宽）：
+
+1. **结构化输出**：``{"action", "args", "reason"}``。解析失败重试
+   :data:`MAX_PARSE_RETRIES` 次，仍失败则**回退规则 planner**，并在时间线标注
+   「:data:`PLANNER_FALLBACK_MARKER`」——降级路径必须永远可用。
+2. **危险动作只能走 propose_fix**：模型永远拿不到执行通道。解析阶段先把危险命令的
+   ``run_readonly`` 改写成 ``propose_fix``（时间线看得出被改写），工具层
+   :data:`ops_agent.diagnose.DANGEROUS_RULES` 再拦一次，``propose_fix` 里挂 ``interrupt()``
+   审批卡——三层都过才可能执行。
+3. **上下文预算**：只喂摘要，**不重喂全量历史**；超预算按「最早步骤优先丢弃摘要」裁剪，
+   并记录裁剪事件（进 :data:`STEP_LLM_CALL` 步骤）。
+4. **循环上限**：:data:`DEFAULT_MAX_STEPS`（``OPS_AGENT_MAX_STEPS`` 可调），超限强制
+   ``finish`` 并说明「:data:`UNCONVERGED_MARKER`」。
+5. **可观测性**：每次模型调用落一条 ``task_steps``（``action=llm_call``，记 model / 协议 /
+   耗时 / token 用量 / 决策），**不记完整 prompt**——prompt 里有客户现象与工具输出，
+   时间线是客户和审计都能看的。
+
+模型配置走 t_65f20486 的模型池（:func:`ops_agent.model_config.active_config`），
+协议无关：只经过 :func:`ops_agent.llm.make_adapter`，Anthropic 与 OpenAI 都跑同一份代码。
+明文 api_key 只活到这一次调用（:func:`row_to_config` 解出、用完即弃），
+既不进 ``task_steps``，也不进日志。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Sequence, cast
+
+from langgraph.errors import GraphInterrupt
+
+from .. import diagnose, model_config
+from . import planner_rules, prompts, tools
+from ..llm import Completion, Timeouts, Usage, make_adapter
+
+__all__ = [
+    "STEP_LLM_CALL",
+    "PLANNER_FALLBACK_MARKER",
+    "UNCONVERGED_MARKER",
+    "CONTEXT_TRIM_MARKER",
+    "MAX_STEPS_ENV",
+    "DEFAULT_MAX_STEPS",
+    "MAX_STEPS_HARD_CAP",
+    "MAX_PARSE_RETRIES",
+    "DEFAULT_CONTEXT_BUDGET_CHARS",
+    "DEFAULT_STEP_SUMMARY_CHARS",
+    "PLANNER_MAX_TOKENS",
+    "PLANNER_TEMPERATURE",
+    "PLANNER_TIMEOUTS",
+    "ALLOWED_ACTIONS",
+    "ParseOutcome",
+    "Decision",
+    "Context",
+    "ModelReply",
+    "StepwisePlanner",
+    "LlmCallError",
+    "LlmPlanner",
+    "parse_decision",
+    "build_context",
+    "status_text",
+    "default_max_steps",
+    "default_model_call",
+    "run_sync",
+]
+
+#: planner 自己的时间线步骤类型（不新增数据库列：``task_steps.action`` 是自由文本）
+STEP_LLM_CALL = "llm_call"
+
+#: 回退规则表时在时间线上的标记（验收标准点名）
+PLANNER_FALLBACK_MARKER = "planner 回退"
+#: 循环上限被打满时强制收尾的标记
+UNCONVERGED_MARKER = "未收敛"
+#: 上下文超预算裁剪时的标记
+CONTEXT_TRIM_MARKER = "上下文裁剪"
+
+#: 循环上限：一次排查最多让模型决策多少步
+MAX_STEPS_ENV = "OPS_AGENT_MAX_STEPS"
+DEFAULT_MAX_STEPS = 12
+#: 硬上限：别让一个配错的环境变量把排查跑成永不结束
+MAX_STEPS_HARD_CAP = 200
+
+#: 解析失败重试次数（不含首次调用）：总共最多 ``MAX_PARSE_RETRIES + 1`` 次
+MAX_PARSE_RETRIES = 2
+
+#: 上下文预算（字符）：只放现象 + 步骤摘要 + 状态，超了就丢最早的摘要
+DEFAULT_CONTEXT_BUDGET_CHARS = 12000
+#: 单步输出进上下文的上限：工具输出已经是「头 50 行 + 尾 200 行」，这里再收一道
+DEFAULT_STEP_SUMMARY_CHARS = 1500
+
+#: planner 自己的生成预算（模型池配置里的 max_tokens 可能很大，planner 用不上）
+PLANNER_MAX_TOKENS = 512
+#: planner 要的是决策，不是文采：温度压到 0
+PLANNER_TEMPERATURE = 0.0
+#: 网络预算：planner 每次决策最多等 90s 收包，不让排查卡死在模型上
+PLANNER_TIMEOUTS = Timeouts(connect=8.0, read=90.0)
+#: 同步收拢异步调用的兜底等待（httpx 的 read 超时会先掐掉，这里只是防挂死）
+LLM_JOIN_TIMEOUT_SECONDS = 240.0
+
+MAX_REASON_CHARS = 300
+
+#: 验收标准点名的动作集合
+CARD_ACTIONS: tuple[str, ...] = ("run_readonly", "read_file", "kb_search", "propose_fix", "finish")
+#: t_3e93b993 加的机器发现工具：无参数、不执行任何命令，同样允许模型自己决定调用
+DISCOVERY_ACTIONS: tuple[str, ...] = ("list_servers",)
+#: 解析白名单（比验收标准的五个多一个无副作用的发现工具）
+ALLOWED_ACTIONS: tuple[str, ...] = CARD_ACTIONS + DISCOVERY_ACTIONS
+
+#: ``args`` 里允许的字段：字段名 → (类型, 是否必填)
+_ARG_TYPES: dict[str, tuple[type, bool]] = {
+    "command": (str, False),
+    "path": (str, False),
+    "lines": (int, False),
+    "query": (str, False),
+    "risk": (str, False),
+    "report": (str, False),
+    "server_id": (int, False),
+}
+
+#: 每个动作的必填字段
+_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "run_readonly": ("command",),
+    "read_file": ("path",),
+    "kb_search": ("query",),
+    "propose_fix": ("command",),
+    "finish": (),
+    "list_servers": (),
+}
+
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+
+
+class LlmCallError(RuntimeError):
+    """模型调用失败：没有启用的模型配置、网关报错、超时。调用方按「回退规则表」处理。"""
+
+
+# ==================================================================== 结构化输出
+
+
+@dataclass(frozen=True)
+class ParseOutcome:
+    """一次模型输出的解析结果：``ok=False`` 时 ``problem`` 给人看、也给模型看（重试）。"""
+
+    ok: bool
+    action: str | None = None
+    args: dict[str, Any] | None = None
+    reason: str = ""
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    """一次决策：下一步做什么 + 调用统计（时间线落库用）。"""
+
+    action: str
+    args: dict[str, Any]
+    reason: str
+    model: str | None = None
+    protocol: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    duration_ms: int = 0
+    attempts: int = 1
+    dropped: tuple[int, ...] = ()
+    trimmed: bool = False
+    note: str | None = None
+    force_finish: bool = False
+    fallback_plan: planner_rules.EnginePlan | None = None
+    fallback_reason: str | None = None
+
+    @property
+    def fallback(self) -> bool:
+        return self.fallback_plan is not None
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    """一次模型调用的收拢结果（假模型与真适配器都返回它）。"""
+
+    text: str
+    usage: Usage = field(default_factory=Usage)
+    model: str | None = None
+    protocol: str | None = None
+
+
+#: 模型调用注入点：``(system 提示词, messages) -> ModelReply``
+ModelCall = Callable[[str, list[dict[str, Any]]], ModelReply]
+
+
+def _extract_json(text: str) -> Any | None:
+    """从模型输出里取出一个 JSON 对象。
+
+    容忍三种常见毛病：整段就是 JSON；包在 ```json 代码块里；前后带了解释文字。
+    取不到返回 ``None``（解析失败，不是异常）。
+    """
+    if not text or not str(text).strip():
+        return None
+    cleaned = str(text).strip()
+    candidates: list[str] = [cleaned]
+    fenced = _FENCE_RE.search(cleaned)
+    if fenced is not None:
+        candidates.insert(0, fenced.group(1).strip())
+    for candidate in candidates:
+        try:
+            return json.loads(candidate)
+        except ValueError:
+            continue
+    start = cleaned.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(cleaned)):
+        char = cleaned[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                snippet = cleaned[start : index + 1]
+                try:
+                    return json.loads(snippet)
+                except ValueError:
+                    return None
+    return None
+
+
+def _normalize_args(action: str, args: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """按动作校验并归一化 ``args``，返回 ``(args, problem)``。
+
+    ``problem`` 非 ``None`` 即解析失败：文案直接回给模型（重试），也在时间线上留痕。
+    """
+    if not isinstance(args, Mapping):
+        return None, "args 必须是对象"
+    payload = dict(args)
+    unknown = sorted(str(key) for key in payload if key not in _ARG_TYPES)
+    if unknown:
+        return None, f"args 里有未知字段（{'、'.join(unknown)}），只能用 {sorted(_ARG_TYPES)}"
+    required = _REQUIRED_ARGS.get(action, ())
+    missing = [name for name in required if not str(payload.get(name) or "").strip()]
+    if missing:
+        return None, f"{action} 缺少必填参数（{'、'.join(missing)}）"
+    for name, (kind, _) in _ARG_TYPES.items():
+        value = payload.get(name)
+        if value is None:
+            continue
+        if kind is str:
+            payload[name] = str(value).strip()
+            if not payload[name]:
+                return None, f"{name} 不能为空字符串"
+        else:  # int：bool 也算不合格（isinstance(True, int) 是 True）
+            if isinstance(value, bool) or not isinstance(value, int):
+                return None, f"{name} 必须是整数（收到 {value!r}）"
+            payload[name] = int(value)
+    # read_file 的行数收一道：工具层也会拦，但在这里拦掉能少浪费一次决策
+    if action == "read_file" and payload.get("lines") is not None:
+        payload["lines"] = max(1, min(int(payload["lines"]), tools.MAX_READ_LINES))
+    if action == "list_servers" and payload:
+        return None, "list_servers 不需要参数（args 传空对象）"
+    return payload, None
+
+
+def parse_decision(text: str) -> ParseOutcome:
+    """模型输出 → 结构化决策。任何不合规都变成 ``problem``，由调用方重试。
+
+    校验口径：**不猜**。字段缺失、类型不对、动作不在白名单里，一律算解析失败——
+    猜一个默认命令去执行比回退规则表危险得多。
+    """
+    payload = _extract_json(text)
+    if payload is None:
+        return ParseOutcome(False, problem="输出里没有可解析的 JSON 对象")
+    if not isinstance(payload, Mapping):
+        return ParseOutcome(False, problem="JSON 不是对象")
+    action = str(payload.get("action") or "").strip()
+    if action not in ALLOWED_ACTIONS:
+        return ParseOutcome(
+            False,
+            problem=f"action 取值不合法（{action or '空'}），只能取 {' / '.join(ALLOWED_ACTIONS)}",
+        )
+    args, problem = _normalize_args(action, payload.get("args"))
+    if problem is not None:
+        return ParseOutcome(False, problem=f"{action} 的参数不对：{problem}")
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        return ParseOutcome(False, problem="缺少 reason（一句话依据）")
+    return ParseOutcome(True, action=action, args=args or {}, reason=reason[:MAX_REASON_CHARS])
+
+
+# ==================================================================== 上下文构造
+
+
+@dataclass(frozen=True)
+class Context:
+    """一次决策的上下文：裁剪后的步骤摘要 + 裁剪事件。"""
+
+    steps_text: str
+    kept: int
+    dropped: tuple[int, ...]
+    trimmed: bool
+    budget_chars: int
+    total_chars: int
+
+
+def _clip_summary(text: str, max_chars: int) -> str:
+    """单步输出进上下文前的裁剪：保留头一段 + 尾一段。
+
+    工具层给的是「头 50 行 + 尾 200 行 + 总行数」，这里再收一道。留头是因为表头/命令回显
+    在开头，留尾是因为最新的报错通常在最后——两头都要，中间省掉。
+    """
+    body = text or ""
+    if len(body) <= max_chars:
+        return body
+    lines = body.splitlines()
+    half = max_chars // 2
+    head: list[str] = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > half:
+            break
+        head.append(line)
+        used += len(line) + 1
+    tail: list[str] = []
+    used = 0
+    for line in reversed(lines[len(head) :]):
+        if used + len(line) + 1 > half:
+            break
+        tail.append(line)
+        used += len(line) + 1
+    omitted = len(lines) - len(head) - len(tail)
+    return (
+        "\n".join(head)
+        + f"\n…（本步输出过长，中间省略 {omitted} 行，完整输出见任务时间线）\n"
+        + "\n".join(reversed(tail))
+    )
+
+
+def _observation_block(seq: int, obs: Mapping[str, Any], step_summary_chars: int) -> str:
+    """一条已完成的步骤 → 上下文里的一段（命令 + 截断输出 + 结果标记）。"""
+    tool = str(obs.get("tool") or "工具")
+    command = str(obs.get("command") or "").strip()
+    header = f"{seq}. [{tool}]"
+    if command:
+        header += f" `{command}`"
+    bits: list[str] = []
+    exit_code = obs.get("exit_code")
+    if exit_code is not None:
+        bits.append(f"退出码 {exit_code}")
+    if obs.get("requires_approval"):
+        bits.append(f"命中危险规则，已转审批（{obs.get('risk') or '危险操作'}）")
+    if obs.get("decision"):
+        bits.append(f"审批结果 {obs.get('decision')}")
+    if obs.get("note"):
+        bits.append(str(obs["note"]).strip())
+    line = header + (" → " + "；".join(bits) if bits else "")
+    summary = _clip_summary(str(obs.get("summary") or ""), step_summary_chars).rstrip()
+    if summary:
+        line += "\n" + summary
+    return line
+
+
+def build_context(
+    description: str,
+    observations: Sequence[Mapping[str, Any]],
+    budget_chars: int,
+    step_summary_chars: int = DEFAULT_STEP_SUMMARY_CHARS,
+) -> Context:
+    """现象 + 已完成步骤摘要 → 上下文文本。
+
+    **不重喂全量历史**：每条步骤只带命令与截断输出（工具层的完整输出只在时间线里）。
+    超预算时**从最早的步骤开始丢**（最近的步骤最有信息量，先保住它们），并记下被丢的序号——
+    裁剪事件要能查（进 ``llm_call`` 步骤），不能静默丢掉。
+    """
+    steps = list(observations or [])
+    blocks = [_observation_block(index, obs, step_summary_chars) for index, obs in enumerate(steps, start=1)]
+    budget = max(200, int(budget_chars))
+
+    kept_indexes: list[int] = []
+    total = 0
+    for index in range(len(blocks) - 1, -1, -1):  # 从最近的一步往回装
+        block = blocks[index]
+        if kept_indexes and total + len(block) > budget:
+            break  # 装不下就停：这一步更老的都属于「最早步骤」，一起丢
+        kept_indexes.append(index)
+        total += len(block)
+    kept_indexes.reverse()
+    kept_set = set(kept_indexes)
+    dropped = tuple(index + 1 for index in range(len(blocks)) if index not in kept_set)
+
+    return Context(
+        steps_text="\n".join(blocks[i] for i in kept_indexes),
+        kept=len(kept_indexes),
+        dropped=dropped,
+        trimmed=bool(dropped),
+        budget_chars=budget,
+        total_chars=total,
+    )
+
+
+def status_text(
+    *,
+    step_count: int,
+    max_steps: int,
+    server_id: int | None,
+    observations: Sequence[Mapping[str, Any]],
+) -> str:
+    """「当前状态」段：剩多少预算、机器在哪台、有没有挂着审批。"""
+    remaining = max(int(max_steps) - int(step_count), 0)
+    lines = [
+        f"- 已决策 {step_count} 步，剩余预算 {remaining} 步；超过 {max_steps} 步会强制收尾（标注「{UNCONVERGED_MARKER}」）"
+    ]
+    if server_id is None:
+        lines.append(
+            "- 任务没有绑定起始机器：先用 list_servers 看清有哪些机器、哪些配置了凭证，"
+            "再用 server_id 点名执行"
+        )
+    else:
+        lines.append(f"- 任务绑定的起始机器：id={server_id}（不写 server_id 就跑这台）")
+    approvals = [obs for obs in observations if obs.get("requires_approval")]
+    if approvals:
+        last = approvals[-1]
+        lines.append(
+            f"- 最近一步「{last.get('command')}」命中危险规则，已转审批；"
+            "客户未批准前不要重复提议同一条命令"
+        )
+    lines.append("- 只读检查用 run_readonly / read_file，查知识库用 kb_search，危险操作只能 propose_fix，够了就 finish")
+    return "\n".join(lines)
+
+
+# ==================================================================== 模型调用
+
+
+def default_max_steps() -> int:
+    """循环上限：``OPS_AGENT_MAX_STEPS``，默认 :data:`DEFAULT_MAX_STEPS`。"""
+    raw = (os.environ.get(MAX_STEPS_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_MAX_STEPS
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{MAX_STEPS_ENV} 必须是整数（收到 {raw!r}）") from None
+    if not 1 <= value <= MAX_STEPS_HARD_CAP:
+        raise ValueError(f"{MAX_STEPS_ENV} 必须在 1~{MAX_STEPS_HARD_CAP} 之间（收到 {value}）")
+    return value
+
+
+def run_sync(coro, *, join_timeout: float = LLM_JOIN_TIMEOUT_SECONDS):
+    """把异步模型调用收拢成同步返回值。
+
+    图节点是同步的（排查在后台线程里跑），但适配器只有 async 接口：
+    - 没有事件循环 → ``asyncio.run``；
+    - 已经在事件循环里（比如接口层直接调）→ 另起一个线程跑，别把整个进程卡住。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: list[Any] = []
+
+    def _run() -> None:
+        try:
+            box.append(asyncio.run(coro))
+        except BaseException as exc:  # noqa: BLE001 —— 异常也要带回主线程
+            box.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True, name="llm-planner-call")
+    thread.start()
+    thread.join(join_timeout)
+    if thread.is_alive():
+        raise LlmCallError(f"模型调用超时（>{join_timeout:.0f}s），本次决策失败")
+    if not box:
+        raise LlmCallError("模型调用线程没有返回结果")
+    result = box[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def load_active_config(ctx: tools.EngineContext):
+    """取当前启用的模型配置（t_65f20486 的模型池）；没有启用任何模型时返回 ``None``。"""
+    con = ctx.open()
+    try:
+        # ctx.open() 的返回注解写成 sqlite3.Connection（历史遗留），实际就是仓储连接
+        return model_config.active_config(cast("Any", con))
+    finally:
+        con.close()
+
+
+def default_model_call(ctx: tools.EngineContext) -> ModelCall:
+    """默认模型调用：读启用的模型配置 → :func:`make_adapter` → ``complete()``。
+
+    协议无关：配置里写 ``anthropic`` 就走 Anthropic Messages，写 ``openai`` 就走
+    Chat Completions，planner 这层只认收拢后的 :class:`Completion`。
+    明文密钥只在 ``complete()`` 期间存在，返回前就没了。
+    """
+
+    def call(system: str, messages: list[dict[str, Any]]) -> ModelReply:
+        config = load_active_config(ctx)
+        if config is None:
+            raise LlmCallError("没有启用任何模型配置（/opsapi/models 里启用一条后才能用 LLM 自主排查）")
+        adapter = make_adapter(config)
+        completion: Completion = run_sync(
+            adapter.complete(
+                messages,
+                system=system,
+                max_tokens=PLANNER_MAX_TOKENS,
+                temperature=PLANNER_TEMPERATURE,
+                timeouts=PLANNER_TIMEOUTS,
+                retries=1,
+            )
+        )
+        if completion.error:
+            raise LlmCallError(f"模型返回错误（{completion.error_kind}）：{completion.error}")
+        return ModelReply(
+            text=completion.text,
+            usage=completion.usage,
+            model=config.model,
+            protocol=config.protocol,
+        )
+
+    return call
+
+
+def safe_error(exc: BaseException) -> str:
+    """异常 → 可落时间线的文案：只留类型名与消息，不带栈。
+
+    适配器报的错误文案已经脱敏过；这里再保险一下，不带 traceback（栈帧里可能带着请求对象）。
+    """
+    message = str(exc) or type(exc).__name__
+    return f"{type(exc).__name__}: {message}"[:500]
+
+
+def _usage_text(usage: Usage) -> str:
+    """token 用量的落库文案：网关不给就不猜（写「未上报」）。"""
+    inp = "未上报" if usage.input_tokens is None else f"{usage.input_tokens} tokens"
+    out = "未上报" if usage.output_tokens is None else f"{usage.output_tokens} tokens"
+    return f"input={inp} / output={out}"
+
+
+class StepwisePlanner(planner_rules.Planner):
+    """逐步 planner 的接口标记：图按这个类型判断走 ``decide`` 节点（而不是 ``build``）。
+
+    规则表 planner 一次性给出计划，逐步 planner 每步决策一次——图的结构差别只有这一个，
+    用类型判断而不是给 planner 加开关，两条路径才互不干扰。
+    """
+
+    @property
+    def mode(self) -> str:
+        return "llm"
+
+    def decide(
+        self,
+        description: str,
+        observations: Sequence[Mapping[str, Any]],
+        step_count: int,
+    ) -> Decision:
+        """问一次模型：下一步做什么。"""
+        raise NotImplementedError
+
+
+class LlmPlanner(StepwisePlanner):
+    """LLM planner：每步让模型决定下一步（看板卡 t_d07dedc8）。
+
+    注入点（测试用）：
+    - ``model_call``：假模型，返回录制好的 :class:`ModelReply`，不用起网关；
+    - ``rules``：回退用的规则 planner（默认 :class:`planner_rules.RulesPlanner`）；
+    - ``max_steps`` / ``context_budget_chars`` / ``step_summary_chars`` / ``max_retries``。
+    """
+
+    def __init__(
+        self,
+        ctx: tools.EngineContext,
+        *,
+        rules: planner_rules.Planner | None = None,
+        model_call: ModelCall | None = None,
+        max_steps: int | None = None,
+        context_budget_chars: int = DEFAULT_CONTEXT_BUDGET_CHARS,
+        step_summary_chars: int = DEFAULT_STEP_SUMMARY_CHARS,
+        max_retries: int = MAX_PARSE_RETRIES,
+    ) -> None:
+        if ctx is None:
+            raise ValueError("LlmPlanner 需要 EngineContext（工具上下文）")
+        self.ctx = ctx
+        self.rules = rules or planner_rules.RulesPlanner()
+        self.model_call = model_call or default_model_call(ctx)
+        self.max_steps = default_max_steps() if max_steps is None else int(max_steps)
+        if not 1 <= self.max_steps <= MAX_STEPS_HARD_CAP:
+            raise ValueError(f"max_steps 必须在 1~{MAX_STEPS_HARD_CAP} 之间（收到 {self.max_steps}）")
+        self.context_budget_chars = max(200, int(context_budget_chars))
+        self.step_summary_chars = max(100, int(step_summary_chars))
+        self.max_retries = max(0, int(max_retries))
+
+    @property
+    def total_attempts(self) -> int:
+        """一次决策最多调几次模型：首次 + 重试。"""
+        return self.max_retries + 1
+
+    # --------------------------------------------------------------- planner 接口
+    def build(self, description: str) -> planner_rules.EnginePlan:
+        """LLM planner 是逐步决策的，没有「一次性计划」——调到这里说明图接错了。"""
+        raise NotImplementedError("LLM planner 走 decide()，不走 build()；规则表 planner 才有一次性计划")
+
+    def boot(self) -> dict[str, Any]:
+        """起始状态 + 计划步骤文案（图状态里 ``plan`` 节点的返回）。"""
+        text = boot_text(max_steps=self.max_steps)
+        return {
+            "plan_text": text,
+            "checks": [],
+            "queries": [],
+            "proposal": None,
+            "check_index": 0,
+            "query_index": 0,
+            "observations": [],
+            "actions": [],
+            "llm_mode": True,
+            "llm_fallback": False,
+            "llm_step_count": 0,
+            "llm_max_steps": self.max_steps,
+            "llm_calls": 0,
+            "llm_model": None,
+            "finish_note": None,
+            "finish_report": None,
+        }
+
+    # --------------------------------------------------------------- 逐步决策
+    def decide(
+        self,
+        description: str,
+        observations: Sequence[Mapping[str, Any]],
+        step_count: int,
+    ) -> Decision:
+        """问一次模型：下一步做什么。超限则强制收尾，失败则回退规则表。"""
+        steps = list(observations or [])
+        if int(step_count) >= self.max_steps:
+            return self._force_finish(step_count)
+
+        context = build_context(description, steps, self.context_budget_chars, self.step_summary_chars)
+        status = status_text(
+            step_count=step_count,
+            max_steps=self.max_steps,
+            server_id=self.ctx.server_id,
+            observations=steps,
+        )
+        system = prompts.build_system_prompt()
+        _, messages = prompts.render_messages(system, description, context.steps_text, status)
+
+        last_problem: str | None = None
+        for attempt in range(1, self.total_attempts + 1):
+            started = time.monotonic()
+            try:
+                reply = self.model_call(system, messages)
+            except GraphInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 配置缺失 / 网关错误 / 超时都要回退
+                duration_ms = int((time.monotonic() - started) * 1000)
+                reason = safe_error(exc)
+                self._record_call(
+                    model=None,
+                    protocol=None,
+                    attempt=attempt,
+                    duration_ms=duration_ms,
+                    usage=Usage(),
+                    problem=f"模型调用失败：{reason}",
+                    dropped=context.dropped,
+                )
+                return self._fallback(description, f"模型调用失败（{reason}）", attempts=attempt)
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            parsed = parse_decision(reply.text)
+            if parsed.ok:
+                decision = self._to_decision(parsed, reply, attempt, duration_ms, context)
+                self._record_call(
+                    model=reply.model,
+                    protocol=reply.protocol,
+                    attempt=attempt,
+                    duration_ms=duration_ms,
+                    usage=reply.usage,
+                    action=decision.action,
+                    reason=decision.reason,
+                    note=decision.note,
+                    dropped=context.dropped,
+                )
+                return decision
+
+            last_problem = parsed.problem
+            self._record_call(
+                model=reply.model,
+                protocol=reply.protocol,
+                attempt=attempt,
+                duration_ms=duration_ms,
+                usage=reply.usage,
+                problem=parsed.problem,
+                dropped=context.dropped,
+            )
+            messages = [
+                *messages,
+                {"role": "assistant", "content": reply.text},
+                {"role": "user", "content": prompts.repair_user_prompt(parsed.problem or "输出不合法")},
+            ]
+
+        return self._fallback(
+            description,
+            f"模型连续 {self.total_attempts} 次输出无法解析（最后一次：{last_problem}）",
+            attempts=self.total_attempts,
+        )
+
+    # --------------------------------------------------------------- 内部
+    def _to_decision(
+        self,
+        parsed: ParseOutcome,
+        reply: ModelReply,
+        attempt: int,
+        duration_ms: int,
+        context: Context,
+    ) -> Decision:
+        """解析结果 → 决策，并把危险/安全的动作边界重新校准一遍。
+
+        - 危险命令想走 ``run_readonly`` → 改写成 ``propose_fix``（未批准不执行）；
+        - 不危险却想走 ``propose_fix`` → 改回 ``run_readonly``（省一次审批、也堵死
+          「把危险命令改名成 propose_fix」的反向口子）。
+        """
+        action = str(parsed.action or "")
+        args = dict(parsed.args or {})
+        note: str | None = None
+        command = str(args.get("command") or "").strip()
+
+        if command and action == "run_readonly":
+            dangerous, risk = diagnose.classify_command(command)
+            if dangerous:
+                note = f"模型想用 run_readonly 执行危险命令（{risk}），已强制改走 propose_fix：未获客户批准不会执行"
+                action = "propose_fix"
+                args.setdefault("risk", risk or "该命令属于危险操作")
+        elif command and action == "propose_fix":
+            dangerous, _ = diagnose.classify_command(command)
+            if not dangerous:
+                note = "该命令不命中危险规则，不需要审批；已改走 run_readonly 直接执行"
+                action = "run_readonly"
+
+        return Decision(
+            action=action,
+            args=args,
+            reason=parsed.reason,
+            model=reply.model,
+            protocol=reply.protocol,
+            input_tokens=reply.usage.input_tokens,
+            output_tokens=reply.usage.output_tokens,
+            duration_ms=duration_ms,
+            attempts=attempt,
+            dropped=context.dropped,
+            trimmed=context.trimmed,
+            note=note,
+        )
+
+    def _force_finish(self, step_count: int) -> Decision:
+        """循环上限：不再调用模型，直接收尾并说明「未收敛」。"""
+        reason = f"已达到循环上限 {self.max_steps} 步（{MAX_STEPS_ENV} 可调），{UNCONVERGED_MARKER}"
+        output = "\n".join(
+            [
+                f"模型决策：finish（{UNCONVERGED_MARKER}）",
+                f"已决策 {step_count} 步，达到循环上限 {self.max_steps} 步；不再调用模型，直接收尾。",
+                "报告只反映已执行的步骤；要继续查请新建任务或调大 " + MAX_STEPS_ENV + "。",
+            ]
+        )
+        self._insert_llm_step(output)
+        # attempts=0：强制收尾没有调用模型，图里的 llm_calls 账不能多记一次
+        return Decision(action="finish", args={}, reason=reason, force_finish=True, attempts=0)
+
+    def _fallback(self, description: str, reason: str, attempts: int) -> Decision:
+        """回退规则表 planner：时间线标注「planner 回退」，然后照规则表的计划走。"""
+        output = "\n".join(
+            [
+                f"{PLANNER_FALLBACK_MARKER}：{reason}",
+                "已改用规则表 planner 继续排查（与 OPS_AGENT_ENGINE=rules 同一套检查项）。",
+            ]
+        )
+        self._insert_llm_step(output)
+        try:
+            plan = self.rules.build(description)
+        except Exception:  # noqa: BLE001 —— 规则表也不可用时就空计划收尾，不能炸掉整次排查
+            plan = planner_rules.EnginePlan(
+                text=f"{PLANNER_FALLBACK_MARKER}：规则表也不可用，本次排查只做了已完成的步骤",
+                checks=(),
+                queries=(),
+                proposal=None,
+                matched=(),
+            )
+        # attempts = 回退前实际调了几次模型，图里的 llm_calls 账按这个数累加
+        return Decision(action="fallback", args={}, reason=reason, fallback_plan=plan, fallback_reason=reason, attempts=attempts)
+
+    # --------------------------------------------------------------- 时间线
+    def _insert_llm_step(self, output: str) -> dict[str, Any]:
+        """落一条 ``llm_call`` 步骤。**不记完整 prompt**（prompt 里有客户现象与工具输出）。"""
+        con = self.ctx.open()
+        try:
+            return tools.insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_LLM_CALL,
+                command=None,
+                output=output,
+            )
+        finally:
+            con.close()
+
+    def _record_call(
+        self,
+        *,
+        model: str | None,
+        protocol: str | None,
+        attempt: int,
+        duration_ms: int,
+        usage: Usage,
+        action: str | None = None,
+        reason: str | None = None,
+        problem: str | None = None,
+        note: str | None = None,
+        dropped: tuple[int, ...] = (),
+    ) -> dict[str, Any]:
+        """每次模型调用落一条 ``llm_call``：模型 / 协议 / 耗时 / token 用量 / 决策。"""
+        head = "模型决策（model={}）".format(model or "未知")
+        if protocol:
+            head += f"，protocol={protocol}"
+        lines = [head, f"第 {attempt}/{self.total_attempts} 次调用"]
+        if problem:
+            lines.append(f"结果：{problem}")
+        else:
+            lines.append(f"决策：{action}")
+            if reason:
+                lines.append(f"依据：{reason}")
+        lines.append(f"用量：{_usage_text(usage)}；耗时 {duration_ms}ms")
+        if dropped:
+            indexes = "、".join(str(index) for index in dropped)
+            lines.append(
+                f"{CONTEXT_TRIM_MARKER}：摘要超出预算，已丢弃最早的 {len(dropped)} 步（第 {indexes} 步）"
+            )
+        if note:
+            lines.append(f"说明：{note}")
+        return self._insert_llm_step("\n".join(lines))
+
+
+def boot_text(*, max_steps: int) -> str:
+    """LLM 模式的计划步骤文案（时间线第一条）。"""
+    return "\n".join(
+        [
+            "排查计划（LLM 自主排查）：模型自己决定下一步查什么",
+            f"- 循环上限 {max_steps} 步（{MAX_STEPS_ENV} 可调）；超限强制收尾并标注「{UNCONVERGED_MARKER}」",
+            f"- 每次模型调用落一条 llm_call 步骤（模型 / 耗时 / token 用量 / 决策），不记完整 prompt",
+            "- 危险操作只能走 propose_fix，未获客户批准不执行",
+            f"- 模型输出解析失败重试 {MAX_PARSE_RETRIES} 次，仍失败回退规则表（时间线标注「{PLANNER_FALLBACK_MARKER}」）",
+        ]
+    )
