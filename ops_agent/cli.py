@@ -44,6 +44,38 @@ from .config import (
 )
 
 
+def _db_target(db: str | None) -> str | None:
+    """CLI 选库目标：``--db`` 给了就强制 SQLite 文件路径，没给则返回 None。
+
+    ``--db`` 永远是 SQLite 文件路径（诊断脚本 / 单机版口径不变）；``None`` 交仓储层
+    :func:`ops_agent.store.get_store` 按 ``OPS_AGENT_DB_URL`` 选后端——未设时回落
+    ``OPS_AGENT_DB`` 再回落默认 SQLite 路径，与历史行为逐字一致。
+
+    卡 t_93565906：CLI 子命令原先一律 ``db_path(db)``，永远拿到一个 SQLite 路径，
+    ``OPS_AGENT_DB_URL=postgresql://...`` 时容器里 ``create-user`` 会写进 SQLite 文件、
+    应用却连 Postgres → 第一个管理员建不出来。把「没给 --db」的口径从「默认 SQLite 路径」
+    改成「交仓储层解析」，Postgres 部署才能建号。
+    """
+    return str(db_path(db)) if db else None
+
+
+def _selected_backend(db: str | None) -> str:
+    """当前 CLI 选中的后端名（``sqlite`` / ``postgres``），给分支用。
+
+    ``--db`` 给了永远是 SQLite（一个本地文件路径只可能是 SQLite）；否则解析
+    ``OPS_AGENT_DB_URL``，未设时是 SQLite。解析失败按 SQLite 处理——真正的启动路径
+    在 :func:`ops_agent.store.get_store` 里会直接报错，这里只给 CLI 选分支用，不抛。
+    """
+    if db:
+        return "sqlite"
+    from .store import ConfigurationError, parse_db_url, resolve_db_url
+
+    try:
+        return parse_db_url(resolve_db_url()).name
+    except ConfigurationError:
+        return "sqlite"
+
+
 def build_parser() -> argparse.ArgumentParser:
     host, port = default_host(), default_port()
     parser = argparse.ArgumentParser(
@@ -297,7 +329,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def init_db_command(db: str | None = None) -> int:
-    """`ops-agent init-db`：幂等建库，打印落库位置、表清单与 journal_mode。"""
+    """`ops-agent init-db`：幂等建库，打印落库位置、表清单与 journal_mode。
+
+    ``--db`` 或未设 ``OPS_AGENT_DB_URL`` 时落 SQLite（与历史一致）；``OPS_AGENT_DB_URL``
+    指向 Postgres 时建到 Postgres——表清单从 ``pg_tables`` 取，``journal_mode`` 不适用
+    （Postgres 的 WAL 由服务端管理，不是 SQLite 的 PRAGMA）。
+    """
+    if _selected_backend(db) == "postgres":
+        return _init_db_postgres(db)
+
     from .db import connect_readonly, init_db
 
     target = db_path(db)
@@ -323,6 +363,33 @@ def init_db_command(db: str | None = None) -> int:
     print(f"[ops-agent] 数据库：{path}（{state}）")
     print(f"[ops-agent] 表（{len(tables)}）：{' '.join(tables)}")
     print(f"[ops-agent] journal_mode={mode}")
+    return 0
+
+
+def _init_db_postgres(db: str | None) -> int:
+    """Postgres 版 ``init-db``：跑 ``schema_pg.sql``（建表 / pgvector / RLS / 触发器），列 public 表。
+
+    建表走仓储层安装者连接（``OPS_AGENT_DB_ADMIN_URL``，需要 superuser 权限建
+    ``CREATE EXTENSION vector`` / ``CREATE ROLE`` / ``GRANT``）；列表面走应用只读连接——
+    ``pg_tables`` 是系统目录视图，不受 RLS 约束，不设租户上下文也看得到。
+    """
+    from .store import get_store
+
+    store = get_store(path=_db_target(db))  # path=None → 按 OPS_AGENT_DB_URL 解析
+    store.init_db()
+    con = store.connect_readonly()
+    try:
+        rows = con.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+        ).fetchall()
+    finally:
+        con.close()
+    # pgvector 的 HNSW 索引不产生影子表（与 SQLite 侧 vec0 的 kb_chunks_* 影子表不同），
+    # 这里只过滤掉理论上的 kb_chunks_* 名，保持与 SQLite 分支同一口径。
+    tables = [str(row[0]) for row in rows if not str(row[0]).startswith("kb_chunks_")]
+    print("[ops-agent] 数据库：Postgres（OPS_AGENT_DB_URL）")
+    print(f"[ops-agent] 表（{len(tables)}）：{' '.join(tables)}")
+    print("[ops-agent] journal_mode=N/A（Postgres；WAL 由服务端管理）")
     return 0
 
 
@@ -376,6 +443,11 @@ def create_user_command(
         print("[ops-agent] 密码为空，未建号", file=sys.stderr)
         return 2
 
+    if _selected_backend(db) == "postgres":
+        return _create_user_postgres(
+            username=username, tenant_id=tenant_id, role=role, password=password, db=db
+        )
+
     target = init_db(db_path(db))  # 幂等：库不存在时先建 7 张表
     con = sqlite3.connect(target)
     con.execute("PRAGMA foreign_keys=ON")
@@ -419,6 +491,67 @@ def create_user_command(
     return 0
 
 
+def _create_user_postgres(
+    *, username: str, tenant_id: int | None, role: str, password: str, db: str | None
+) -> int:
+    """Postgres 版建号：走仓储层 admin 连接（跨租户角色，RLS ``admin_all_tenants`` 放行）。
+
+    建号是平台级引导动作，要能往任意 ``tenant_id`` 写、还要能 ``count`` 全库 admin——
+    app 角色（``ops_agent``）的 RLS 只放行本租户，这里走 admin 角色
+    （``ops_agent_admin``，``admin_all_tenants`` 策略 ``USING (true) WITH CHECK (true)``）。
+
+    自增 id 靠 ``INSERT ... RETURNING id``（Postgres 没有 SQLite 的 ``lastrowid``，
+    仓储层 ``PostgresCursor`` 把 RETURNING 行缓存下来给 ``cur.lastrowid``）。
+    """
+    from .auth import ROLE_ADMIN, count_admin_users, hash_password
+    from .store import ConstraintViolation, get_store
+
+    store = get_store(path=_db_target(db))  # path=None → 按 OPS_AGENT_DB_URL 解析
+    store.init_db()  # 幂等：表不存在时先建（与 SQLite 侧「init-db 后再写」同一口径）
+    # connect_admin 只在 PostgresStore 上有（SQLite 没 RLS，connect_writable 即跨租户）；
+    # 进到这条分支说明 _selected_backend 已判定 postgres，运行期一定是 PostgresStore。
+    con = store.connect_admin()  # pyright: ignore[reportAttributeAccessIssue]
+    admins_after: int | None = None
+    user_id = 0
+    try:
+        try:
+            cur = con.execute(
+                "INSERT INTO users (username, password_hash, tenant_id, created_at, role) "
+                "VALUES (?, ?, ?, ?, ?) RETURNING id",
+                (username, hash_password(password), tenant_id, _now_iso(), role),
+            )
+            user_id = int(cur.lastrowid or 0)
+            con.commit()
+        except ConstraintViolation as exc:
+            # 文案与 SQLite 侧逐字对齐（_sqlite_style_message 把 PG 的 23xxx 翻成 sqlite 文案），
+            # 所以「登录名已存在 / tenant_id 不存在」的 hint 判定两条后端共用。
+            con.rollback()
+            detail = str(exc)
+            hint = "（登录名已存在）" if "users.username" in detail else ""
+            if "FOREIGN KEY" in detail:
+                hint = f"（tenant_id={tenant_id} 在 tenants 表里不存在，先建租户）"
+            print(f"[ops-agent] 建号失败：{detail}{hint}", file=sys.stderr)
+            return 2
+        if role != ROLE_ADMIN:
+            admins_after = count_admin_users(con)
+    finally:
+        con.close()
+
+    print(f"[ops-agent] 已建号：username={username} id={user_id} tenant_id={tenant_id} role={role}")
+    if role == ROLE_ADMIN:
+        print("[ops-agent] 注意：这是管理员账号，能增/改/删 用户/租户/服务器/凭证")
+    elif admins_after == 0:
+        print(
+            "[ops-agent] 警告：库里还没有 admin 账号，这个 member 账号没有管理权限"
+            "（不能增/改/删 用户/租户/服务器/凭证）。\n"
+            "            第一个账号请用 --role admin 建：ops-agent create-user --role admin --username NAME",
+            file=sys.stderr,
+        )
+    print("[ops-agent] 数据库：Postgres（OPS_AGENT_DB_URL）")
+    print("[ops-agent] 密码只以 PBKDF2-HMAC-SHA256 哈希落 users.password_hash，明文不落盘")
+    return 0
+
+
 def collect_command(db: str | None = None, timeout: float = 6.0, tenant_id: int | None = None) -> int:
     """`ops-agent collect`：采集一次指标并刷新快照（总览页的数据源）。
 
@@ -431,9 +564,9 @@ def collect_command(db: str | None = None, timeout: float = 6.0, tenant_id: int 
     from . import metrics
     from .db import connect_readonly
 
-    target = db_path(db)
+    target = db_path(db)  # 仅用于「库不存在」提示文案；连接走 _db_target（尊重 OPS_AGENT_DB_URL）
     try:
-        con = connect_readonly(target)
+        con = connect_readonly(_db_target(db))
     except FileNotFoundError:
         print(f"[ops-agent] 数据库不存在：{target}（先执行 ops-agent init-db）", file=sys.stderr)
         return 2
@@ -542,8 +675,8 @@ def credential_set_command(
 
     try:
         secret = credentials.build_secret(kind, private_key=private_key, password=password or None)
-        target = db_path(db)
-        con = connect_writable(target)
+        target = db_path(db)  # 仅用于提示文案；连接走 _db_target（尊重 OPS_AGENT_DB_URL）
+        con = connect_writable(_db_target(db))
         try:
             meta = credentials.put_credential(
                 con, tenant_id=tenant_id, server_id=server_id, secret=secret, identity=identity
@@ -551,7 +684,7 @@ def credential_set_command(
         finally:
             con.close()
     except FileNotFoundError:
-        print(f"[ops-agent] 数据库不存在：{db_path(db)}（先执行 ops-agent init-db）", file=sys.stderr)
+        print(f"[ops-agent] 数据库不存在：{target}（先执行 ops-agent init-db）", file=sys.stderr)
         return 2
     except (credentials.CredentialNotFound, credentials.CredentialFormatError, crypto.IdentityMissing,
             crypto.CryptoUnavailable) as exc:
@@ -582,8 +715,9 @@ def credential_test_command(
     from . import credentials, crypto, ssh
     from .db import connect_writable
 
+    target_path = db_path(db)  # 仅用于提示文案；连接走 _db_target（尊重 OPS_AGENT_DB_URL）
     try:
-        con = connect_writable(db_path(db))
+        con = connect_writable(_db_target(db))
         try:
             target = credentials.ssh_target(
                 con, tenant_id=tenant_id, server_id=server_id, identity=identity
@@ -591,7 +725,7 @@ def credential_test_command(
         finally:
             con.close()
     except FileNotFoundError:
-        print(f"[ops-agent] 数据库不存在：{db_path(db)}（先执行 ops-agent init-db）", file=sys.stderr)
+        print(f"[ops-agent] 数据库不存在：{target_path}（先执行 ops-agent init-db）", file=sys.stderr)
         return 2
     except (credentials.CredentialNotFound, credentials.CredentialAuthError,
             credentials.CredentialFormatError, crypto.DecryptFailed, crypto.IdentityMissing,
@@ -659,6 +793,8 @@ def kb_ingest_command(
     if overlap is not None:
         kwargs["overlap_chars"] = overlap
 
+    # kb 模块仍走 sqlite-vec（ops_agent.vector 直连 sqlite3，不经仓储层 URL 解析），
+    # 所以 kb-* 三条子命令保持 SQLite 文件口径；pgvector 后端的知识库入库/检索是另一张卡的活。
     target = db_path(db)
     try:
         report = kb.ingest(paths, db=target, root=root, **kwargs)
