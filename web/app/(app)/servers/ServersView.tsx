@@ -728,56 +728,64 @@ export function ServersView() {
         port: Number(form.port || 22),
         ssh_user: form.ssh_user.trim(),
       };
+      let serverId: number;
 
       if (modal?.mode === "edit") {
         const id = modal.server.id;
-        await apiFetch<{ server: ServerRow }>(`/servers/${id}`, {
+        const saved = await apiFetch<{ server: ServerRow }>(`/servers/${id}`, {
           method: "PATCH",
           body: JSON.stringify(payload),
         });
+        serverId = saved.server.id;
       } else {
         // 单机版新增必须选客户：客户 id 从下拉来（不是手填），跟着请求体一起送。
         // 服务器版不带这个字段——机器挂会话租户，后端不接受前端传 tenant_id。
         if (isCustomerScope && form.tenant_id !== "") {
           payload.tenant_id = Number(form.tenant_id);
         }
-        await apiFetch<{ server: ServerRow }>("/servers", {
+        // 直接取响应里的 server.id：按 name 回查列表在重名时会拿错机器，也没必要多一次 GET
+        const created = await apiFetch<{ server: ServerRow }>("/servers", {
           method: "POST",
           body: JSON.stringify(payload),
         });
+        serverId = created.server.id;
       }
 
       // 凭证：新增或已有服务器都通过同一个 POST /credentials 提交（后端轮换口径一致）。
-      // 需要拿到 server_id，编辑模式直接用，新增模式重新拉一次列表。
-      let serverId: number | null = modal?.mode === "edit" ? modal.server.id : null;
-      if (serverId === null) {
-        const fresh = await apiFetch<ServerListResponse>("/servers");
-        const created = fresh.servers.find((row) => row.name === form.name.trim());
-        serverId = created?.id ?? null;
+      // 服务器本体已保存，凭证失败**不能静默吞掉**——用户会以为凭证存好了，
+      // 真要连机器时才发现没有（GUI 验收发现的 P1）。失败走 warning，指明机器已建、凭证没存上。
+      const credPayload: Record<string, unknown> = { server_id: serverId, kind: form.kind };
+      if (form.kind === "ssh_key") {
+        if (form.private_key.trim()) credPayload.private_key = form.private_key.trim();
+        if (form.passphrase.trim()) credPayload.passphrase = form.passphrase.trim();
+      } else if (form.password.trim()) {
+        credPayload.password = form.password;
       }
 
-      if (serverId !== null) {
-        const credPayload: Record<string, unknown> = { server_id: serverId, kind: form.kind };
-        if (form.kind === "ssh_key") {
-          if (form.private_key.trim()) credPayload.private_key = form.private_key.trim();
-          if (form.passphrase.trim()) credPayload.passphrase = form.passphrase.trim();
-        } else if (form.password.trim()) {
-          credPayload.password = form.password;
-        }
-        if (Object.keys(credPayload).length > 2) {
+      let credentialError: string | null = null;
+      if (Object.keys(credPayload).length > 2) {
+        try {
           await apiFetch("/credentials", {
             method: "POST",
             body: JSON.stringify(credPayload),
-          }).catch(() => undefined);
+          });
+        } catch (err) {
+          credentialError = err instanceof Error ? err.message : "凭证保存失败";
         }
       }
 
       setModal(null);
-      toast.success(
-        modal?.mode === "edit"
-          ? `已保存服务器「${form.name.trim()}」`
-          : `已登记服务器「${form.name.trim()}」`,
-      );
+      if (credentialError !== null) {
+        toast.warning(
+          `服务器「${form.name.trim()}」已保存，但凭证没有存上：${credentialError}。点「编辑」重新录入`,
+        );
+      } else {
+        toast.success(
+          modal?.mode === "edit"
+            ? `已保存服务器「${form.name.trim()}」`
+            : `已登记服务器「${form.name.trim()}」`,
+        );
+      }
       await load();
     } finally {
       setBusy(false);
