@@ -645,8 +645,9 @@ export function SettingsView() {
           <div>
             <strong>当前未启用任何模型，智能排查会降级为规则模式</strong>
             <p className="alert-detail">
-              在列表里点「启用」选定一套模型，排查引擎才会调它出 LLM 报告；
-              没有启用时排查仍能跑，只是按规则表给结论。
+              排查引擎默认走规则模式（<code>OPS_AGENT_ENGINE=rules</code>）；要真正调用模型出
+              LLM 报告，需设 <code>OPS_AGENT_ENGINE=llm</code> 并在这里「启用」一套模型，
+              两者缺一不可。
             </p>
           </div>
         </div>
@@ -656,7 +657,7 @@ export function SettingsView() {
         <div className="panel-head">
           <div>
             <h3>模型池</h3>
-            <p>名称 / 协议 / 模型名 / base_url / 密钥指纹 / 更新时间 / 状态；启用一条，排查就用它。</p>
+            <p>名称 / 协议 / 模型名 / base_url / 密钥指纹 / 更新时间 / 状态；启用一条，llm 模式（OPS_AGENT_ENGINE=llm）的排查就用它。</p>
           </div>
           <span className="mini-tag">{loading ? "加载中" : `${items.length} 套`}</span>
         </div>
