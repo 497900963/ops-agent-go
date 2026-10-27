@@ -30,6 +30,13 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# 服务器版（Postgres + pgvector，Docker 交付）专用：连接池驱动只在这条后端用。
+# 刻意不放进 dependencies——单机版（SQLite 单文件，pip install 即跑）不该多装这两个包，
+# tests/test_packaging.py 守着这条交付形态。装法：uv pip install ops-agent[server]
+server = [
+    "psycopg[binary]>=3.3",
+    "psycopg-pool>=3.2",
+]
 
 [project.scripts]
 ops-agent = "ops_agent.cli:main"

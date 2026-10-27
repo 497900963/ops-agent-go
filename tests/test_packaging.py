@@ -22,6 +22,11 @@ README = ROOT / "README.md"
 FORBIDDEN_DEPS = ("postgres", "psycopg", "pgvector", "redis", "asyncpg", "sqlalchemy")
 FORBIDDEN_MODULES = ("psycopg", "psycopg2", "pgvector", "redis", "asyncpg", "sqlalchemy")
 
+#: Postgres 后端模块（服务器版交付）是唯一允许 import 外部服务客户端的地方：
+#: 两条后端的代码都在同一个包里，靠 `uv pip install ops-agent[server]` 选依赖，
+#: 所以扫描时只放行它一个。再加一个就要同步更新这里 + pyproject 的 server extra。
+ALLOWED_EXTERNAL_IMPORTS = ("ops_agent/store/postgres.py",)
+
 
 def _project() -> dict:
     return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -38,14 +43,33 @@ def test_runtime_dependencies_are_sqlite_only():
 
 
 def test_no_postgres_or_redis_imports_in_package():
-    """代码里也不许 import 外部服务客户端（demo_data 里的 postgres 字样是演示文本，不算）。"""
+    """代码里也不许 import 外部服务客户端。
+
+    两处例外都写在明处：Postgres 后端模块（:data:`ALLOWED_EXTERNAL_IMPORTS`，服务器版
+    交付，依赖走 `[server]` extra）；demo_data 里的 postgres 字样是演示文本，不算 import。
+    """
     offenders: list[str] = []
     for py in (ROOT / "ops_agent").rglob("*.py"):
+        rel = str(py.relative_to(ROOT))
+        if rel in ALLOWED_EXTERNAL_IMPORTS:
+            continue
         text = py.read_text(encoding="utf-8")
         for mod in FORBIDDEN_MODULES:
             if f"import {mod}" in text or f"from {mod}" in text:
-                offenders.append(f"{py.relative_to(ROOT)} -> {mod}")
+                offenders.append(f"{rel} -> {mod}")
     assert offenders == [], offenders
+
+
+def test_postgres_backend_dependencies_are_an_optional_extra():
+    """Postgres 驱动必须在 optional extra 里，不能进运行期依赖。
+
+    进了 dependencies 就等于单机版（SQLite 单文件）也得装 psycopg —— 交付形态被悄悄改了，
+    而 tests/test_packaging.py 前面那条断言守不住 optional-dependencies。
+    """
+    extra = _project()["optional-dependencies"].get("server", [])
+    lowered = [d.lower() for d in extra]
+    assert any("psycopg" in d for d in lowered), extra
+    assert any("psycopg-pool" in d for d in lowered), extra
 
 
 def test_entry_point_is_ops_agent_serve():
