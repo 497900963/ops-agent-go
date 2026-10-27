@@ -147,6 +147,38 @@ def _not_found(server_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"服务器不存在：id={server_id}")
 
 
+def _find_duplicate(
+    con: store.StoreConnection,
+    *,
+    tenant_id: int,
+    host: str,
+    port: int,
+    exclude_server_id: int | None = None,
+) -> dict[str, Any] | None:
+    """同租户下 host:port 已被别的服务器占用时返回那一行（GUI 测试发现的重复登记问题）。
+
+    一台机器的同一性是「客户 + host + port」：名字只是展示标签，可改；
+    同一台机器重复纳管会让 collect/排查对同一目标跑两份记录。
+    """
+    sql = "SELECT id, name, host, port FROM servers WHERE tenant_id = ? AND host = ? AND port = ?"
+    params: list[object] = [tenant_id, host, int(port)]
+    if exclude_server_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_server_id)
+    row = con.execute(sql + " LIMIT 1", params).fetchone()
+    return dict(row) if row is not None else None
+
+
+def _duplicate_conflict(dup: dict[str, Any]) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=(
+            f"同一客户下已存在 {dup['host']}:{dup['port']} 的服务器「{dup['name']}」(id={dup['id']})；"
+            "同一台机器不要重复登记，改名字请用「编辑」"
+        ),
+    )
+
+
 def _scope(items: list[dict[str, Any]], scope: list[int] | None) -> list[dict[str, Any]]:
     """按角色授权过滤一批服务器行。
 
@@ -205,6 +237,9 @@ def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> di
                     status_code=400,
                     detail=f"租户不存在：id={owner}（请先在「客户」里建好再登记服务器）",
                 )
+        dup = _find_duplicate(con, tenant_id=owner, host=payload.host, port=payload.port)
+        if dup is not None:
+            raise _duplicate_conflict(dup)
         created = servers.create_server(
             con,
             tenant_id=owner,
@@ -246,6 +281,20 @@ def update_server(
     if any(value is None for value in changes.values()):
         raise HTTPException(status_code=400, detail="字段不能为 null：不想改就不要传这个字段")
     with _connection() as con:
+        # host/port 变更与 POST 同一条唯一性口径：不能把一台机器改成另一台的坐标
+        if "host" in changes or "port" in changes:
+            current = servers.get_server(con, tenant_id=tenant, server_id=server_id)
+            if current is None:
+                raise _not_found(server_id)
+            dup = _find_duplicate(
+                con,
+                tenant_id=tenant,
+                host=str(changes.get("host", current["host"])),
+                port=int(changes.get("port", current["port"])),
+                exclude_server_id=server_id,
+            )
+            if dup is not None:
+                raise _duplicate_conflict(dup)
         try:
             updated = servers.update_server(con, tenant_id=tenant, server_id=server_id, changes=changes)
         except servers.ServerNotFound:

@@ -177,6 +177,39 @@ def test_create_accepts_explicit_port(client, app_env):
     assert _rows(app_env["db"])[-1]["port"] == 2222
 
 
+def test_create_duplicate_host_port_in_same_tenant_is_409(client, app_env):
+    """同租户同 host:port 重复登记 → 409（GUI 验收发现：之前完全不拦截，重复纳管成对出现）。"""
+    _login(client)
+    first = _create(client, name="web-01", host="10.0.0.1", ssh_user="deploy")
+    assert first.status_code == 201, first.text
+    dup = _create(client, name="web-01-副本", host="10.0.0.1", ssh_user="deploy")
+    assert dup.status_code == 409, dup.text
+    detail = dup.json()["detail"]
+    assert "10.0.0.1:22" in detail and "web-01" in detail
+    # 拦截之后库里还是一台（预置的 100 + 第一台）
+    assert [row["id"] for row in _rows(app_env["db"])] == [100, first.json()["server"]["id"]]
+
+
+def test_create_same_host_in_different_tenant_is_allowed(client, app_env):
+    """唯一性是「客户 + host:port」：不同客户登记同一台机器的坐标不冲突（预置 10.9.9.9 在租户 2）。"""
+    _login(client)
+    resp = _create(client, name="同坐标不同客户", host="10.9.9.9", ssh_user="dba")
+    assert resp.status_code == 201, resp.text
+
+
+def test_patch_host_onto_existing_host_is_409(client, app_env):
+    """PATCH 把一台机器改成另一台的坐标也要拦下，否则唯一性从编辑口漏掉。"""
+    _login(client)
+    a = _create(client, name="a", host="10.0.0.10", ssh_user="root").json()["server"]
+    b = _create(client, name="b", host="10.0.0.11", ssh_user="root").json()["server"]
+    resp = client.patch(f"/opsapi/servers/{b['id']}", json={"host": "10.0.0.10"})
+    assert resp.status_code == 409, resp.text
+    # 只改端口/名字不碰 host，不受影响
+    ok = client.patch(f"/opsapi/servers/{b['id']}", json={"port": 2222, "name": "b2"})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["server"]["host"] == "10.0.0.11"
+
+
 def test_create_rejects_tenant_id_in_body(client, app_env):
     """请求体里塞 tenant_id 直接 422：租户只从会话取，杜绝越权登记。"""
     _login(client)
