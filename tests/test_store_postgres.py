@@ -330,6 +330,28 @@ def _shared_vector_dataset() -> list[tuple[str, list[float], int, str]]:
     ]
 
 
+def _shared_pool_dataset() -> list[tuple[str, list[float], int, str]]:
+    """全共享池（一律 ``tenant_id = 0``）数据集：知识库生产形态。
+
+    生产里 ``kb_chunks`` 是共享池（卡 t_2c93395a：入库一律写 0），所以「全库召回」
+    就是「tenant_id = 0 的全部行」。跨后端对齐用这份：SQLite 侧 ``kb.search`` 忽略
+    ``tenant_id`` 全库召回、Postgres 侧 ``search_chunks(tenant_id=0)`` 经 RLS 过滤到
+    tenant 0——两边看到的都是这 14 行，top-k 才能逐条对上。混了别的租户的行（如
+    :func:`_shared_vector_dataset`）在 RLS 下对 Postgres 不可见，跨后端对不齐，那不是
+    对齐口径，是另一条用例（:func:`test_vector_search_filters_by_tenant`）的活。
+    """
+    vectors = _unit_vectors(14, seed=20261027)
+    return [
+        (
+            f"chunk-{index:02d}",
+            vector,
+            0,
+            f"sop/runbook-{index % 5}.md#L1-L20",
+        )
+        for index, vector in enumerate(vectors)
+    ]
+
+
 def _insert_vector_rows(con: base.StoreConnection, rows: list[tuple[str, list[float], int, str]]) -> None:
     """pgvector 写入：按租户分组插（insert_chunks 一次只写一个租户）。
 
@@ -347,8 +369,14 @@ def test_vector_search_matches_sqlite_within_tolerance(pg_env_reset, tmp_path: P
 
     距离度量两边不同（sqlite-vec L2、pgvector cosine，卡 t_59e9d6bb），所以 ``distance``
     数值不再逐条对比；对齐落在 ``similarity`` 字段——归一化向量下两边都等于 cos。
+
+    数据用全共享池（一律 ``tenant_id = 0``，见 :func:`_shared_pool_dataset`）：生产里
+    ``kb_chunks`` 就是共享池，SQLite 侧 ``kb.search`` 忽略 ``tenant_id`` 全库召回、
+    Postgres 侧 ``search_chunks(tenant_id=0)`` 经 RLS 过滤到 tenant 0，两边看到的都是
+    同一批 14 行，top-k 才逐条对齐。租户过滤的跨后端验证是另一条用例
+    （:func:`test_vector_search_filters_by_tenant`）。
     """
-    rows = _shared_vector_dataset()
+    rows = _shared_pool_dataset()
     query = np.asarray(rows[3][1], dtype=np.float32)  # 用其中一条当查询：最近的距离就是 0
 
     # ---- SQLite 侧：vec0 虚拟表 + 同一批 float32 字节串

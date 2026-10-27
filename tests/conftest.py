@@ -381,7 +381,7 @@ def pg_env(request: pytest.FixtureRequest, test_backend: str) -> "PgTestEnv":
         # 安装者 URL 必须指向测试库本身：schema_pg.sql 的对象都建在这里
         monkeypatch.setenv(ENV_ADMIN_URL, install_url)
         config = PostgresConfig(
-            pool_size=2,
+            pool_size=4,
             pool_min=1,
             max_retries=0,
             connect_timeout=PG_CONNECT_TIMEOUT,
