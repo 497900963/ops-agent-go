@@ -221,6 +221,10 @@ export default function DiagnoseView() {
    * 切换 / 发起新任务时必须重置，否则两个同状态的任务之间会漏掉一次状态刷新。
    */
   const lastStatus = useRef<string | null>(null);
+  // 时间线自动跟随（GUI 验收反馈：审批卡在长.timeline 底部，发起后停在页首容易漏看）
+  const timelineRef = useRef<HTMLOListElement | null>(null);
+  const lastFollowedStepCount = useRef(0);
+  const lastFollowedStatus = useRef<string | null>(null);
 
   const onApiError = useCallback(
     (err: unknown, fallback: string) => {
@@ -330,6 +334,21 @@ export default function DiagnoseView() {
 
     return () => source.close();
   }, [task?.id, task?.is_terminal, loadHistory, loadReport, onApiError]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 时间线自动跟随：执行中的任务每长出一步就滚到最新一条，审批卡不再沉在首屏外。
+  // 只在「步骤数增加」或「转入待审批」且任务未结束时触发——回放已完成的记录、打开历史都不打扰。
+  useEffect(() => {
+    const count = task?.steps.length ?? 0;
+    const previousCount = lastFollowedStepCount.current;
+    const enteredApproval = task !== null && task.status === "pending_approval";
+    const wasApproval = lastFollowedStatus.current === "pending_approval";
+    lastFollowedStepCount.current = count;
+    lastFollowedStatus.current = task?.status ?? null;
+    if (!task || task.is_terminal) return;
+    if (count <= previousCount && !(enteredApproval && !wasApproval)) return;
+    const lastItem = timelineRef.current?.lastElementChild;
+    lastItem?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [task]);
 
   async function startInvestigation() {
     const text = description.trim();
@@ -531,7 +550,7 @@ export default function DiagnoseView() {
                   </div>
                 </div>
 
-                <ol className="timeline">
+                <ol className="timeline" ref={timelineRef}>
                   {task.steps.map((step) => (
                     <li key={step.id} className={`tl-item ${STEP_TONE[step.status] ?? ""}`}>
                       <span className="tl-dot" aria-hidden="true" />
