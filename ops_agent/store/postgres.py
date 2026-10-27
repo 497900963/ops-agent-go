@@ -82,6 +82,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .base import (
     ADMIN_ROLE,
@@ -115,6 +116,11 @@ TENANT_GUC = "app.tenant_id"
 
 #: 向量维度：与 ``schema_pg.sql`` 的 ``vector(768)``、:data:`ops_agent.kb.EMBEDDING_DIM` 硬绑定
 EMBEDDING_DIM = 768
+
+#: ``kb_chunks`` 的共享池租户号（卡 t_2c93395a：知识库不按租户分池，入库一律写这个值）。
+#: 它不是业务租户，但 ``kb_chunks`` 的 RLS 谓词是 ``tenant_id = current_tenant_id()``,
+#: 所以会话租户必须能取到它——见 :func:`_session_tenant`。
+SHARED_POOL_TENANT = 0
 
 #: 角色名是 schema_pg.sql 的契约常量；``SET ROLE`` 是拼 SQL，只接受这两个字面值
 ROLES = frozenset({APP_ROLE, ADMIN_ROLE})
@@ -515,7 +521,11 @@ def _sqlite_style_message(exc: BaseException, raw_conn: Any) -> str | None:
     if sqlstate in _FOREIGN_KEY_SQLSTATE:
         return "FOREIGN KEY constraint failed"
     if sqlstate in _CHECK_SQLSTATE:
-        return f"CHECK constraint failed: {name}"
+        # Postgres 的 CHECK 约束名是自动生成的 ``<表>_<列>_check``，直接回显既丑又带内部
+        # 名字；SQLite 说的是约束表达式本身（``CHECK constraint failed: protocol IN (...)``），
+        # 那个表达式只存在 ``conbin`` 的二进制序列化里，读不出来。退一步给 ``<表>.<列>``——
+        # 和 UNIQUE / NOT NULL 同一个形状，至少不泄露自动生成的约束名。
+        return f"CHECK constraint failed: {table}.{columns}"
     return None
 
 
@@ -531,28 +541,32 @@ _NAMED_CONSTRAINT_SQLSTATE = (
 
 #: 约束 / 唯一索引 → ``<表名>.<列名>``。表级约束查 ``pg_constraint``，
 #: 独立（含部分）唯一索引查 ``pg_index``。列按索引内的顺序拼，与 SQLite 一致。
+#:
+#: 表名**只取 ``relname``、不带 schema 前缀**：SQLite 没有 schema，原文就是
+#: ``UNIQUE constraint failed: model_configs.enabled``，而 ``api/models.py`` 的 409 detail
+#: 逐字回显这份文案（``tests/test_model_config.py`` 对它逐字断言）。若拼成
+#: ``public.model_configs.enabled``，同一份错误在两条后端上就不是同一个字符串了——
+#: 客户看到的 409 文案会随部署形态变化。
 _CONSTRAINT_SHAPE_SQL = """
-SELECT (n.nspname || '.' || r.relname), string_agg(a.attname, ',' ORDER BY x.pos)
+SELECT r.relname, string_agg(a.attname, ',' ORDER BY x.pos)
 FROM pg_constraint c
 JOIN pg_class r ON r.oid = c.conrelid
-JOIN pg_namespace n ON n.oid = r.relnamespace
 JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS x(attnum, pos) ON TRUE
 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = x.attnum
 WHERE c.conname = %s
-GROUP BY n.nspname, r.relname
+GROUP BY r.relname
 LIMIT 1
 """
 
 _UNIQUE_INDEX_SHAPE_SQL = """
-SELECT (n.nspname || '.' || r.relname), string_agg(a.attname, ',' ORDER BY x.pos)
+SELECT r.relname, string_agg(a.attname, ',' ORDER BY x.pos)
 FROM pg_index i
 JOIN pg_class idx ON idx.oid = i.indexrelid
 JOIN pg_class r ON r.oid = i.indrelid
-JOIN pg_namespace n ON n.oid = r.relnamespace
 JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS x(attnum, pos) ON TRUE
 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = x.attnum
 WHERE idx.relname = %s AND i.indisunique
-GROUP BY n.nspname, r.relname
+GROUP BY r.relname
 LIMIT 1
 """
 
@@ -600,6 +614,32 @@ def _validate_role(role: str) -> None:
     """角色名只能是 :data:`ROLES` 里的常量——``SET ROLE`` 是拼 SQL，不留注入面。"""
     if role not in ROLES:
         raise ConfigurationError(f"未知的 Postgres 角色 {role!r}：只支持 {' / '.join(sorted(ROLES))}")
+
+
+def _session_tenant(tenant_id: int | str | None) -> int | None:
+    """会话租户取值：在 :func:`validate_tenant_id` 之上放行 :data:`SHARED_POOL_TENANT`。
+
+    ``validate_tenant_id` 的口径是「业务租户必须是正整数」，把 0 / 负数 / 空串都判成
+    配置错误——那是对的，业务租户号这么写会让整条查询静默查不到数据。
+
+    但 ``kb_chunks`` 是**共享池**（卡 t_2c93395a：入库一律写 :data:`SHARED_POOL_TENANT`，
+    不按租户分池），它的 RLS 谓词是 ``tenant_id = current_tenant_id()``,所以向量写入与检索
+    必须能把会话租户设成 0,否则 ``insert_chunks`` / :func:`search_chunks` 一进门就抛
+    :class:`ConfigurationError`,pgvector 这条链路整个不通。
+
+    豁免只放在 :meth:`PostgresConnection.set_tenant` 的取值处、**不改共享校验器**:放宽
+    ``validate_tenant_id`` 会让业务表也接受 0,等于把隔离口径放松给所有调用方——那是放宽
+    隔离,不是修 bug。这里只让「0 = 共享池」这一个文档化的约定能通过。
+    """
+    if isinstance(tenant_id, bool):
+        # bool 是 int 的子类，`False == 0` 会把它误判成共享池——布尔值不是租户号，
+        # 直接交给共享校验器拒掉。
+        return validate_tenant_id(tenant_id)
+    if isinstance(tenant_id, int) and tenant_id == SHARED_POOL_TENANT:
+        return SHARED_POOL_TENANT
+    if isinstance(tenant_id, str) and tenant_id.strip() == str(SHARED_POOL_TENANT):
+        return SHARED_POOL_TENANT
+    return validate_tenant_id(tenant_id)
 
 
 def _adapt_params(params: Params | None) -> tuple | dict | None:
@@ -1203,7 +1243,7 @@ class PostgresConnection(StoreConnection):
         只能拼字面量；``set_config`` 是真正的参数绑定，没有注入面。
         """
         _validate_role(role)
-        self._tenant = validate_tenant_id(tenant_id)
+        self._tenant = _session_tenant(tenant_id)
         scope = "true" if self.in_transaction else "false"
         value = "" if self._tenant is None else str(self._tenant)
         self.execute(f"SELECT set_config(%s, %s, {scope})", (TENANT_GUC, value))
@@ -1356,7 +1396,21 @@ class PostgresStore(Store):
         安装用 ``OPS_AGENT_DB_ADMIN_URL``（未设置时回落应用 URL，适用于开发机）。
         """
         raw = (os.environ.get(ENV_ADMIN_URL) or "").strip()
-        return raw or self._url
+        if not raw:
+            return self._url
+        # 安装者 URL 没写库名时**继承应用 URL 的库名**。Postgres 的默认库名取决于
+        # 登录角色（``OPS_AGENT_DB_ADMIN_URL=postgresql://root@h`` 通常落到角色同名库
+        # 或 template1 派生的默认库），而应用连的是 ``OPS_AGENT_DB_URL`` 里指定的那个——
+        # 两者不同就变成「schema 装进了 A 库，应用连的是 B 库」，起来全是
+        # ``relation ... does not exist``，而 init-db 自己还报成功。库名只继承不覆盖：
+        # 安装者 URL 显式写了库名时一律以它为准（有些部署确实要把 schema 装进别的库）。
+        admin_db = (urlsplit(raw).path or "/").strip("/")
+        if admin_db:
+            return raw
+        app_db = (urlsplit(self._url).path or "/").strip("/")
+        if not app_db:
+            return raw
+        return raw.rstrip("/") + "/" + app_db
 
     # ---- 连接 ----
 
