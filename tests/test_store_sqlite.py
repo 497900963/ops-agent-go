@@ -526,29 +526,96 @@ def test_explicit_path_wins_over_the_url(monkeypatch, tmp_path: Path):
     assert store.get_store(path=explicit).db_path == explicit
 
 
+def _install_fake_pg_driver(monkeypatch, *, message: str = "connection refused"):
+    """把 psycopg / psycopg_pool 换成假驱动：connect 必失败，但绝不真连网络。
+
+    真 PG 不可达时 libpq 会走 TCP 重试 + 连接池退避（单条 10–30s）。卡 t_93565906
+    之后工厂已把 ``postgresql://`` 路由到 :class:`PostgresStore`，本文件就不再
+    断言 ``BackendNotImplemented``——这里隔离掉真驱动，让「无 PG 环境」在毫秒级
+    被翻译成 :class:`store.Unavailable`，既快又不依赖网络。
+
+    假驱动的异常文案是固定一句 ``connection refused``，**不含 URL**：URL 里可能
+    带口令，是否泄露由生产代码的异常翻译兜（只取 ``type(exc).__name__`` 与配置项名，
+    不回显 URL 原文），这里只验证翻译后的 :class:`store.Unavailable` 文案不泄露。
+    """
+    from ops_agent.store import postgres as pg
+
+    class _OperationalError(Exception):
+        """psycopg.OperationalError 的替身：connect 失败抛它，被翻译成 Unavailable。"""
+
+    class _FakePsycopg:
+        OperationalError = _OperationalError
+        InterfaceError = _OperationalError
+
+        @staticmethod
+        def connect(url, **kwargs):
+            raise _OperationalError(message)
+
+    class _FakePool:
+        # psycopg_pool.ConnectionPool 的最小替身：构造不连，connect 必失败。
+        def __init__(self, *args, **kwargs):
+            self.closed = False
+
+        def connect(self, timeout=None):
+            raise _OperationalError(message)
+
+        def getconn(self, timeout=None):
+            raise _OperationalError(message)
+
+        def close(self):
+            self.closed = True
+
+    class _FakePsycopgPool:
+        ConnectionPool = _FakePool
+
+    monkeypatch.setattr(pg, "_psycopg", lambda: _FakePsycopg)
+    monkeypatch.setattr(pg, "_psycopg_pool", lambda: _FakePsycopgPool)
+    # 重试退成 0 次：失败立刻翻译成 Unavailable，不睡、不真连。
+    monkeypatch.setenv("OPS_AGENT_PG_MAX_RETRIES", "0")
+    # 上一个用例可能在 _POOLS 里缓存过真池：清掉，免得这次拿到旧池绕过假驱动。
+    monkeypatch.setattr(pg._POOLS, "_pools", {})
+
+
 def test_postgres_url_fails_loud_without_leaking_credentials(monkeypatch):
-    """postgresql:// 启动即失败、不静默降级，而且异常文案不带 URL 原文（里面可能有口令）。"""
+    """postgresql:// 路由到 PG 仓储层；无 PG 环境下连接即失败、不静默降级，
+    而且异常文案不带 URL 原文（里面可能有口令）。"""
+    from ops_agent.store.postgres import PostgresStore
+
     url = "postgresql://ops:hunter2-secret@10.0.1.5:5432/ops_agent"
     monkeypatch.setenv("OPS_AGENT_DB_URL", url)
-    with pytest.raises(store.BackendNotImplemented) as err:
-        store.get_store()
+    _install_fake_pg_driver(monkeypatch)
+
+    # 工厂认 postgresql://，路由到 PG 仓储层（不再抛 BackendNotImplemented）。
+    instance = store.get_store()
+    assert isinstance(instance, PostgresStore)
+
+    # 无 PG 环境：连接入口抛 Unavailable，不静默落到 SQLite。
+    with pytest.raises(store.Unavailable) as err:
+        instance.connect_readonly()
     message = str(err.value)
-    assert "postgres" in message
     assert "hunter2-secret" not in message
     assert "10.0.1.5" not in message
 
 
 @pytest.mark.parametrize("url", ["postgresql://h/db", "postgres://h/db"])
 def test_postgres_url_breaks_every_entry_point(monkeypatch, url):
-    """建库 / 只读 / 读写三个入口都失败——不会出现「以为连上了 Postgres 其实落在 SQLite」。"""
+    """两个 scheme 都路由到 PG 仓储层；无 PG 环境下建库 / 只读 / 读写三个入口
+    都抛 :class:`store.Unavailable`——不会出现「以为连上了 Postgres 其实落在 SQLite」。"""
+    from ops_agent.store.postgres import PostgresStore
+
     monkeypatch.setenv("OPS_AGENT_DB_URL", url)
-    with pytest.raises(store.BackendNotImplemented):
-        store.get_store()
-    with pytest.raises(store.BackendNotImplemented):
+    _install_fake_pg_driver(monkeypatch)
+
+    # 工厂把两个 scheme 都认成 PG，返回 PostgresStore（不抛 BackendNotImplemented）。
+    assert isinstance(store.get_store(), PostgresStore)
+
+    # 连接类入口：池里拿不到连接 → Unavailable（不静默降级到 SQLite）。
+    with pytest.raises(store.Unavailable):
         store.connect_readonly()
-    with pytest.raises(store.BackendNotImplemented):
+    with pytest.raises(store.Unavailable):
         store.connect_writable()
-    with pytest.raises(store.BackendNotImplemented):
+    # 建库入口：安装者裸连接也连不上 → Unavailable。
+    with pytest.raises(store.Unavailable):
         store.init_db()
 
 
