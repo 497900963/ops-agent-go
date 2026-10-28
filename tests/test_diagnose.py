@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timezone
 
-from ops_agent import diagnose
+import pytest
+
+from ops_agent import db, diagnose
 
 DF_FULL = """Filesystem      Size  Used Avail Use% Mounted on
 /dev/sda1        99G   91G  3.0G  91% /
@@ -254,4 +257,127 @@ def test_report_says_fix_was_not_really_run_in_protected_mode():
     conclusion = next(section for section in report["sections"] if section["key"] == "conclusion")["body"]
     assert "未真实执行" in actions
     assert "未做任何变更" in conclusion
+
+
+# ----------------------------------------------------- task_steps.server_id（卡 t_bfc066db）
+
+
+@pytest.fixture()
+def _db(tmp_path, monkeypatch):
+    """独立库 + 一台本机机器（127.0.0.1 → LocalExecutor，不走 SSH）+ 一条任务。"""
+    db_file = tmp_path / "ops-agent.db"
+    monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
+    monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
+    db.init_db(db_file)
+
+    now = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(db_file)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)", (1, "acme", now))
+    con.execute(
+        "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        (1, "alice", "x", 1, now),
+    )
+    con.execute(
+        "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (1, 1, "prod-web-01", "127.0.0.1", 22, "ops", now),
+    )
+    con.execute(
+        "INSERT INTO tasks (id, tenant_id, server_id, user_id, title, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (1, 1, 1, 1, "帮我看磁盘", diagnose.TASK_RUNNING, now),
+    )
+    con.commit()
+    con.close()
+    return db_file
+
+
+def test_check_steps_carry_server_id_end_to_end(_db):
+    """端到端：跑一次排查后，所有 check 步骤都带 server_id（卡 t_bfc066db）。
+
+    现象是 task_steps.server_id 全为 NULL —— 跨机器排查的时间线记不住一条命令
+    跑在哪台机。check/approval/decision 必须有 server_id；plan/report 允许 NULL。
+    """
+    diagnose.start_investigation(
+        task_id=1,
+        tenant_id=1,
+        user_id=1,
+        description="帮我看看机器状态",  # 无危险处置：检查跑完即收尾，不挂审批
+    )
+
+    con = sqlite3.connect(_db)
+    con.row_factory = sqlite3.Row
+    try:
+        # 验收标准：SELECT server_id FROM task_steps WHERE action='check' 无 NULL
+        null_checks = con.execute(
+            "SELECT id FROM task_steps WHERE action = ? AND server_id IS NULL",
+            (diagnose.STEP_CHECK,),
+        ).fetchall()
+        assert null_checks == [], f"check 步骤 server_id 为 NULL：{[dict(r) for r in null_checks]}"
+
+        # check 步骤的 server_id 等于任务绑定的起始机器
+        check_rows = con.execute(
+            "SELECT server_id FROM task_steps WHERE action = ? ORDER BY seq",
+            (diagnose.STEP_CHECK,),
+        ).fetchall()
+        assert [row["server_id"] for row in check_rows] == [1] * len(check_rows)
+
+        # plan / report 允许 NULL —— 不为统一强行塞值
+        plan = con.execute(
+            "SELECT server_id FROM task_steps WHERE action = ?", (diagnose.STEP_PLAN,)
+        ).fetchone()
+        report = con.execute(
+            "SELECT server_id FROM task_steps WHERE action = ?", (diagnose.STEP_REPORT,)
+        ).fetchone()
+        assert plan is not None and plan["server_id"] is None
+        assert report is not None and report["server_id"] is None
+    finally:
+        con.close()
+
+
+def test_decision_and_fix_steps_carry_server_id_through_approval(_db):
+    """审批续跑：decision / fix 步骤同样带 server_id（卡 t_bfc066db）。
+
+    磁盘满现象会提一条危险处置（清理日志），先挂审批；批准后落 decision + fix。
+    这两步的 server_id 必须等于任务绑定的机器，否则处置跑在哪台查不出来。
+    """
+    # 本机 + allow_writes 默认关：run_approved 走只读保护模式，不真删文件
+
+    diagnose.start_investigation(
+        task_id=1,
+        tenant_id=1,
+        user_id=1,
+        description="服务器磁盘快满了，日志写不进去",  # 触发危险处置建议 → 挂审批
+    )
+    # 任务此刻应停在 pending_approval
+    con_status = sqlite3.connect(_db)
+    con_status.row_factory = sqlite3.Row
+    try:
+        task = diagnose.load_task(con_status, 1, tenant_id=1)
+        assert task is not None
+        assert task["status"] == diagnose.TASK_PENDING_APPROVAL
+    finally:
+        con_status.close()
+
+    diagnose.decide_approval(
+        task_id=1,
+        tenant_id=1,
+        user_id=1,
+        username="alice",
+        decision="approve",
+    )
+
+    con = sqlite3.connect(_db)
+    con.row_factory = sqlite3.Row
+    try:
+        for action in (diagnose.STEP_APPROVAL, diagnose.STEP_DECISION, diagnose.STEP_FIX):
+            rows = con.execute(
+                "SELECT server_id FROM task_steps WHERE action = ?", (action,)
+            ).fetchall()
+            assert rows, f"缺少 {action} 步骤"
+            assert all(row["server_id"] == 1 for row in rows), f"{action} 步骤 server_id 不对"
+    finally:
+        con.close()
 

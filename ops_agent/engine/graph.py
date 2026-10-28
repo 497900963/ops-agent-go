@@ -190,6 +190,9 @@ def _record_failure(ctx: tools.EngineContext, message: str) -> None:
                 command=None,
                 output=f"[说明] 排查过程中{EXCEPTION_MARKER}：{message}",
                 created_at=tools.FAILURE_STEP_CREATED_AT,
+                # 失败留痕也要带 server_id（卡 t_bfc066db）：否则「哪台没连上」查不出来，
+                # 退回任务绑定的起始机器（客户级任务为 NULL，与 plan/report 同口径）
+                server_id=ctx.server_id,
             )
             tools.set_status(con, task_id=ctx.task_id, tenant_id=ctx.tenant_id, status=diagnose.TASK_FAILED, finished=True)
             con.commit()

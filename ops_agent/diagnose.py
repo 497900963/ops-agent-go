@@ -974,17 +974,31 @@ def _insert_step(
     action: str,
     command: str | None,
     output: str | None,
+    server_id: int | None = None,
 ) -> int:
     """追加一条执行步骤，返回新行的 ``id``。
 
     ``seq`` 在同一条 INSERT 里用子查询取 MAX+1：取号与写入是一个写事务，
     并发写不会拿到同一个 seq（时间线的 seq 必须严格递增，撞号会让 SSE 的
     ``Last-Event-ID`` 续传漏推步骤）。
+
+    ``server_id`` 是这条步骤**实际**跑在哪台机器上（看板卡 t_bfc066db）：
+    ``check`` / ``approval`` / ``decision`` / ``fix`` 这类执行/审批步骤必须带上，
+    否则跨机器排查的时间线记不住一条命令跑在哪台机、连不上的是哪台；
+    ``plan`` / ``report`` 这类客户级步骤可为 ``None``。老步骤迁移后也是 ``NULL``。
     """
     cur = con.execute(
-        "INSERT INTO task_steps (task_id, seq, action, command, output, created_at) "
-        "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), ?, ?, ?, ?)",
-        (int(task_id), int(task_id), action, command, output, _now()),
+        "INSERT INTO task_steps (task_id, seq, action, command, output, created_at, server_id) "
+        "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), ?, ?, ?, ?, ?)",
+        (
+            int(task_id),
+            int(task_id),
+            action,
+            command,
+            output,
+            _now(),
+            int(server_id) if server_id is not None else None,
+        ),
     )
     return int(cur.lastrowid)
 
@@ -1049,6 +1063,7 @@ def start_investigation(
     同步函数，由 API 层丢进后台线程跑；每一步落库后前端通过 SSE 立刻能看到。
     """
     con = connect()
+    task: dict[str, Any] | None = None  # 异常分支要能安全读到 server_id（卡 t_bfc066db）
     try:
         task = load_task(con, task_id, tenant_id=tenant_id)
         if task is None:
@@ -1070,12 +1085,16 @@ def start_investigation(
         for check in plan.checks:
             result = executor.run(check.command)
             check_results.append(result)
+            # check 步骤必须带 server_id（卡 t_bfc066db）：连不上时也要记是哪台，
+            # 否则时间线回答不了「这条命令跑在哪台机」。本路径是单服务器排查，
+            # 实际机器即任务绑定的起始机器。
             _insert_step(
                 con,
                 task_id=task_id,
                 action=STEP_CHECK,
                 command=check.command,
                 output=result.as_output(),
+                server_id=task["server_id"],
             )
             _audit(
                 con,
@@ -1099,6 +1118,8 @@ def start_investigation(
                     f"风险：{plan.proposal.risk}\n"
                     "状态：等待客户审批（未批准不执行）"
                 ),
+                # 审批卡要能指回「哪台机器上的哪条命令」：带上 server_id（卡 t_bfc066db）
+                server_id=task["server_id"],
             )
             _set_status(con, task_id, TASK_PENDING_APPROVAL, tenant_id=tenant_id)
             con.commit()
@@ -1119,12 +1140,16 @@ def start_investigation(
         )
     except Exception as exc:  # 引擎异常也要在时间线上留痕，不能让任务永远「执行中」
         try:
+            # 失败留痕也要带 server_id（卡 t_bfc066db）：否则「哪台没连上」查不出来。
+            # ``task`` 可能尚未绑定（load_task 自己炸了），取不到就退回 NULL。
+            failure_server_id = task["server_id"] if task is not None else None
             _insert_step(
                 con,
                 task_id=task_id,
                 action=STEP_CHECK,
                 command=None,
                 output=f"[说明] 排查过程中出现异常：{type(exc).__name__}: {exc}",
+                server_id=failure_server_id,
             )
             _set_status(con, task_id, TASK_FAILED, tenant_id=tenant_id, finished=True)
             con.commit()
@@ -1188,7 +1213,15 @@ def decide_approval(
         ]
         if note_text:
             lines.append(f"备注：{note_text}")
-        _insert_step(con, task_id=task_id, action=STEP_DECISION, command=command, output="\n".join(lines))
+        # decision 步骤带 server_id（卡 t_bfc066db）：审批结果要能指回是哪台机器上的处置
+        _insert_step(
+            con,
+            task_id=task_id,
+            action=STEP_DECISION,
+            command=command,
+            output="\n".join(lines),
+            server_id=task["server_id"],
+        )
         # 审批人 / 审批结果 / 时间写审计日志（审批本身就是一条要留痕的操作）
         _audit(
             con,
@@ -1226,7 +1259,15 @@ def decide_approval(
             result = executor.run_approved(command)
         except Exception as exc:  # 执行后端炸了也要留痕，不能让任务永远「执行中」
             result = ExecResult(command, exit_code=None, note=f"执行处置时出现异常：{type(exc).__name__}: {exc}")
-        _insert_step(con, task_id=task_id, action=STEP_FIX, command=command, output=result.as_output())
+        # fix 步骤带 server_id（卡 t_bfc066db）：处置实际跑在哪台机要查得出来
+        _insert_step(
+            con,
+            task_id=task_id,
+            action=STEP_FIX,
+            command=command,
+            output=result.as_output(),
+            server_id=task["server_id"],
+        )
         _audit(
             con,
             tenant_id=tenant_id,
