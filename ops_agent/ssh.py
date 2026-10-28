@@ -74,6 +74,10 @@ __all__ = [
     "SSH_FAILURE_EXIT",
     "MAX_HOST_LEN",
     "MAX_OUTPUT_CHARS",
+    "PREFLIGHT_COMMAND",
+    "PREFLIGHT_TIMEOUT",
+    "PreflightResult",
+    "classify_preflight_failure",
     "SshError",
     "CredentialError",
     "TaskNotFound",
@@ -111,6 +115,83 @@ _USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._@-]{0,31}$")
 MAX_HOST_LEN = 255
 
 Runner = Callable[[Sequence[str], str | None, float, Mapping[str, str] | None], Any]
+
+
+# ------------------------------------------------------------------ 连通性预检
+
+#: 预检下发的命令（无副作用、白名单内、输出可校验）：见看板卡 t_380d9a50。
+#: ``echo`` 在只读白名单里，:meth:`SshExecutor.run` / :meth:`LocalExecutor.run` 都直接放行，
+#: 不弹审批卡；输出固定为 ``ops-agent-preflight``，预检靠它确认命令真的在目标上跑过。
+PREFLIGHT_COMMAND = "echo ops-agent-preflight"
+
+#: 单台预检的硬超时（秒）：卡 t_380d9a50 验收「超时 8s」「总上限 = 台数 × 8s 且并发」。
+#: 它既是 ssh 子进程的 wall-clock 上限，也是 ``run_preflight`` 对单台探针的超时上限。
+PREFLIGHT_TIMEOUT = 8.0
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    """一台服务器的连通性预检结果。
+
+    ``ok=True`` 表示 SSH 认证成功且 ``echo ops-agent-preflight`` 真的在目标上跑过
+    （stdout 里能找到标记串）；``ok=False`` 时 ``reason`` 给可读原因，**不含明文凭证**
+    （stderr / note 在 :class:`SshExecutor` 里已过 :func:`redact`，分类器也不再回放原文）。
+    """
+
+    server_id: int
+    name: str
+    host: str
+    ok: bool
+    reason: str
+    duration_ms: int
+
+
+def _last_meaningful_line(text: str) -> str:
+    """取最后一条非空行作为「具体原因」（ssh 的真实报错通常在最后一行）。"""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else "未知原因"
+
+
+def classify_preflight_failure(stderr: str | None, note: str | None) -> str:
+    """把一次失败探针的 stderr / note 翻成可读原因（不含明文凭证）。
+
+    五类必须可区分（卡 t_380d9a50）：认证失败 / 连接超时 / 主机不可达 / 端口拒绝 /
+    主机指纹变化。其余（凭证不可用、缺 ssh 客户端、目标 host 非法等）落到各自的
+    可读文案，不静默吞成「连接失败」。
+
+    输入文本来源全部已经过 :func:`redact`（:class:`SshExecutor._invoke`），所以这里直接
+    按子串分类即可，不会把密文/明文带进 ``reason``。
+    """
+    text = f"{stderr or ''}\n{note or ''}".strip()
+    if not text:
+        return "连接失败：未拿到任何输出"
+    low = text.lower()
+
+    # 凭证层失败（无凭证行 / 解不开 / 缺 age / 缺 sshpass）：直接给已有的可读原因
+    if "凭证" in text or "credential" in low or "sshpass" in low or "age 客户端" in text:
+        return _last_meaningful_line(text)
+
+    # 网络层失败先判（特征子串明确）：SshExecutor 给所有 ssh-255（退出码 255）都套了
+    # 「SSH 连接/认证失败：」前缀，那个前缀里含「认证失败」三字——若先判认证，会把
+    # 「端口拒绝 / 主机不可达 / 主机指纹变化」全吞成认证失败。所以必须先按各自的网络
+    # 特征串分流，剩下的 ``Permission denied`` 才是真认证失败。
+    if (
+        "remote host identification has changed" in low
+        or "host key verification failed" in low
+        or "指纹" in text
+    ):
+        return "主机指纹变化（与已知指纹不一致，可能机器重装或被中间人）"
+    if "no route to host" in low or "unreachable" in low or "不可达" in text:
+        return "主机不可达（没有到目标主机的网络路由）"
+    if "connection refused" in low or "端口拒绝" in text:
+        return "端口拒绝（SSH 端口未开放或被防火墙拒绝）"
+    if "timed out" in low or "timeout" in low or "超时" in text:
+        return f"连接超时（{PREFLIGHT_TIMEOUT:g}s 内未建立 SSH 会话）"
+    if "permission denied" in low or "认证失败" in text or ("publickey" in low and "denied" in low):
+        return f"认证失败：{_last_meaningful_line(text)}"
+    if "没有 ssh 客户端" in text or "ssh 客户端" in text:
+        return _last_meaningful_line(text)
+    return f"连接失败：{_last_meaningful_line(text)}"
 
 
 class SshError(RuntimeError):

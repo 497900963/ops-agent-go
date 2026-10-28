@@ -26,6 +26,7 @@ from ops_agent import auth, db, diagnose
 from ops_agent.app import create_app
 from ops_agent.engine import graph, planner_rules, tools
 from ops_agent.engine.report import attach_evidence
+from ops_agent.ssh import PreflightResult
 
 PASSWORD = "correct horse battery staple"
 
@@ -183,6 +184,22 @@ def _audit(db_file, tenant_id: int = 1) -> list[dict]:
         ]
     finally:
         con.close()
+
+
+def _stub_preflight_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """把连通性预检桩成「全部通过」。
+
+    本文件验的是跨机器排查时间线与证据，机器都是 10.0.x 且凭证是 age 占位密文——
+    预检桩掉，才不会把「客户级任务能建」误判成「连不上 422」。
+    """
+
+    def _ok(con, *, tenant_id, servers, timeout=None):  # noqa: ANN001
+        return [
+            PreflightResult(int(s["id"]), str(s["name"]), str(s["host"]), True, "预检通过", 0)
+            for s in servers
+        ]
+
+    monkeypatch.setattr(diagnose, "run_preflight", _ok)
 
 
 # ============================================================ 迁移：老库补列
@@ -783,15 +800,19 @@ def test_task_detail_exposes_the_server_of_each_step(client, env):
     ]
 
 
-def test_customer_level_task_can_be_created_without_a_server(client, env):
+def test_customer_level_task_can_be_created_without_a_server(client, env, monkeypatch):
     """不传 ``server_id`` = 客户级排查：任务不绑起始机器，落库是 NULL。"""
+    # 这台验的是「不绑起始机器」，机器都是 10.0.x 没有真 SSH；预检桩成全通过
+    _stub_preflight_ok(monkeypatch)
     _login(client)
     resp = client.post("/opsapi/tasks", json={"description": "客户反馈多台机器磁盘都满了"})
     assert resp.status_code == 201, resp.text
     created = resp.json()["task"]
     assert created["server"]["id"] is None
     assert created["server"]["name"] == "客户级（未指定机器）"
-    assert created["servers"] == [created["server"]]
+    # 客户级任务不绑起始机器：servers 首项就是「未指定机器」
+    # （卡 t_380d9a50：建任务前逐台预检，预检步骤会把本租户机器带进 servers 列表）
+    assert created["servers"][0] == created["server"]
 
     con = db.connect_writable(env)
     try:

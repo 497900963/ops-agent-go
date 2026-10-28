@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from ops_agent import auth, db
+from ops_agent import auth, db, diagnose
 from ops_agent.app import create_app
 
 PASSWORD = "correct horse battery staple"
@@ -122,6 +122,150 @@ def test_cannot_read_other_tenants_task(client, app_env):
         assert other.get("/opsapi/tasks").json()["total"] == 0
 
 
+# ------------------------------------------------- 连通性预检（卡 t_380d9a50）
+
+
+class _PreflightStub:
+    """预检执行器桩：按行为返回固定 ExecResult，不真连机器。
+
+    行为 → :meth:`diagnose.ExecResult`：``ok`` 通过；``auth``/``timeout``/``refused`` 翻成
+    各自的可读 note（与真实 SshExecutor 的 note 口径一致，验分类与 422 文案）。
+    """
+
+    def __init__(self, behavior: str) -> None:
+        self.behavior = behavior
+
+    def run(self, command: str, *, timeout: float | None = None) -> diagnose.ExecResult:
+        b = self.behavior
+        if b == "ok":
+            return diagnose.ExecResult(command=command, stdout="ops-agent-preflight\n", exit_code=0)
+        notes = {
+            "auth": "SSH 连接/认证失败：Permission denied (publickey).",
+            "timeout": "SSH 连接或执行超时（>8s），未拿到完整输出",
+            "refused": "SSH 连接/认证失败：ssh: connect to host 10.0.0.1 port 22: Connection refused",
+        }
+        return diagnose.ExecResult(command=command, exit_code=None, note=notes[b])
+
+    run_approved = run
+
+
+def _stub_preflight(monkeypatch, behaviors: dict[int, str]) -> None:
+    """把 preflight_executor_resolver 桩成「按 server_id 取预设行为」。"""
+
+    def resolver(srv, *, tenant_id, con, timeout, runner):  # noqa: ANN001
+        return _PreflightStub(behaviors[int(srv["id"])])
+
+    monkeypatch.setattr(diagnose, "preflight_executor_resolver", resolver)
+
+
+def _add_server(db_file, server_id: int, host: str) -> None:
+    """给 acme（租户 1）再加一台机器，并把 member 角色授权给它（alice 是 member）。"""
+    con = sqlite3.connect(db_file)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.execute(
+            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (server_id, 1, f"远端机-{server_id}", host, 22, "ops", _now()),
+        )
+        con.execute(
+            "INSERT INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
+            ("member", server_id, _now()),
+        )
+        con.commit()
+    finally:
+        con.close()
+    auth.reset_caches()
+
+
+def test_preflight_pass_records_step_with_duration(client):
+    """全部通过：建任务成功，时间线第一条是 preflight 步骤且文案带耗时。"""
+    _login(client)
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满了"}).json()["task"]
+    steps = client.get(f"/opsapi/tasks/{created['id']}").json()["task"]["steps"]
+    preflight = next(s for s in steps if s["action"] == "preflight")
+    assert "连通性预检通过" in preflight["output"]
+    assert "耗时" in preflight["output"] and "ms" in preflight["output"]
+    assert preflight["server_id"] == 1
+
+
+def test_preflight_auth_failure_returns_422_without_creating_task(client, app_env, monkeypatch):
+    """认证失败（卡 t_380d9a50）：422 指名哪台什么原因，不建任务、不进时间线、不出报告。"""
+    _stub_preflight(monkeypatch, {1: "auth"})
+    _login(client)
+    resp = client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满了"})
+
+    assert resp.status_code == 422, resp.text  # 不是 500
+    body = resp.json()
+    assert body["detail"] == "服务器连通性检查未通过"
+    assert body["failed"] == [
+        {"server_id": 1, "name": "本机演示机", "reason": body["failed"][0]["reason"]}
+    ]
+    assert body["failed"][0]["reason"].startswith("认证失败")
+
+    # 没建任务、没进步骤、没报告
+    con = sqlite3.connect(app_env["db"])
+    try:
+        assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM task_steps").fetchone()[0] == 0
+        row = con.execute(
+            "SELECT server_id, command, result FROM audit_logs WHERE command = ?",
+            ("diagnose.preflight_failed",),
+        ).fetchone()
+    finally:
+        con.close()
+    # 失败留审计（append-only，只 INSERT）：含 server_id 与可读原因，且不含明文凭证
+    assert row is not None, "预检失败必须记一条 diagnose.preflight_failed 审计"
+    assert row[0] == 1  # server_id
+    assert row[2].startswith("认证失败")  # result
+
+
+def test_preflight_timeout_failure_is_classified(client, monkeypatch):
+    """连接超时（卡 t_380d9a50）：422，原因落到「连接超时」，不建任务。"""
+    _stub_preflight(monkeypatch, {1: "timeout"})
+    _login(client)
+    resp = client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满了"})
+    assert resp.status_code == 422
+    failed = resp.json()["failed"][0]
+    assert failed["server_id"] == 1
+    assert "连接超时" in failed["reason"]
+
+
+def test_preflight_one_of_many_fails_returns_422_listing_only_failed(client, app_env, monkeypatch):
+    """一台失败（卡 t_380d9a50）：客户级排查选了两台，只列失败的那台，通过的那台不进 failed。"""
+    _add_server(app_env["db"], 3, "10.0.0.3")
+    _stub_preflight(monkeypatch, {1: "ok", 3: "refused"})  # 1 通过、3 端口拒绝
+
+    _login(client)
+    resp = client.post("/opsapi/tasks", json={"description": "整片机房看一下"})  # 客户级：不点 server_id
+    assert resp.status_code == 422
+    body = resp.json()
+    assert [f["server_id"] for f in body["failed"]] == [3]
+    assert body["failed"][0]["reason"].startswith("端口拒绝")
+
+    # 有一台失败就整单不建任务
+    con = sqlite3.connect(app_env["db"])
+    try:
+        assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_preflight_all_fail_returns_422_listing_each(client, app_env, monkeypatch):
+    """全部失败（卡 t_380d9a50）：客户级排查两台都连不上，failed 逐台列出、按 id 升序。"""
+    _add_server(app_env["db"], 3, "10.0.0.3")
+    _stub_preflight(monkeypatch, {1: "auth", 3: "refused"})
+
+    _login(client)
+    resp = client.post("/opsapi/tasks", json={"description": "整片机房看一下"})
+    assert resp.status_code == 422
+    body = resp.json()
+    assert [f["server_id"] for f in body["failed"]] == [1, 3]  # 升序
+    reasons = {f["server_id"]: f["reason"] for f in body["failed"]}
+    assert reasons[1].startswith("认证失败")
+    assert reasons[3].startswith("端口拒绝")
+
+
 # ------------------------------------------------------- 主流程：排查 + 审批 + 报告
 
 
@@ -137,9 +281,10 @@ def test_investigation_requires_approval_then_report(client):
     assert task["status"] == "pending_approval"
     assert task["status_label"] == "待审批"
 
-    # 时间线：计划 + 只读检查 + 待审批的危险操作，全部由服务端算好状态
+    # 时间线：连通性预检（卡 t_380d9a50）+ 计划 + 只读检查 + 待审批的危险操作
     actions = [step["action"] for step in task["steps"]]
-    assert actions[0] == "plan"
+    assert actions[0] == "preflight"  # 建任务前逐台预检，全部通过才开工
+    assert "plan" in actions
     assert "check" in actions
     assert actions[-1] == "approval"
     approval_step = task["steps"][-1]

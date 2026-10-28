@@ -51,6 +51,7 @@ __all__ = [
     "STEP_DECISION",
     "STEP_FIX",
     "STEP_REPORT",
+    "STEP_PREFLIGHT",
     "ACTION_LABELS",
     "TASK_RUNNING",
     "TASK_PENDING_APPROVAL",
@@ -84,6 +85,8 @@ __all__ = [
     "step_title",
     "EXCEPTION_MARKER",
     "has_exception_note",
+    "run_preflight",
+    "preflight_probe",
 ]
 
 # --------------------------------------------------------------------- 常量
@@ -94,6 +97,10 @@ STEP_APPROVAL = "approval"
 STEP_DECISION = "decision"
 STEP_FIX = "fix"
 STEP_REPORT = "report"
+#: 连通性预检步骤（看板卡 t_380d9a50）：建任务前逐台真实 SSH 探活，全部通过才开工。
+#: 与 plan/check 同级落 ``task_steps``，但只在「全部通过、任务已建」后才写——
+#: 失败不建任务、不进时间线。
+STEP_PREFLIGHT = "preflight"
 
 #: 步骤类型 → 时间线上的中文标签（前端直接渲染，不再自己判断）
 ACTION_LABELS: dict[str, str] = {
@@ -103,6 +110,7 @@ ACTION_LABELS: dict[str, str] = {
     STEP_DECISION: "审批结果",
     STEP_FIX: "执行处置",
     STEP_REPORT: "排查报告",
+    STEP_PREFLIGHT: "连通性预检",
 }
 
 TASK_RUNNING = "running"
@@ -912,6 +920,126 @@ def resolve_executor(
     except (_ssh.CredentialError, _ssh.SshError) as exc:
         return UnavailableExecutor(note=f"凭证不可用：{exc}")
     return _ssh.SshExecutor(server, credential=credential, timeout=timeout, runner=runner)
+
+
+# ------------------------------------------------------------- 连通性预检（卡 t_380d9a50）
+
+
+def _preflight_runner(timeout: float):
+    """给 SSH 探针套一个**硬 wall-clock 上限**的 runner。
+
+    :class:`SshExecutor._invoke` 会把 ``limit + connect_timeout + 5`` 当子进程超时传给 runner，
+    那是给「真实排查命令」的余量（连接 + 执行 + 收尾）；预检只跑 ``echo``，要的是卡面上
+    「超时 8s」的硬上限，所以这里忽略调用方传来的余量、统一用 ``timeout`` 截断子进程。
+    超时 → :class:`subprocess.TimeoutExpired` → :class:`SshExecutor._invoke` 翻成 ``note`` →
+    :func:`classify_preflight_failure` 归到「连接超时」。
+    """
+    from . import ssh as _ssh  # noqa: PLC0415 —— 与 resolve_executor 同一口径的局部导入
+
+    def runner(argv: Sequence[str], stdin_text: str | None, _ignored_limit: float, env: Mapping[str, str] | None):
+        return _ssh._default_runner(argv, stdin_text, float(timeout), env)
+
+    return runner
+
+
+def preflight_probe(
+    server: Mapping[str, Any],
+    *,
+    executor: Any,
+    timeout: float | None = None,
+) -> Any:
+    """对单台服务器跑一次真实连通性探针，返回 :class:`ops_agent.ssh.PreflightResult`。
+
+    探针 = 执行 :data:`ops_agent.ssh.PREFLIGHT_COMMAND`（``echo ops-agent-preflight``，
+    白名单内、无副作用）。``executor`` 由 :func:`run_preflight` 用 :func:`resolve_executor`
+    预先建好（本机 → :class:`LocalExecutor`，远端 → :class:`SshExecutor`，凭证不可用 →
+    :class:`UnavailableExecutor`），本函数只负责「跑 + 分类」，不开库、不取凭证。
+
+    ``ok`` 判定：``exit_code == 0`` 且 stdout 含 ``ops-agent-preflight``——光连上不够，
+    必须能执行一条只读命令才算通过（卡 t_380d9a50：「SSH 认证成功 + 能执行一条只读命令」）。
+    """
+    from . import ssh as _ssh  # noqa: PLC0415
+
+    limit = float(timeout) if timeout is not None else _ssh.PREFLIGHT_TIMEOUT
+    server_id = int(server.get("id") or 0)
+    name = str(server.get("name") or f"服务器#{server_id}").strip()
+    host = str(server.get("host") or "").strip() or "—"
+    started = time.monotonic()
+    try:
+        result = executor.run(_ssh.PREFLIGHT_COMMAND, timeout=limit)
+    except Exception as exc:  # noqa: BLE001 —— 探针炸了也要给可读原因，不能拖死预检
+        return _ssh.PreflightResult(
+            server_id, name, host, ok=False,
+            reason=f"探针异常：{type(exc).__name__}：{exc}",
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+    duration_ms = int((time.monotonic() - started) * 1000)
+    if result.ok and "ops-agent-preflight" in (result.stdout or ""):
+        return _ssh.PreflightResult(server_id, name, host, ok=True, reason="预检通过", duration_ms=duration_ms)
+    reason = _ssh.classify_preflight_failure(result.stderr, result.note)
+    return _ssh.PreflightResult(server_id, name, host, ok=False, reason=reason, duration_ms=duration_ms)
+
+
+#: 预检建执行器的入口。默认指向 :func:`resolve_executor`（生产：真实 SSH / 本机分流）。
+#:
+#: 单独留这个模块级名字、而不是在 :func:`run_preflight` 里直接调 ``resolve_executor``，
+#: 是为了让「排查引擎的执行器注入」（测试里 ``monkeypatch resolve_executor`` 模拟异常 /
+#: 慢 / 只读保护）**不影响预检**——预检永远走真实 SSH：连不上就是不建任务，不该被测试桩
+#: 绕过。``monkeypatch.setattr(diagnose, "resolve_executor", ...)`` 只改引擎路径，预检仍用
+#: 这里捕获的原始 :func:`resolve_executor`。需要整体替换预检时，直接 monkeypatch
+#: :func:`run_preflight`。
+preflight_executor_resolver: Any = resolve_executor
+
+
+def run_preflight(
+    con: sqlite3.Connection,
+    *,
+    tenant_id: int,
+    servers: Sequence[Mapping[str, Any]],
+    timeout: float | None = None,
+) -> list[Any]:
+    """逐台并发连通性预检（卡 t_380d9a50）：全部通过才该建任务。
+
+    顺序：
+    1. **串行** 用 :func:`resolve_executor` 给每台建执行器——要读 ``credentials``、
+       可能跑 age 解密，都是库/子进程操作，串行避免 sqlite 连接跨线程；
+    2. **并发** 跑 ``echo`` 探针（ThreadPoolExecutor），单台硬上限 ``timeout``，
+       总 wall-clock ≈ ``timeout``（不是 ``台数 × timeout``）；``as_completed`` 的超时
+       上限设成 ``台数 × timeout`` 兜底，单台卡死也不会拖死整个请求。
+
+    返回按 ``server_id`` 升序的 :class:`ops_agent.ssh.PreflightResult` 列表（含通过/失败的全部
+    台，调用方按 ``ok`` 分流）。空服务器清单 → 空列表（客户级排查且本租户没机器时，
+    预检无事可做，不拦任务）。
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: PLC0415
+
+    from . import ssh as _ssh  # noqa: PLC0415
+
+    limit = float(timeout) if timeout is not None else _ssh.PREFLIGHT_TIMEOUT
+    if not servers:
+        return []
+
+    # 1) 串行建执行器（库操作，不并发）
+    bound: list[tuple[Mapping[str, Any], Any]] = []
+    for srv in servers:
+        try:
+            executor = preflight_executor_resolver(
+                srv, tenant_id=int(tenant_id), con=con, timeout=limit, runner=_preflight_runner(limit)
+            )
+        except Exception as exc:  # noqa: BLE001 —— resolve_executor 理论上不抛（凭证失败返回 UnavailableExecutor），兜底
+            executor = UnavailableExecutor(note=f"无法初始化执行器：{type(exc).__name__}：{exc}")
+        bound.append((srv, executor))
+
+    # 2) 并发探针
+    results: list[Any] = []
+    workers = max(1, min(8, len(bound)))
+    overall_timeout = len(bound) * limit + 2.0  # 兜底：即使并发槽卡满也不无限等
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(preflight_probe, srv, executor=ex, timeout=limit) for srv, ex in bound]
+        for fut in as_completed(futures, timeout=overall_timeout):
+            results.append(fut.result())
+    results.sort(key=lambda r: int(getattr(r, "server_id", 0)))
+    return results
 
 
 # ------------------------------------------------------------------ 数据访问

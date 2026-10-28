@@ -280,7 +280,7 @@ def test_steps_are_appended_in_seq_order_and_replayable(client, app_env):
 
     head = client.get(f"/opsapi/tasks/{created['id']}/steps").json()
     assert [step["seq"] for step in head["steps"]] == seqs
-    assert head["steps"][0]["action"] == "plan"
+    assert head["steps"][0]["action"] == "preflight"  # 卡 t_380d9a50：建任务前先落预检步骤
 
 
 # ------------------------------------------------ 3. SSE 直推：实时 + 顺序 + 续传
@@ -386,8 +386,10 @@ def test_engine_exception_fails_the_step_and_finishes_the_task(client, monkeypat
     assert done["status"] == "failed", "引擎异常不能落成「已完成」"
     assert done["finished_at"], "失败也是终态，必须写 finished_at"
 
-    assert len(done["steps"]) == 1, f"只该留一条异常说明步骤，实际：{done['steps']}"
-    step = done["steps"][0]
+    # 预检步骤（卡 t_380d9a50，建任务前落）+ 一条引擎异常说明步骤
+    assert len(done["steps"]) == 2, f"只该有预检 + 一条异常说明步骤，实际：{done['steps']}"
+    assert done["steps"][0]["action"] == "preflight"
+    step = done["steps"][-1]  # 引擎异常落的是最后一条 check 步骤
     assert step["status"] == "failed", "引擎异常步骤不能标「已完成」"
     assert step["status_label"] == "失败"
     assert "执行器初始化失败" in step["output"]

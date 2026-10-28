@@ -381,3 +381,251 @@ def test_decision_and_fix_steps_carry_server_id_through_approval(_db):
     finally:
         con.close()
 
+
+# ----------------------------------------------------------- 连通性预检（卡 t_380d9a50）
+
+
+class _StubExecutor:
+    """按行为字典返回固定 ExecResult 的探针执行器，不真连机器。
+
+    用来给 :func:`diagnose.run_preflight` / :func:`diagnose.preflight_probe` 喂五种失败
+    形态（认证失败 / 连接超时 / 主机不可达 / 端口拒绝 / 主机指纹变化）与一种通过形态。
+    """
+
+    def __init__(self, behavior: str) -> None:
+        self.behavior = behavior
+        self.calls: list[str] = []
+
+    def run(self, command: str, *, timeout: float | None = None) -> diagnose.ExecResult:
+        self.calls.append(command)
+        b = self.behavior
+        if b == "ok":
+            return diagnose.ExecResult(command=command, stdout="ops-agent-preflight\n", exit_code=0)
+        if b == "no_marker":  # 连上了但没回标记串 → 不能算通过
+            return diagnose.ExecResult(command=command, stdout="ok", exit_code=0)
+        notes = {
+            "auth": "SSH 连接/认证失败：Permission denied (publickey).",
+            "timeout": "SSH 连接或执行超时（>8s），未拿到完整输出",
+            "refused": "SSH 连接/认证失败：ssh: connect to host 10.0.0.1 port 22: Connection refused",
+            "unreachable": "SSH 连接/认证失败：ssh: connect to host 10.0.0.1 port 22: No route to host",
+            "keychange": "SSH 连接/认证失败：WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!",
+        }
+        return diagnose.ExecResult(command=command, exit_code=None, note=notes[b])
+
+    run_approved = run
+
+
+def _server(sid: int, host: str = "10.0.0.1") -> dict:
+    return {"id": sid, "name": f"机器-{sid}", "host": host, "ssh_user": "ops", "port": 22}
+
+
+def test_classify_preflight_failure_distinguishes_five_categories():
+    """五类失败原因必须可区分（卡 t_380d9a50）：认证/超时/不可达/端口拒绝/指纹变化。"""
+    from ops_agent.ssh import classify_preflight_failure as classify
+
+    assert classify(None, "SSH 连接/认证失败：Permission denied (publickey).").startswith("认证失败")
+    assert "连接超时" in classify(None, "SSH 连接或执行超时（>8s），未拿到完整输出")
+    assert classify(None, "ssh: connect to host 10.0.0.1 port 22: No route to host").startswith("主机不可达")
+    assert classify(None, "ssh: connect to host 10.0.0.1 port 22: Connection refused").startswith("端口拒绝")
+    assert "指纹变化" in classify(None, "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+    # 空输出也得给可读原因，不能空串
+    assert classify(None, None) == "连接失败：未拿到任何输出"
+
+
+def test_preflight_probe_reason_has_no_plaintext_secret():
+    """reason 不含明文凭证：SshExecutor._invoke 先 redact(stderr/note, secret) 再交给分类器。
+
+    就算 ssh 把密钥内容回显到 stderr（最坏假设），预检原因里也只能是 ``***``，不能是明文。
+    分类器本身是「按子串归类」的透传函数，脱敏责任在执行器层——这条验的是整条链路。
+    """
+    import subprocess
+
+    from ops_agent import ssh
+
+    secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nhunter2-super-secret-key-material-here\n-----END-----"
+
+    def leaking_runner(argv, stdin, limit, env):  # noqa: ANN001
+        # 假设 ssh 把私钥一行回显到 stderr（真实 ssh 不会，这里压测脱敏）
+        return subprocess.CompletedProcess(argv, 255, stdout="", stderr=f"{secret} Permission denied (publickey).")
+
+    ex = ssh.SshExecutor(
+        _server(1, "10.0.0.7"),
+        credential=ssh.Credential(kind="key", secret=secret),
+        runner=leaking_runner,
+    )
+    result = diagnose.preflight_probe(_server(1, "10.0.0.7"), executor=ex)
+    assert result.ok is False
+    assert secret not in result.reason, f"预检原因泄露明文凭证：{result.reason}"
+    assert "hunter2-super-secret-key-material-here" not in result.reason
+    assert result.reason.startswith("认证失败"), f"私钥被拒应归到认证失败，实际：{result.reason}"
+
+
+def test_preflight_probe_passes_only_when_marker_present_in_stdout():
+    """光连上不够：stdout 必须含 ``ops-agent-preflight`` 才算通过（卡 t_380d9a50）。"""
+    ok = diagnose.preflight_probe(_server(1), executor=_StubExecutor("ok"))
+    assert ok.ok is True and ok.reason == "预检通过"
+    assert ok.server_id == 1 and ok.name == "机器-1" and ok.duration_ms >= 0
+
+    no_marker = diagnose.preflight_probe(_server(2), executor=_StubExecutor("no_marker"))
+    assert no_marker.ok is False, "连上但没回标记串不能算通过"
+    assert no_marker.reason, "不通过必须给可读原因"
+
+
+def test_preflight_probe_classifies_each_failure_kind():
+    """探针把执行器返回的失败翻成对应类别的原因（不含明文凭证）。"""
+    cases = {
+        "auth": "认证失败",
+        "timeout": "连接超时",
+        "refused": "端口拒绝",
+        "unreachable": "主机不可达",
+        "keychange": "指纹变化",
+    }
+    for behavior, needle in cases.items():
+        result = diagnose.preflight_probe(_server(1), executor=_StubExecutor(behavior))
+        assert result.ok is False, f"{behavior} 不该判通过"
+        assert needle in result.reason, f"{behavior} 应含「{needle}」，实际：{result.reason}"
+
+
+def test_preflight_probe_traps_executor_exception():
+    """执行器抛异常不能拖死预检：翻成可读原因、判不通过。"""
+
+    class _Explodes:
+        def run(self, command, *, timeout=None):  # noqa: ANN001
+            raise OSError("boom")
+
+        run_approved = run
+
+    result = diagnose.preflight_probe(_server(7), executor=_Explodes())
+    assert result.ok is False
+    assert "探针异常" in result.reason and "OSError" in result.reason
+
+
+def _bind_executors(monkeypatch, executors: dict[int, _StubExecutor]) -> None:
+    """把 preflight_executor_resolver 桩成「按 server_id 取预设执行器」。"""
+
+    def resolver(srv, *, tenant_id, con, timeout, runner):  # noqa: ANN001
+        return executors[int(srv["id"])]
+
+    monkeypatch.setattr(diagnose, "preflight_executor_resolver", resolver)
+
+
+def test_run_preflight_all_pass(monkeypatch):
+    """全部通过：返回全部台、ok=True、按 server_id 升序。"""
+    _bind_executors(monkeypatch, {1: _StubExecutor("ok"), 2: _StubExecutor("ok"), 3: _StubExecutor("ok")})
+    con = sqlite3.connect(":memory:")
+    try:
+        results = diagnose.run_preflight(
+            con, tenant_id=1, servers=[_server(2), _server(1), _server(3)]
+        )
+    finally:
+        con.close()
+    assert [r.server_id for r in results] == [1, 2, 3]
+    assert all(r.ok for r in results)
+
+
+def test_run_preflight_one_fails_others_unaffected(monkeypatch):
+    """一台失败不影响其余台探活（并发、互不拖累）：失败台 ok=False，其余 ok=True。"""
+    _bind_executors(monkeypatch, {1: _StubExecutor("ok"), 2: _StubExecutor("auth"), 3: _StubExecutor("ok")})
+    con = sqlite3.connect(":memory:")
+    try:
+        results = diagnose.run_preflight(
+            con, tenant_id=1, servers=[_server(1), _server(2), _server(3)]
+        )
+    finally:
+        con.close()
+    by_id = {r.server_id: r for r in results}
+    assert by_id[1].ok and by_id[3].ok
+    assert by_id[2].ok is False and by_id[2].reason.startswith("认证失败")
+
+
+def test_run_preflight_all_fail(monkeypatch):
+    """全部失败：每台都 ok=False、各有可读原因。"""
+    _bind_executors(
+        monkeypatch,
+        {1: _StubExecutor("auth"), 2: _StubExecutor("refused"), 3: _StubExecutor("unreachable")},
+    )
+    con = sqlite3.connect(":memory:")
+    try:
+        results = diagnose.run_preflight(
+            con, tenant_id=1, servers=[_server(1), _server(2), _server(3)]
+        )
+    finally:
+        con.close()
+    assert len(results) == 3 and all(not r.ok for r in results)
+
+
+def test_run_preflight_empty_servers_returns_empty():
+    """客户级排查但本租户没机器：预检无事可做、返回空列表（不拦任务）。"""
+    con = sqlite3.connect(":memory:")
+    try:
+        assert diagnose.run_preflight(con, tenant_id=1, servers=[]) == []
+    finally:
+        con.close()
+
+
+def test_run_preflight_runs_servers_concurrently_not_serially(monkeypatch):
+    """总 wall-clock ≈ 单台耗时（并发），不是台数 × 单台（串行累积）。"""
+    import subprocess
+    import time as _time
+
+    from ops_agent import ssh
+
+    delay = 0.35
+
+    def slow_runner(argv, stdin, limit, env):  # noqa: ANN001
+        _time.sleep(delay)
+        return subprocess.CompletedProcess(argv, 0, stdout="ops-agent-preflight\n", stderr="")
+
+    def resolver(srv, *, tenant_id, con, timeout, runner):  # noqa: ANN001
+        return ssh.SshExecutor(_server(int(srv["id"]), "10.0.0.7"), credential=ssh.Credential(kind="agent"), runner=slow_runner)
+
+    monkeypatch.setattr(diagnose, "preflight_executor_resolver", resolver)
+
+    con = sqlite3.connect(":memory:")
+    try:
+        servers = [_server(i, "10.0.0.7") for i in (1, 2, 3)]
+        start = _time.monotonic()
+        results = diagnose.run_preflight(con, tenant_id=1, servers=servers, timeout=delay + 2.0)
+        elapsed = _time.monotonic() - start
+    finally:
+        con.close()
+
+    assert all(r.ok for r in results), [r.reason for r in results]
+    # 三台各睡 delay；串行要 ~3×delay，并发应明显小于 2×delay
+    assert elapsed < delay * 2, f"预检没并发跑：{elapsed:.2f}s ≥ 2×{delay}s"
+
+
+def test_preflight_probe_real_ssh_timeout_is_classified(monkeypatch):
+    """真实 SshExecutor + 抛 TimeoutExpired 的 runner：归到「连接超时」，不真等 8s。"""
+    import subprocess
+
+    from ops_agent import ssh
+
+    def raising_runner(argv, stdin, limit, env):  # noqa: ANN001
+        raise subprocess.TimeoutExpired(cmd=list(argv), timeout=limit)
+
+    ex = ssh.SshExecutor(
+        _server(7, "10.0.0.7"), credential=ssh.Credential(kind="agent"), runner=raising_runner
+    )
+    result = diagnose.preflight_probe(_server(7, "10.0.0.7"), executor=ex, timeout=8)
+    assert result.ok is False
+    assert "连接超时" in result.reason
+
+
+def test_run_preflight_resolver_exception_falls_back_to_unavailable(monkeypatch):
+    """建执行器抛异常时兜底成 UnavailableExecutor：探针判不通过、给可读原因，不挂死。"""
+
+    def boom_resolver(srv, *, tenant_id, con, timeout, runner):  # noqa: ANN001
+        raise RuntimeError("age 解密失败")
+
+    monkeypatch.setattr(diagnose, "preflight_executor_resolver", boom_resolver)
+
+    con = sqlite3.connect(":memory:")
+    try:
+        results = diagnose.run_preflight(con, tenant_id=1, servers=[_server(1)])
+    finally:
+        con.close()
+    assert len(results) == 1
+    assert results[0].ok is False
+    assert "无法初始化执行器" in results[0].reason
+

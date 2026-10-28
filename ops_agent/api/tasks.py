@@ -47,11 +47,12 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import auth, diagnose, roles, store
+from .. import auth, diagnose, roles, servers, store
+from ..ssh import PREFLIGHT_COMMAND
 from ..diagnose import (
     APPROVAL_DECISIONS,
     STEP_APPROVAL,
@@ -451,12 +452,96 @@ def _list(tenant_id: int, limit: int, offset: int, allowed: list[int] | None = N
 # ---------------------------------------------------------------------- 路由
 
 
-@router.post("", status_code=201, summary="发起一次排查：建任务 + 后台开始执行，返回初始时间线")
-async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
+#: 预检失败的响应文案（前端只消费 422 文案，按它定位是哪台、什么原因）
+PREFLIGHT_FAILED_DETAIL = "服务器连通性检查未通过"
+
+#: 预检失败记的审计动作名（audit_logs.command）：与卡 t_380d9a50 验收口径一致
+PREFLIGHT_FAILED_AUDIT = "diagnose.preflight_failed"
+
+
+def _preflight_targets(
+    con: store.StoreConnection, *, tenant_id: int, server_id: int | None, allowed: list[int] | None
+) -> list[dict[str, Any]]:
+    """返回要预检的服务器行（完整字段，供 :func:`diagnose.run_preflight` 建执行器用）。
+
+    - ``server_id`` 给定 → 那一台（跨租户 / 不存在 / 未授权一律 404，与既有口径一致，
+      不泄露存在性）；
+    - ``server_id`` 为 ``None`` = 客户级排查 → 本租户在**角色授权范围内**的全部机器
+      （admin / single = 全部，member = 被授权的几台）。引擎客户级排查会逐台点名，
+      预检就把这些台全部验一遍——任意一台连不上都不该开工。
+    """
+    if server_id is not None:
+        repo = store.get_store().tasks
+        server = repo.find_server(con, tenant_id=tenant_id, server_id=server_id)
+        if server is None:
+            # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
+            raise HTTPException(status_code=404, detail=f"服务器不存在：{server_id}")
+        if allowed is not None and int(server["id"]) not in allowed:
+            # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
+            raise HTTPException(status_code=404, detail=f"服务器不存在：{server_id}")
+        return [server]
+    own = servers.list_servers(con, tenant_id=tenant_id)
+    if allowed is None:
+        return own
+    allowed_set = set(allowed)
+    return [srv for srv in own if int(srv["id"]) in allowed_set]
+
+
+def _preflight(
+    *, tenant_id: int, server_id: int | None, allowed: list[int] | None
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """连通性预检（建任务之前）：解析目标 + 真实 SSH 逐台并发探活。
+
+    返回 ``(目标服务器行, 预检结果列表)``。失败结果也原样返回，由调用方按 ``ok`` 分流——
+    预检本身不抛 422，留给 :func:`create_task` 在写完审计后统一回 ``JSONResponse``。
+
+    用读写连接（:func:`diagnose.connect`）是因为 :func:`diagnose.resolve_executor` 取凭证
+    走的就是这条路径，类型与生产一致；预检期间连接只用于建执行器（SELECT + 解密），
+    并发探针阶段不再碰库。
+    """
+    con = _connect_rw()
+    try:
+        targets = _preflight_targets(con, tenant_id=tenant_id, server_id=server_id, allowed=allowed)
+        results = diagnose.run_preflight(con, tenant_id=tenant_id, servers=targets)
+    finally:
+        con.close()
+    return targets, results
+
+
+def _record_preflight_failures(*, tenant_id: int, user_id: int, failed: list[Any]) -> None:
+    """预检失败：每台失败服务器记一条 ``diagnose.preflight_failed`` 审计（含 server_id 与原因）。
+
+    只写 ``audit_logs``（append-only），不落 ``tasks`` / ``task_steps`` / 报告——
+    预检失败时任务根本没建。审计失败不阻断 422 响应（日志问题不该让客户等）。
+    原因文案由 :func:`ops_agent.ssh.classify_preflight_failure` 给出，已脱敏、不含明文凭证。
+    """
+    con = _connect_rw()
+    try:
+        for r in failed:
+            diagnose._audit(  # noqa: SLF001 —— 复用 SAVEPOINT+audit.record 的既有口径
+                con,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                server_id=int(r.server_id),
+                command=PREFLIGHT_FAILED_AUDIT,
+                result=str(r.reason),
+            )
+        con.commit()
+    finally:
+        con.close()
+
+
+@router.post("", status_code=201, response_model=None, summary="发起一次排查：建任务 + 后台开始执行，返回初始时间线")
+async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any] | JSONResponse:
     """发起排查。
 
     server 版只有「被授权」的机器能发起：admin 隐含全部，member 只能对被授权的机器发起，
     未授权的机器与不存在的机器一样 404——排查会真的连上去执行命令，授权必须在这道拦住。
+
+    **连通性预检（看板卡 t_380d9a50）**：建任务之前先逐台真实 SSH 预检——执行
+    ``echo ops-agent-preflight``（无副作用、白名单内、8s 超时、并发）。全部通过才建任务；
+    任意一台失败 → 422 + 指名哪台什么原因，**不建任务、不进时间线、不出报告**，只记一条
+    ``diagnose.preflight_failed`` 审计。
     """
     tenant_id = _tenant(user)
     description = payload.description.strip()
@@ -464,19 +549,33 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
         raise HTTPException(status_code=422, detail="description 不能为空")
     allowed = roles.server_scope_for(user)
 
+    # 1) 建任务之前逐台真实 SSH 预检（连不上就不开工，卡 t_380d9a50）
+    targets, results = await run_in_threadpool(
+        _preflight, tenant_id=tenant_id, server_id=payload.server_id, allowed=allowed
+    )
+    failed = [r for r in results if not r.ok]
+    if failed:
+        # 失败：只记审计（不落 tasks / task_steps / 报告），再回 422 指名哪台什么原因
+        _record_preflight_failures(tenant_id=tenant_id, user_id=int(user.user_id), failed=failed)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": PREFLIGHT_FAILED_DETAIL,
+                "failed": [
+                    {"server_id": r.server_id, "name": r.name, "reason": r.reason}
+                    for r in failed
+                ],
+            },
+        )
+
+    # 2) 全部通过 → 建任务 + 把预检结果落成时间线步骤（每台一条 preflight，含耗时）
     con = _connect_rw()
     try:
         repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
         target_server_id: int | None = None
         if payload.server_id is not None:
-            server = repo.find_server(con, tenant_id=tenant_id, server_id=payload.server_id)
-            if server is None:
-                # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
-                raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
-            if allowed is not None and int(server["id"]) not in allowed:
-                # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
-                raise HTTPException(status_code=404, detail=f"服务器不存在：{payload.server_id}")
-            target_server_id = int(server["id"])
+            # 预检已校验过存在 + 授权，这里只取 id（targets[0] 即所选那台）
+            target_server_id = int(targets[0]["id"])
         task_id = repo.insert(
             con,
             tenant_id=tenant_id,
@@ -486,6 +585,15 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
             status=TASK_RUNNING,
             created_at=_now(),
         )
+        for r in results:
+            diagnose._insert_step(  # noqa: SLF001 —— 同一模块族的落库口径，避免两份实现
+                con,
+                task_id=task_id,
+                action=diagnose.STEP_PREFLIGHT,
+                command=PREFLIGHT_COMMAND,
+                output=f"连通性预检通过：{PREFLIGHT_COMMAND}（耗时 {int(r.duration_ms)}ms）",
+                server_id=int(r.server_id),
+            )
         con.commit()
     finally:
         con.close()

@@ -29,8 +29,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from ops_agent import auth, config, db, roles
+from ops_agent import auth, config, db, diagnose, roles
 from ops_agent.app import create_app
+from ops_agent.ssh import PreflightResult
 
 PASSWORD = "role-servers-password"
 
@@ -58,6 +59,22 @@ def _hash() -> str:
 
 def _iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _stub_preflight_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """把连通性预检桩成「全部通过」。
+
+    本文件验的是角色授权边界，机器都是 10.0.x 且没有真 SSH/凭证——预检桩掉，
+    才不会把「授权通过」误判成「连不上 422」。
+    """
+
+    def _ok(con, *, tenant_id, servers, timeout=None):  # noqa: ANN001
+        return [
+            PreflightResult(int(s["id"]), str(s["name"]), str(s["host"]), True, "预检通过", 0)
+            for s in servers
+        ]
+
+    monkeypatch.setattr(diagnose, "run_preflight", _ok)
 
 
 @pytest.fixture()
@@ -327,8 +344,10 @@ def test_member_tasks_are_filtered(world):
     assert member.get(f"/opsapi/tasks/{task_ids[0]}").status_code == 200  # 已授权
 
 
-def test_task_on_unauthorized_server_is_404(world):
+def test_task_on_unauthorized_server_is_404(world, monkeypatch):
     """发起排查到未授权的机器是 404：排查会真的连上去执行命令，这道必须拦住。"""
+    # 这台验的是授权边界，不是连通性；机器是 10.0.1.x 没有真 SSH，预检桩成全通过
+    _stub_preflight_ok(monkeypatch)
     boss = _login("boss")
     _grant(boss, "member", [1])
 
