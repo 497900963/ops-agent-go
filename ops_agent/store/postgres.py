@@ -1555,6 +1555,9 @@ class PostgresStore(Store):
                         f"（应用继续用非 superuser 的 OPS_AGENT_DB_URL）。"
                     ) from exc
                 raise
+            # 系统级审计事件可记 tenant_id=NULL（卡 t_5b50a996）：老库 tenant_id 仍
+            # NOT NULL 就地放宽；fresh DB 的 bootstrap 已经建出可空列，这里是 no-op。
+            _migrate_audit_logs_tenant_id_nullable(wrapper)
             self.ensure_append_only(wrapper)  # 幂等兜底：只跑 init-db 也必须拿到 append-only
             log.info("Postgres init_db 完成（%.2fs）", time.monotonic() - started)
         except BaseException as exc:
@@ -1732,6 +1735,31 @@ def _trigger_names(con: StoreConnection) -> list[str]:
 
 def _missing_append_only_triggers(con: StoreConnection) -> set[str]:
     return set(APPEND_ONLY_TRIGGERS - set(_trigger_names(con)))
+
+
+def _migrate_audit_logs_tenant_id_nullable(con: StoreConnection) -> bool:
+    """老库升级 ``audit_logs.tenant_id`` 可空：Postgres 就地 ``DROP NOT NULL``。
+
+    系统级（不属于任何租户的）审计事件要能记 ``tenant_id = NULL``（看板卡 t_5b50a996）。
+    在**安装者连接**上跑（:meth:`PostgresStore.init_db` 里）：``ALTER TABLE`` 要求表
+    所有权，应用角色通常不是 owner，运行期连接改不动。
+
+    - **表 / 列不存在**（fresh DB）：``information_schema.columns`` 查无行，
+      bootstrap 已经建出可空列，直接跳过；
+    - **is_nullable 已是 'YES'**：跳过（幂等，重复 ``init-db`` 不动数据）；
+    - **否则**（'NO'）：``ALTER TABLE ... DROP NOT NULL``。
+
+    返回 True 表示这次真的改了列（老库升级），口径与 SQLite 侧的同名函数一致。
+    """
+    row = con.execute(
+        "SELECT is_nullable FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name = 'audit_logs' "
+        "AND column_name = 'tenant_id'"
+    ).fetchone()
+    if row is None or row[0] == "YES":
+        return False
+    con.execute("ALTER TABLE public.audit_logs ALTER COLUMN tenant_id DROP NOT NULL")
+    return True
 
 
 class UrlPath(Path):

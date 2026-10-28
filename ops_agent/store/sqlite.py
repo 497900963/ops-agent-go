@@ -281,6 +281,92 @@ def _migrate_task_servers(con: StoreConnection) -> bool:
     return True
 
 
+#: 老库升级 audit_logs.tenant_id 可空（看板卡 t_5b50a996）：系统级（不属于任何租户的）
+#: 审计事件要能记 ``tenant_id = NULL``。SQLite 不能就地 ``DROP NOT NULL``，只能重建表；
+#: 重建 DDL 与 :data:`SCHEMA_SQL` 的 audit_logs 段一致（tenant_id 可空 + 保留 FK），
+#: 确保重建后的列序 / 类型 / 外键与新建库逐字相同。
+_AUDIT_LOGS_REBUILD_DDL = """
+CREATE TABLE audit_logs_new (
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    user_id INTEGER,
+    server_id INTEGER,
+    command TEXT,
+    result TEXT,
+    created_at TEXT
+)
+"""
+
+#: 重建后 ``DROP TABLE`` 会把旧索引一起删掉，这里按 :data:`SCHEMA_SQL` 原样补回
+#: （``IF NOT EXISTS`` 幂等）。触发器不用在这里管——随后 :meth:`SqliteStore.init_db`
+#: 里的 :meth:`SqliteStore.ensure_append_only` 会重装（``DROP TABLE`` 也删掉了它们）。
+_AUDIT_LOGS_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created "
+    "ON audit_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time "
+    "ON audit_logs(server_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_time "
+    "ON audit_logs(created_at)",
+)
+
+#: 重建时逐列拷贝的列名，与 :data:`SCHEMA_SQL` 的 audit_logs 段一致：
+#: 按列名直插，不重排、不改值（行数据一个字节都不动）。
+_AUDIT_LOGS_COLUMNS = "id, tenant_id, user_id, server_id, command, result, created_at"
+
+
+def _migrate_audit_logs_tenant_id_nullable(con: StoreConnection) -> bool:
+    """老库升级 ``audit_logs.tenant_id`` 可空：SQLite 不能就地 DROP NOT NULL，重建表。
+
+    系统级（不属于任何租户）审计事件要能记 ``tenant_id = NULL``（看板卡 t_5b50a996）。
+    ``CREATE TABLE IF NOT EXISTS`` 不会改已有表的列，所以老库里 tenant_id 仍是
+    ``NOT NULL`` 的表必须显式重建：
+
+    - **表不存在**（fresh DB）：bootstrap 已经建出可空列，直接跳过；
+    - **tenant_id 已可空**：跳过（幂等，重复 ``init-db`` 不动数据）；
+    - **否则**：建 ``audit_logs_new``（tenant_id 可空 + 保留 FK）→ 全量逐列拷贝 →
+      ``DROP`` 旧表 → ``RENAME`` 回 ``audit_logs`` → 补回索引。触发器由随后的
+      :meth:`SqliteStore.ensure_append_only` 重装（``DROP TABLE`` 会一并删掉它们）。
+
+    重建包在事务里：SQLite 的 DDL 不自动开事务，半路失败（如拷贝撞约束）回滚，
+    不留半张表、也不丢旧表数据。**绝不重排/改写行数据**——拷贝是逐列 SELECT 直插。
+
+    返回 True 表示这次真的重建了表（老库升级），口径与 :func:`_migrate_users_role` 一致。
+    """
+    # 表不存在（fresh DB）→ bootstrap 已经建出可空列，跳过
+    if con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_logs'"
+    ).fetchone() is None:
+        return False
+    # PRAGMA table_info 每行：(cid, name, type, notnull, dflt_value, pk)
+    notnull = None
+    for row in con.execute("PRAGMA table_info(audit_logs)"):
+        if row[1] == "tenant_id":
+            notnull = bool(row[3])
+            break
+    if not notnull:  # 列不存在或已可空：都不需要重建
+        return False
+    own_transaction = not con.in_transaction
+    if own_transaction:
+        con.execute(con.dialect.begin_statement)
+    try:
+        con.execute(_AUDIT_LOGS_REBUILD_DDL)
+        con.execute(
+            f"INSERT INTO audit_logs_new ({_AUDIT_LOGS_COLUMNS}) "
+            f"SELECT {_AUDIT_LOGS_COLUMNS} FROM audit_logs"
+        )
+        con.execute("DROP TABLE audit_logs")
+        con.execute("ALTER TABLE audit_logs_new RENAME TO audit_logs")
+        for ddl in _AUDIT_LOGS_INDEX_DDL:
+            con.execute(ddl)
+    except BaseException:
+        if own_transaction:
+            con.execute(con.dialect.rollback_statement)
+        raise
+    if own_transaction:
+        con.execute(con.dialect.commit_statement)
+    return True
+
+
 # ---------------------------------------------------------------------- 连接
 
 
@@ -406,6 +492,7 @@ class SqliteStore(Store):
             _migrate_users_role(con)
             _migrate_task_steps_server_id(con)  # 跨机器排查：task_steps.server_id
             _migrate_task_servers(con)  # 多选服务器排查：老任务按 server_id 回填 task_servers
+            _migrate_audit_logs_tenant_id_nullable(con)  # 系统级审计事件可记 tenant_id=NULL
             # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
             # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
             # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。

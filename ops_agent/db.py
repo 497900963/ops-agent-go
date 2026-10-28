@@ -69,7 +69,12 @@ def init_db(path: str | Path | None = None) -> Path:
 # - ``users.role``           → 卡 t_2dec723c：补列并把迁移前的账号全部置 admin；
 # - ``task_steps.server_id`` → 卡 t_3e93b993：跨机器排查要记「步骤在哪台机器上跑的」。
 #   只补列不回填——老步骤的执行机器无从考证，一律留 ``NULL``（= 客户级/未指定），
-#   历史时间线照旧可读，不编造「都在起始机器上跑的」假事实。
+#   历史时间线照旧可读，不编造「都在起始机器上跑的」假事实；
+# - ``audit_logs.tenant_id`` → 卡 t_5b50a996：改为可空，系统级（不属于任何租户的）
+#   审计事件才能记 ``NULL``。SQLite 就地不能 ``DROP NOT NULL``，重建表（建新表 → 拷贝
+#   → DROP → RENAME，逐列直插不改行数据）；Postgres 就地 ``DROP NOT NULL``。
+#   两条后端都幂等：tenant_id 已可空 / 表不存在（fresh DB 的 bootstrap 已建出可空列）
+#   都是 no-op，重复 ``init-db`` 不动数据。
 #
 # 两段都幂等：列已存在就什么都不做，重复 ``init-db`` 不动数据。新列一律追加在表尾，
 # 保证迁移后的老库与新建库的列顺序逐字一致（tests/test_db.py 逐字断言列顺序）。

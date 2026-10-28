@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS task_steps(
 );
 
 -- 审计日志（append-only，只插不改；差异化卖点的落地）
+-- tenant_id 刻意**可空**（卡 t_5b50a996）：系统级（不属于任何租户的）审计事件记 NULL；
+-- NULL 不违反下方 FK（NULL 不参与外键约束）。老库从 NOT NULL 迁到可空见 store.sqlite 的
+-- _migrate_audit_logs_tenant_id_nullable。
 CREATE TABLE IF NOT EXISTS audit_logs(
     id INTEGER PRIMARY KEY,
     tenant_id INTEGER REFERENCES tenants(id),
