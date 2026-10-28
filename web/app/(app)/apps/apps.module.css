@@ -1,0 +1,382 @@
+/**
+ * /apps 应用与服务页的页面级样式（卡 t_381ea3d6）。
+ *
+ * 只补 globals.css 没有的类——通用类（.panel / .page-head / .data-table / .badge /
+ * .btn / .modal-* / .field / .input / .section-* / .empty / .error-banner 等）一律
+ * 沿用上游控制台那套，不重画。这里只负责：
+ *   1. 详情抽屉（右侧滑入，遮罩 + 面板）
+ *   2. 依赖分组展示（机器与容器 / 依赖的服务 / 中间件）
+ *   3. 新建/编辑弹窗的加宽（依赖录入字段多，比通用 .modal-card 宽）
+ *   4. 依赖选择行（机器多选 + 容器名内联输入；中间件/日志路径的可增删行）
+ *   5. 窄屏（≤720px）列表转卡片
+ */
+
+/* ── 详情抽屉（右侧滑入） ─────────────────────────────────────────────────── */
+
+.drawerBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 38;
+  background: rgba(3, 6, 12, 0.6);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 39;
+  width: min(100%, 560px);
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  gap: 0;
+  border-left: 1px solid var(--border-strong);
+  background: linear-gradient(165deg, rgba(15, 24, 38, 0.98), rgba(9, 15, 24, 0.98));
+  box-shadow: -30px 0 80px rgba(0, 0, 0, 0.5);
+  animation: drawer-in 200ms ease-out;
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.drawerHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.drawerTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+}
+
+.drawerSub {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.drawerBody {
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px 28px;
+  display: grid;
+  gap: 18px;
+  align-content: start;
+}
+
+/* ── 详情里的字段行 ─────────────────────────────────────────────────────── */
+
+.detailRow {
+  display: grid;
+  gap: 5px;
+}
+
+.detailLabel {
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.detailValue {
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+/* 依赖分组（机器与容器 / 依赖的服务 / 中间件）：一组一个小面板块 */
+.depGroup {
+  display: grid;
+  gap: 8px;
+}
+
+.depGroupHead {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.depGroupTitle {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-soft);
+}
+
+.depItem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(10, 16, 26, 0.5);
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.mono {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.depItemTag {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+/* 日志路径：等宽代码块 */
+.logPath {
+  margin: 0;
+  padding: 8px 11px;
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  border-radius: 9px;
+  background: rgba(6, 10, 17, 0.78);
+  color: #cfe8ff;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+/* ── 新建 / 编辑弹窗（加宽） ─────────────────────────────────────────────── */
+
+.modalWide {
+  width: min(100%, 760px);
+  max-height: min(100vh - 40px, 820px);
+}
+
+/* 表单分节：依赖机器 / 依赖服务 / 中间件 / 日志路径 */
+.formSection {
+  display: grid;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 16, 26, 0.42);
+}
+
+.formSectionHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.formSectionTitle {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-soft);
+}
+
+.formSectionNote {
+  margin: 0;
+  color: var(--faint);
+  font-size: 10px;
+}
+
+/* 依赖机器：勾选行 + 容器名内联输入 */
+.serverDepRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(9, 15, 24, 0.5);
+}
+
+.serverDepRow .serverLabel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.serverDepRow .serverLabel code {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.serverDepRow .containerInput {
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: rgba(6, 10, 17, 0.7);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.serverDepRow .containerInput:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* 中间件 / 日志路径的可增删行 */
+.depInputRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 92px 32px;
+  gap: 7px;
+  align-items: center;
+}
+
+.depInputRow .input,
+.depInputRow textarea.input {
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+}
+
+.depInputRow .removeBtn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+.depInputRow .removeBtn:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.42);
+  background: rgba(251, 113, 133, 0.12);
+  color: #ffc9d2;
+}
+
+.addRowBtn {
+  justify-self: start;
+}
+
+/* 服务多选（勾选网格） */
+.servicePickGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 6px;
+}
+
+.servicePick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(9, 15, 24, 0.5);
+  font-size: 11.5px;
+  color: var(--text-soft);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.servicePick:hover {
+  border-color: var(--border-strong);
+  background: rgba(17, 27, 42, 0.7);
+}
+
+.servicePick input {
+  accent-color: var(--cyan);
+}
+
+.servicePick small {
+  color: var(--faint);
+  font-size: 10px;
+  margin-left: auto;
+}
+
+/* 健康地址状态徽标的小圆点（复用 .badge，这里只做定位辅助） */
+.healthDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: 0 0 auto;
+}
+
+/* ── 宽窄屏切换：宽屏表格 / 窄屏卡片（同一份数据两种画法） ────────────────── */
+
+.desktopTable {
+  display: block;
+}
+
+.mobileCards {
+  display: none;
+}
+
+/* ── 窄屏：列表转卡片 ─────────────────────────────────────────────────────── */
+
+@media (max-width: 720px) {
+  .drawer {
+    width: 100%;
+    border-left: 0;
+  }
+
+  .desktopTable {
+    display: none;
+  }
+
+  .mobileCards {
+    display: grid;
+    gap: 10px;
+  }
+
+  .drawerHead {
+    padding: 16px 16px 12px;
+  }
+
+  .drawerBody {
+    padding: 14px 16px 24px;
+  }
+
+  .modalWide {
+    width: 100%;
+  }
+
+  .serverDepRow {
+    grid-template-columns: 1fr;
+  }
+
+  .serverDepRow .containerInput {
+    width: 100%;
+  }
+
+  .depInputRow {
+    grid-template-columns: 1fr 1fr 32px;
+  }
+
+  .depInputRow .input:nth-child(1) {
+    grid-column: 1 / -1;
+  }
+
+  .depInputRow .removeBtn {
+    justify-self: end;
+  }
+}

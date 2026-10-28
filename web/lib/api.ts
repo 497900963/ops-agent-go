@@ -453,3 +453,125 @@ export async function testModel(id: number): Promise<ModelTestResult> {
     method: "POST",
   });
 }
+
+// ------------------------------------------------------------------ 业务资产：应用与服务
+//
+// 卡 t_381ea3d6（前端）：`/apps` 应用与服务页。数据源为 B1（卡 t_809dd1cf）的服务表 +
+// 服务列表/详情/新建/编辑/删除 API，全部挂在 `/opsapi/services*` 下；字段口径由
+// t_d2700c9e 定，这里只照抄后端下发的形状。
+//
+// 前端**不做业务判断、不自己造字段**：依赖数、健康状态、错误文案（409 重名 / 422 校验）
+// 全部由后端下发。探活按钮依赖 t_10b04ab7 的探测接口——接口未落地时页面隐藏该按钮
+// （见 AppsView），这里不声明探活调用，也不留假数据。
+//
+// 服务依赖的机器在详情里按「所在机器与容器」展示，录入时在选中机器的行内补容器名，
+// 所以请求体的 `servers` 是 `{server_id, container_name}` 数组（不是裸 id 数组）。
+
+/** 服务依赖计数（列表「依赖数」一列：机器·服务·中间件）。 */
+export type ServiceDepCounts = {
+  servers: number;
+  services: number;
+  middleware: number;
+};
+
+/** 服务依赖的机器（详情「所在机器与容器」）。 */
+export type ServiceServerDep = {
+  server_id: number;
+  server_name: string | null;
+  host: string;
+  port: number;
+  container_name: string | null;
+};
+
+/** 服务依赖的另一个服务。 */
+export type ServiceServiceDep = {
+  id: number;
+  name: string;
+  kind: string;
+};
+
+/** 中间件依赖（name / host:port）。 */
+export type ServiceMiddlewareDep = {
+  id: number | null;
+  name: string;
+  host: string;
+  port: number;
+};
+
+/** `GET /opsapi/services` 列表行。 */
+export type ServiceRow = {
+  id: number;
+  name: string;
+  kind: string;
+  env: string;
+  health_url: string | null;
+  health_status: string | null;
+  dep_counts: ServiceDepCounts;
+  updated_at: string;
+};
+
+/** `GET /opsapi/services` 响应。 */
+export type ServiceListResponse = {
+  services: ServiceRow[];
+  count: number;
+};
+
+/** `GET /opsapi/services/{id}` 详情（列表行 + 依赖明细）。 */
+export type ServiceDetail = ServiceRow & {
+  created_at: string;
+  log_paths: string[];
+  servers: ServiceServerDep[];
+  services: ServiceServiceDep[];
+  middleware: ServiceMiddlewareDep[];
+};
+
+/** 新建 / 编辑请求体（与 B1 模型一一对应，见 t_d2700c9e 字段口径）。 */
+export type ServiceInput = {
+  name: string;
+  kind: string;
+  env: string;
+  health_url: string;
+  log_paths: string[];
+  /** 依赖的机器（多选）+ 每台机器可带一个容器名（可空串表示裸机）。 */
+  servers: Array<{ server_id: number; container_name: string }>;
+  /** 依赖的其他服务（多选，服务 id）。 */
+  service_ids: number[];
+  /** 中间件（手填 name / host / port）。 */
+  middleware: Array<{ name: string; host: string; port: number }>;
+};
+
+/** 服务列表。 */
+export async function listServices(): Promise<ServiceListResponse> {
+  return apiFetch<ServiceListResponse>("/services");
+}
+
+/** 服务详情（依赖明细）。 */
+export async function getService(id: number): Promise<ServiceDetail> {
+  const body = await apiFetch<{ service: ServiceDetail }>(`/services/${encodeURIComponent(id)}`);
+  return body.service;
+}
+
+/** 新建服务。 */
+export async function createService(input: ServiceInput): Promise<ServiceDetail> {
+  const body = await apiFetch<{ service: ServiceDetail }>("/services", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return body.service;
+}
+
+/** 编辑服务（整体替换依赖，后端幂等）。 */
+export async function updateService(id: number, input: ServiceInput): Promise<ServiceDetail> {
+  const body = await apiFetch<{ service: ServiceDetail }>(
+    `/services/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+  return body.service;
+}
+
+/** 删除服务（软删；同名可再建）。 */
+export async function deleteService(id: number): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/services/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}

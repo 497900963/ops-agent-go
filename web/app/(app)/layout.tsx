@@ -43,6 +43,7 @@ type Kicker = { prefix: string; kicker: string; title: string; singleTitle?: str
 /** 各路由的顶栏眉标（与导航定义同源）；`singleTitle` 是单机版叫法 */
 const KICKERS: Kicker[] = [
   { prefix: "/servers/", kicker: "SERVER FLEET", title: "服务器" },
+  { prefix: "/apps/", kicker: "APP ASSETS", title: "业务资产" },
   { prefix: "/users/", kicker: "USERS", title: "用户" },
   { prefix: "/tenants/", kicker: "TENANTS", title: "租户", singleTitle: "客户" },
   { prefix: "/diagnose/", kicker: "SMART DIAGNOSE", title: "智能排查" },

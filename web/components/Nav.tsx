@@ -40,6 +40,10 @@ export type NavItem = {
 export const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "总览", hint: "机器与告警", icon: "grid" },
   { href: "/servers/", label: "服务器", hint: "纳管与凭证", icon: "server" },
+  // 业务资产（卡 t_381ea3d6）：应用与服务页——列表 / 详情 / 依赖录入。
+  // 放在「服务器」之后、「智能排查」之前：排查要从资产里选目标，属于业务入口这一层。
+  // member 也能进（只读），所以不加 adminOnly。
+  { href: "/apps/", label: "业务资产", hint: "应用与服务", icon: "task" },
   {
     href: "/users/",
     label: "用户",
