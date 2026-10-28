@@ -1803,8 +1803,18 @@ class PostgresAuditLogRepository(AuditLogRepository):
         server_id: int | None,
         since: str | None,
         until: str | None,
+        include_global: bool = True,
     ) -> tuple[str, list[Any]]:
-        clauses = ["a.tenant_id = ?"]
+        # 系统级审计事件（tenant_id IS NULL）是全局事件，每个租户的视图都要能看到
+        # （看板卡 t_f9cbc704）：默认谓词放宽成「本租户 OR 全局」。RLS 那道门也已经
+        # 同步放宽（schema_pg.sql 的 audit_logs tenant_isolation），这里只是让它走索引。
+        # include_global=False 时回到严格的 tenant_id = ?（调用方显式要求只看自己的行）。
+        tenant_clause = (
+            "a.tenant_id = ?"
+            if not include_global
+            else "(a.tenant_id = ? OR a.tenant_id IS NULL)"
+        )
+        clauses = [tenant_clause]
         params: list[Any] = [int(tenant_id)]
         if server_id is not None:
             clauses.append("a.server_id = ?")

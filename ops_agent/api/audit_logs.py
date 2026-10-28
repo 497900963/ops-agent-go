@@ -17,6 +17,9 @@
    （账号或机器已删）时前端回退显示 ``用户#id`` / ``服务器#id``，不隐藏该行。
 4. 所有查询都带 ``tenant_id``，取值来自会话（``Depends(current_user)``），
    不接受前端传入（租户隔离）。
+5. 系统级审计事件（``tenant_id IS NULL``）是全局事件（看板卡 t_f9cbc704）：
+   默认包含在每个租户的视图里（谓词 ``tenant_id = ? OR tenant_id IS NULL``）；
+   调用方传 ``include_global=False`` 才只看本租户自己的行。
 """
 
 from __future__ import annotations
@@ -77,15 +80,26 @@ def query_logs(
     until: str | None = None,
     limit: int = DEFAULT_LIMIT,
     offset: int = 0,
+    include_global: bool = True,
 ) -> dict[str, Any]:
     """读一页审计日志（按时间倒序：最新一条在最上面）+ 总数 + 服务器下拉选项。
+
+    ``include_global=True``（默认）时把系统级（``tenant_id IS NULL``）的全局审计
+    事件也一并返回——它们是所有租户都该看到的；``False`` 只看本租户自己的行。
 
     SQL 在仓储层（``store.AuditLogRepository``）：接口层不拼查询、不认占位符。
     """
     repo = store.get_store().audit_logs
     con = store.connect_readonly()  # mode=ro：写不进去，页面也不提供写入口
     try:
-        total = repo.count(con, tenant_id=tenant_id, server_id=server_id, since=since, until=until)
+        total = repo.count(
+            con,
+            tenant_id=tenant_id,
+            server_id=server_id,
+            since=since,
+            until=until,
+            include_global=include_global,
+        )
         rows = repo.list_page(
             con,
             tenant_id=tenant_id,
@@ -94,6 +108,7 @@ def query_logs(
             until=until,
             limit=limit,
             offset=offset,
+            include_global=include_global,
         )
         servers = repo.server_options(con, tenant_id=tenant_id)
     finally:
@@ -117,6 +132,11 @@ async def list_audit_logs(
     until: str | None = Query(None, description="结束时间（含）：YYYY-MM-DD 或 ISO8601"),
     limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description=f"每页条数（默认 {DEFAULT_LIMIT}，上限 {MAX_LIMIT}）"),
     offset: int = Query(0, ge=0, description="翻页偏移"),
+    include_global: bool = Query(
+        True,
+        description="是否同时返回系统级（tenant_id IS NULL）的全局审计事件。"
+        "默认 True：全局事件对每个租户的视图都可见；传 False 只看本租户自己的行。",
+    ),
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
     """按租户读 ``audit_logs``：支持按服务器 + 时间范围筛选，只读。
@@ -140,6 +160,7 @@ async def list_audit_logs(
         until=until_norm,
         limit=limit,
         offset=offset,
+        include_global=include_global,
     )
     return {
         "source": "audit_logs",
@@ -148,6 +169,7 @@ async def list_audit_logs(
             "server_id": server_id,
             "since": since_norm,
             "until": until_norm,
+            "include_global": include_global,
         },
         "timezone": "UTC",
         **page,

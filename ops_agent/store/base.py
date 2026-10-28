@@ -397,8 +397,13 @@ class AuditLogRepository(ABC):
         server_id: int | None = None,
         since: str | None = None,
         until: str | None = None,
+        include_global: bool = True,
     ) -> int:
-        """按租户（可叠服务器 / 时间范围）数总条数，给翻页用。"""
+        """按租户（可叠服务器 / 时间范围）数总条数，给翻页用。
+
+        ``include_global=True``（默认）时同时数系统级（``tenant_id IS NULL``）的
+        全局审计事件——它们是所有租户都该看到的；``False`` 只数本租户自己的行。
+        """
 
     @abstractmethod
     def list_page(
@@ -411,8 +416,13 @@ class AuditLogRepository(ABC):
         until: str | None = None,
         limit: int,
         offset: int,
+        include_global: bool = True,
     ) -> list[dict[str, Any]]:
-        """读一页（按时间倒序，最新在上）；带 user / server 名称的 LEFT JOIN。"""
+        """读一页（按时间倒序，最新在上）；带 user / server 名称的 LEFT JOIN。
+
+        ``include_global`` 语义同 :meth:`count`：默认把系统级（``tenant_id IS NULL``）
+        的全局事件一并返回；``False`` 时只看本租户自己的行。
+        """
 
     @abstractmethod
     def server_options(

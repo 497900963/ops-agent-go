@@ -452,9 +452,11 @@ class SqliteStore(Store):
 
 #: 审计列表字段（与页面列一一对应：操作人 / 时间 / 服务器 / 命令 / 结果）
 #: 和下面的 JOIN 从 ``api/audit_logs.py`` 原样搬来，文本逐字节不变。
+#: tenant_id 单独带出来（不参与 JOIN）：系统级事件为 NULL，前端按 null 而不是 0 显示。
 SELECT_COLUMNS = """
     a.id            AS id,
     a.created_at    AS created_at,
+    a.tenant_id     AS tenant_id,
     a.user_id       AS user_id,
     u.username      AS username,
     a.server_id     AS server_id,
@@ -474,7 +476,8 @@ FROM_JOINS = """
 class SqliteAuditLogRepository(AuditLogRepository):
     """审计日志仓储（SQLite）。
 
-    写路径只有一条 INSERT；读路径全部带 ``tenant_id``（多租户隔离）。
+    写路径只有一条 INSERT；读路径全部带 ``tenant_id``（多租户隔离），默认同时
+    包含系统级（``tenant_id IS NULL``）的全局事件——它们属于每个租户的视图。
     这里没有 UPDATE / DELETE 方法，``tests/test_audit_append_only.py`` 的静态扫描也守着。
     """
 
@@ -485,8 +488,17 @@ class SqliteAuditLogRepository(AuditLogRepository):
         server_id: int | None,
         since: str | None,
         until: str | None,
+        include_global: bool = True,
     ) -> tuple[str, list[Any]]:
-        clauses = ["a.tenant_id = ?"]
+        # 系统级审计事件（tenant_id IS NULL）是全局事件，每个租户的视图都要能看到
+        # （看板卡 t_f9cbc704）：默认谓词放宽成「本租户 OR 全局」。
+        # include_global=False 时回到严格的 tenant_id = ?（调用方显式要求只看自己的行）。
+        tenant_clause = (
+            "a.tenant_id = ?"
+            if not include_global
+            else "(a.tenant_id = ? OR a.tenant_id IS NULL)"
+        )
+        clauses = [tenant_clause]
         params: list[Any] = [int(tenant_id)]
         if server_id is not None:
             clauses.append("a.server_id = ?")
@@ -525,8 +537,12 @@ class SqliteAuditLogRepository(AuditLogRepository):
         server_id: int | None = None,
         since: str | None = None,
         until: str | None = None,
+        include_global: bool = True,
     ) -> int:
-        where, params = self._where(tenant_id=tenant_id, server_id=server_id, since=since, until=until)
+        where, params = self._where(
+            tenant_id=tenant_id, server_id=server_id, since=since, until=until,
+            include_global=include_global,
+        )
         return int(_scalar(con, f"SELECT COUNT(*) {FROM_JOINS} WHERE {where}", params))
 
     def list_page(
@@ -539,8 +555,12 @@ class SqliteAuditLogRepository(AuditLogRepository):
         until: str | None = None,
         limit: int,
         offset: int,
+        include_global: bool = True,
     ) -> list[dict[str, Any]]:
-        where, params = self._where(tenant_id=tenant_id, server_id=server_id, since=since, until=until)
+        where, params = self._where(
+            tenant_id=tenant_id, server_id=server_id, since=since, until=until,
+            include_global=include_global,
+        )
         rows = con.execute(
             f"SELECT {SELECT_COLUMNS} {FROM_JOINS} WHERE {where} "
             "ORDER BY a.created_at DESC, a.id DESC LIMIT ? OFFSET ?",

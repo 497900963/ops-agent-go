@@ -98,6 +98,7 @@ def test_lists_five_columns_from_audit_logs(client):
     assert set(newest) == {
         "id",
         "created_at",
+        "tenant_id",
         "user_id",
         "username",
         "server_id",
@@ -106,6 +107,8 @@ def test_lists_five_columns_from_audit_logs(client):
         "command",
         "result",
     }
+    # 本租户自己的行：tenant_id 是本租户 id，不是 0 也不是 null
+    assert newest["tenant_id"] == 1
     assert newest["command"] == "uptime"
     assert newest["username"] is None  # 该行 user_id 为空（系统触发），前端回退「用户#—」
     assert newest["server_name"] is None
@@ -202,3 +205,121 @@ def test_read_only_no_write_routes(client):
     paths = client.get("/opsapi/openapi.json").json()["paths"]
     audit_paths = {p: sorted(ops) for p, ops in paths.items() if p.startswith("/opsapi/audit")}
     assert audit_paths == {"/opsapi/audit-logs": ["get"]}
+
+
+@pytest.fixture()
+def global_client(tmp_path, monkeypatch):
+    """系统级审计事件（tenant_id IS NULL）验收专用库。
+
+    三个租户（1 / 2 / 5），各一条自己的审计行，外加一条系统级全局事件
+    （``tenant_id IS NULL``，command='model.create'）。返回未登录的 TestClient，
+    各测试自己按租户登录。
+    """
+    db_file = tmp_path / "ops-agent.db"
+    monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
+    monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
+    for key in ("OPS_AGENT_SECRET", "OPS_AGENT_SESSION_TTL_SECONDS", "OPS_AGENT_COOKIE_SECURE"):
+        monkeypatch.delenv(key, raising=False)
+
+    db.init_db(db_file)
+    con = sqlite3.connect(db_file)
+    try:
+        con.execute("PRAGMA foreign_keys=ON")
+        con.executemany(
+            "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
+            [
+                (1, "acme", _iso("2026-10-01")),
+                (2, "globex", _iso("2026-10-01")),
+                (5, "fiveco", _iso("2026-10-01")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, "alice", auth.hash_password(PASSWORD), 1, _iso("2026-10-01")),
+                (2, "bob", auth.hash_password("bob-password"), 2, _iso("2026-10-01")),
+                (5, "eve", auth.hash_password("eve-password"), 5, _iso("2026-10-01")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 1, "prod-web-01", "10.0.1.11", 22, "ops", _iso("2026-10-01")),
+                (5, 5, "fiveco-01", "10.5.0.1", 22, "ops", _iso("2026-10-01")),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                # 租户 1 自己的行
+                (1, 1, 1, "systemctl status nginx", "active (running)", _iso("2026-10-20", "08:00:00")),
+                # 租户 5 自己的行：别的租户不该看到
+                (5, 5, 5, "df -h", "/dev/sda1 61%", _iso("2026-10-20", "09:00:00")),
+                # 系统级全局事件（tenant_id IS NULL）：每个租户的视图都要能看到
+                (None, None, None, "model.create", "ok", _iso("2026-10-21", "08:00:00")),
+            ],
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    auth.reset_caches()
+    with TestClient(create_app()) as c:
+        yield c
+    auth.reset_caches()
+
+
+def _login_as(c: TestClient, username: str, password: str) -> None:
+    assert c.post("/opsapi/auth/login", json={"username": username, "password": password}).status_code == 200
+
+
+def test_global_events_visible_to_every_tenant(global_client):
+    """验收（t_f9cbc704）：系统级审计事件每个租户都可见。
+
+    - ``tenant_id IS NULL`` 的 ``model.create`` 在租户 A / B / 5 的视图里都出现；
+    - 租户 5 自己的行（``df -h``）只出现在租户 5 的视图里（外加全局行）；
+    - 响应 JSON 里全局行的 ``tenant_id`` 是 ``null``，不是 0。
+    """
+    c = global_client
+
+    # 租户 A（acme / alice）：看得到自己的行 + 全局行，看不到租户 5 的行
+    _login_as(c, "alice", PASSWORD)
+    body_a = c.get("/opsapi/audit-logs").json()
+    cmds_a = [row["command"] for row in body_a["items"]]
+    assert "systemctl status nginx" in cmds_a  # 自己的行
+    assert "model.create" in cmds_a  # 全局行
+    assert "df -h" not in cmds_a  # 租户 5 的行隔离掉了
+    global_a = next(row for row in body_a["items"] if row["command"] == "model.create")
+    assert global_a["tenant_id"] is None  # null，不是 0
+    assert body_a["filters"]["include_global"] is True
+
+    # 租户 B（globex / bob）：没有自己的行，但全局行可见
+    _login_as(c, "bob", "bob-password")
+    body_b = c.get("/opsapi/audit-logs").json()
+    cmds_b = [row["command"] for row in body_b["items"]]
+    assert "model.create" in cmds_b
+    assert "df -h" not in cmds_b
+    assert "systemctl status nginx" not in cmds_b  # 别的租户自己的行也隔离
+    global_b = next(row for row in body_b["items"] if row["command"] == "model.create")
+    assert global_b["tenant_id"] is None
+
+    # 租户 5（fiveco / eve）：自己的行 + 全局行
+    _login_as(c, "eve", "eve-password")
+    body_5 = c.get("/opsapi/audit-logs").json()
+    cmds_5 = [row["command"] for row in body_5["items"]]
+    assert "df -h" in cmds_5  # 自己的行
+    assert "model.create" in cmds_5  # 全局行
+    assert "systemctl status nginx" not in cmds_5  # 租户 1 的行隔离掉了
+    global_5 = next(row for row in body_5["items"] if row["command"] == "model.create")
+    assert global_5["tenant_id"] is None
+
+    # include_global=False：只看本租户自己的行（显式排除全局事件）
+    _login_as(c, "eve", "eve-password")
+    body_5_own = c.get("/opsapi/audit-logs", params={"include_global": False}).json()
+    cmds_5_own = [row["command"] for row in body_5_own["items"]]
+    assert "df -h" in cmds_5_own
+    assert "model.create" not in cmds_5_own
+    assert body_5_own["filters"]["include_global"] is False
+
