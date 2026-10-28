@@ -48,7 +48,7 @@ from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth, diagnose, roles, servers, store
@@ -99,6 +99,11 @@ class TaskCreate(BaseModel):
     任务不绑「起始机器」，由引擎先用 ``list_servers()`` 看清有哪些机器，再逐条步骤点名
     该去哪台。此时 ``tasks.server_id`` 落 ``NULL``，每条步骤的实际机器记在
     ``task_steps.server_id`` 上。
+
+    看板卡 t_7dd725ef：支持多选服务器。``server_ids`` 给多台 → 引擎在每台上跑同样的检查，
+    时间线按机器分组。``server_id``（单选）保留作向后兼容字段，等价于
+    ``server_ids=[server_id]``。两者都给时必须一致（``server_ids == [server_id]``），
+    否则 400；``server_ids`` 给空数组 400（「至少要选一台」）；都不给 = 客户级排查。
     """
 
     model_config = ConfigDict(extra="forbid")  # tenant_id / status 等字段由服务端决定，传了直接 422
@@ -106,7 +111,24 @@ class TaskCreate(BaseModel):
     server_id: int | None = Field(
         None, ge=1, description="起始机器（servers.id，必须属于当前租户）；不传 = 客户级排查"
     )
+    server_ids: list[int] | None = Field(
+        None,
+        description="多选服务器（卡 t_7dd725ef）：给多台则引擎在每台上跑同样的检查；"
+        "与 server_id 同时给时必须一致（server_ids == [server_id]），否则 400",
+    )
     description: str = Field(..., min_length=1, max_length=2000, description="客户描述的现象")
+
+    @field_validator("server_ids")
+    @classmethod
+    def _server_ids_each_ge_one(cls, value: list[int] | None) -> list[int] | None:
+        # 每一项都必须 >= 1：server_id 是正整数（servers.id 从 1 起），0 / 负数无意义，
+        # 在 pydantic 层兜住，不让坏值进 create_task 的预检 / 写库路径。
+        if value is None:
+            return value
+        bad = [sid for sid in value if sid < 1]
+        if bad:
+            raise ValueError(f"server_ids 每项必须 >= 1，存在非法值：{bad}")
+        return value
 
 
 #: 审批结果的取值范围与引擎共用一份（:data:`diagnose.APPROVAL_DECISIONS`），
@@ -185,11 +207,19 @@ def _engine_evidence_module() -> Any:
 
 def _unbound_server() -> dict[str, Any]:
     """没绑定机器的步骤（计划 / 报告 / 机器清单 / 客户级任务）显示的机器信息。"""
-    return {"id": None, "name": _engine_report_module().UNBOUND_SERVER_NAME, "host": "—"}
+    return {
+        "id": None,
+        "name": _engine_report_module().UNBOUND_SERVER_NAME,
+        "host": "—",
+        # 卡 t_7dd725ef：servers 表当前没有 status 列，统一给空串作前置兼容字段，
+        # 让所有机器出口（_unbound_server / _machine_of / _task_server / _task_servers）
+        # 字段集一致，前端不用按「有没有这个字段」分叉渲染。
+        "status": "",
+    }
 
 
 def _machine_of(step: dict[str, Any]) -> dict[str, Any]:
-    """这条步骤跑的机器：``{"id", "name", "host"}``，机器被删了就退回「服务器#id」。"""
+    """这条步骤跑的机器：``{"id", "name", "host", "status"}``，机器被删了就退回「服务器#id」。"""
     machine_id = step.get("machine_id")
     if machine_id is None:
         return _unbound_server()
@@ -197,6 +227,7 @@ def _machine_of(step: dict[str, Any]) -> dict[str, Any]:
         "id": int(machine_id),
         "name": str(step.get("machine_name") or f"服务器#{machine_id}").strip(),
         "host": str(step.get("machine_host") or "").strip() or "—",
+        "status": "",  # servers 表无 status 列；与 _unbound_server / _task_server 字段集对齐
     }
 
 
@@ -261,31 +292,61 @@ def _task_server(task: dict[str, Any]) -> dict[str, Any]:
         "id": int(server_id),
         "name": str(task.get("server_name") or f"服务器#{server_id}").strip(),
         "host": str(task.get("server_host") or "").strip() or "—",
+        "status": "",  # servers 表无 status 列；与 _machine_of / _unbound_server 字段集对齐
     }
 
 
-def _task_servers(task: dict[str, Any], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _task_servers(
+    task: dict[str, Any],
+    steps: list[dict[str, Any]],
+    *,
+    selected: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """时间线上出现过的机器（按首次出现顺序）：前端按它把时间线分组显示。
 
-    先把任务绑定的起始机器放进去，保证任务刚建出来（还没有步骤）列表也不空；
-    没有绑定机器（客户级排查）就从步骤里长出来。
+    看板卡 t_7dd725ef：优先用 ``task_servers`` 表里的多选清单（``selected``，由
+    :meth:`TaskRepository.list_task_servers` 给出，已带 ``status`` 字段）——这是客户选的
+    机器，是权威清单。清单为空（客户级排查 / 老数据迁移前）时退回既有「从步骤里长出来」
+    的口径：先把任务绑定的起始机器放进去（保证任务刚建出来还没有步骤时列表不空），
+    再按步骤首次出现顺序补全。
+
+    ``status`` 字段（卡 t_7dd725ef 契约）：``selected`` 路径由仓储给（当前为空串，
+    servers 表无该列时的前置兼容字段）；steps 回退路径同样补空串，两条出口字段集一致。
     """
+    # 多选清单非空：以它为准（客户选的机器就是权威清单），不再从步骤里长
+    if selected:
+        return [
+            {
+                "id": int(row["id"]),
+                "name": str(row.get("name") or f"服务器#{row['id']}").strip(),
+                "host": str(row.get("host") or "").strip() or "—",
+                "status": str(row.get("status") or ""),
+            }
+            for row in selected
+        ]
     servers: list[dict[str, Any]] = []
     seen: set[int | None] = set()
     for machine in [_task_server(task), *(_machine_of(step) for step in steps)]:
         if machine["id"] in seen:
             continue
         seen.add(machine["id"])
-        servers.append(machine)
+        servers.append(machine)  # _task_server / _machine_of 已带 status 字段
     return servers
 
 
-def _task_payload(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str, Any]:
+def _task_payload(
+    task: dict[str, Any],
+    steps: list[dict[str, Any]],
+    *,
+    selected_servers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     status = str(task.get("status") or TASK_RUNNING)
     last_seq = steps[-1]["seq"] if steps else None
     payload_steps = [
         _step_payload(step, task_status=status, is_last=(step.get("seq") == last_seq)) for step in steps
     ]
+    # 多选清单（卡 t_7dd725ef）：优先用调用方显式传的，其次取 _load 挂在 task 上的
+    selected = selected_servers if selected_servers is not None else task.get("_selected_servers")
     return {
         "id": task.get("id"),
         "title": task.get("title") or "",
@@ -294,7 +355,7 @@ def _task_payload(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str
         "created_at": task.get("created_at"),
         "finished_at": task.get("finished_at"),
         "server": _task_server(task),
-        "servers": _task_servers(task, steps),
+        "servers": _task_servers(task, steps, selected=selected),
         "steps": payload_steps,
         "step_count": len(payload_steps),
         "pending_approval": _pending_approval(steps) if status == TASK_PENDING_APPROVAL else None,
@@ -371,6 +432,10 @@ def _load(
     403/404 的差别就是「那台机器上有任务没有」的探测面。
     客户级任务（``server_id`` 为 NULL）不挂任何一台机器，角色授权管不到它，
     只看租户隔离，所以不按 ``allowed`` 过滤。
+
+    看板卡 t_7dd725ef：顺带把 ``task_servers`` 里的多选清单读出来挂在
+    ``task["_selected_servers"]`` 上（None = 老数据迁移前 / 客户级排查），:func:`_task_payload`
+    取它给 ``task.servers`` 字段，避免改 ``_load`` 的返回 arity（调用方很多）。
     """
     con = _connect_ro()
     try:
@@ -380,6 +445,11 @@ def _load(
         server_id = task.get("server_id")
         if server_id is not None and allowed is not None and int(server_id) not in allowed:
             raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
+        # 多选清单（卡 t_7dd725ef）：客户选的机器是权威清单，详情页 servers 字段以它为准
+        selected = store.get_store().tasks.list_task_servers(
+            con, task_id=task_id, tenant_id=tenant_id
+        )
+        task["_selected_servers"] = selected if selected else None
         return task, _load_steps_with_server(con, task_id, tenant_id)
     finally:
         con.close()
@@ -460,16 +530,41 @@ PREFLIGHT_FAILED_AUDIT = "diagnose.preflight_failed"
 
 
 def _preflight_targets(
-    con: store.StoreConnection, *, tenant_id: int, server_id: int | None, allowed: list[int] | None
+    con: store.StoreConnection,
+    *,
+    tenant_id: int,
+    server_id: int | None,
+    server_ids: list[int] | None,
+    allowed: list[int] | None,
 ) -> list[dict[str, Any]]:
     """返回要预检的服务器行（完整字段，供 :func:`diagnose.run_preflight` 建执行器用）。
 
-    - ``server_id`` 给定 → 那一台（跨租户 / 不存在 / 未授权一律 404，与既有口径一致，
-      不泄露存在性）；
-    - ``server_id`` 为 ``None`` = 客户级排查 → 本租户在**角色授权范围内**的全部机器
+    - ``server_ids`` 给定（多选，卡 t_7dd725ef）→ 逐台 ``find_server`` 校验存在 + 授权，
+      任一台跨租户 / 不存在 / 未授权一律 404（与单选同口径，不泄露存在性）。**校验全部通过
+      后才返回**——任意一台失败就抛 404，不返半份清单（建任务是原子的）。
+    - ``server_id`` 给定且 ``server_ids`` 为 None → 那一台（向后兼容，等价于单选）；
+    - 都为 ``None`` = 客户级排查 → 本租户在**角色授权范围内**的全部机器
       （admin / single = 全部，member = 被授权的几台）。引擎客户级排查会逐台点名，
       预检就把这些台全部验一遍——任意一台连不上都不该开工。
     """
+    # 多选优先（卡 t_7dd725ef）：server_ids 由调用方已归一化（server_id 已并入）
+    if server_ids:
+        repo = store.get_store().tasks
+        targets: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for sid in server_ids:
+            if sid in seen:
+                continue  # 去重，同一台不重复预检
+            seen.add(int(sid))
+            server = repo.find_server(con, tenant_id=tenant_id, server_id=int(sid))
+            if server is None:
+                # 别的租户的服务器与不存在的服务器一样 404，不泄露存在性
+                raise HTTPException(status_code=404, detail=f"服务器不存在：{sid}")
+            if allowed is not None and int(server["id"]) not in allowed:
+                # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
+                raise HTTPException(status_code=404, detail=f"服务器不存在：{sid}")
+            targets.append(server)
+        return targets
     if server_id is not None:
         repo = store.get_store().tasks
         server = repo.find_server(con, tenant_id=tenant_id, server_id=server_id)
@@ -488,7 +583,11 @@ def _preflight_targets(
 
 
 def _preflight(
-    *, tenant_id: int, server_id: int | None, allowed: list[int] | None
+    *,
+    tenant_id: int,
+    server_id: int | None,
+    server_ids: list[int] | None,
+    allowed: list[int] | None,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     """连通性预检（建任务之前）：解析目标 + 真实 SSH 逐台并发探活。
 
@@ -501,11 +600,51 @@ def _preflight(
     """
     con = _connect_rw()
     try:
-        targets = _preflight_targets(con, tenant_id=tenant_id, server_id=server_id, allowed=allowed)
+        targets = _preflight_targets(
+            con,
+            tenant_id=tenant_id,
+            server_id=server_id,
+            server_ids=server_ids,
+            allowed=allowed,
+        )
         results = diagnose.run_preflight(con, tenant_id=tenant_id, servers=targets)
     finally:
         con.close()
     return targets, results
+
+
+def _resolve_server_selection(payload: TaskCreate) -> tuple[list[int] | None, int | None]:
+    """归一化 ``server_id`` / ``server_ids`` 两个入参（卡 t_7dd725ef）。
+
+    返回 ``(server_ids_for_preflight, target_server_id)``：
+
+    - 只给 ``server_ids`` → 多选，``target_server_id`` = 第一台（写进 ``tasks.server_id``）；
+    - 只给 ``server_id`` → 等价于 ``server_ids=[server_id]``，向后兼容老调用方；
+    - 两个都给且一致（``server_ids == [server_id]``）→ 按多选走（``server_ids`` 为准）；
+    - 两个都给但不一致 → 抛 400（口径冲突，不让调用方同时传两份又对不上）；
+    - ``server_ids`` 给空数组 → 抛 400（「至少要选一台」，空多选无意义）；
+    - 都不给 → ``(None, None)``，客户级排查（引擎自己选机器）。
+    """
+    has_ids = payload.server_ids is not None
+    has_single = payload.server_id is not None
+    if has_ids and payload.server_ids is not None and len(payload.server_ids) == 0:
+        # 空数组：多选入口至少要选一台，空清单无意义（客户级排查走「都不给」）
+        raise HTTPException(status_code=400, detail="server_ids 至少要选一台（空数组无意义；不选机器请省略该字段）")
+    if has_ids and has_single:
+        ids = payload.server_ids or []
+        if ids != [payload.server_id]:
+            raise HTTPException(
+                status_code=400,
+                detail="server_ids 与 server_id 不一致：同时给两个时 server_ids 必须等于 [server_id]",
+            )
+        # 一致：按多选走（server_ids 为准），向下兼容
+        return list(ids), int(ids[0])
+    if has_ids:
+        ids = payload.server_ids or []
+        return list(ids), int(ids[0])
+    if has_single:
+        return [int(payload.server_id)], int(payload.server_id)
+    return None, None
 
 
 def _record_preflight_failures(*, tenant_id: int, user_id: int, failed: list[Any]) -> None:
@@ -549,9 +688,17 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
         raise HTTPException(status_code=422, detail="description 不能为空")
     allowed = roles.server_scope_for(user)
 
-    # 1) 建任务之前逐台真实 SSH 预检（连不上就不开工，卡 t_380d9a50）
+    # 归一化 server_id / server_ids（卡 t_7dd725ef）：两者都给但不一致 / 空数组 → 400
+    server_ids, target_server_id = _resolve_server_selection(payload)
+
+    # 1) 建任务之前逐台真实 SSH 预检（连不上就不开工，卡 t_380d9a50）。
+    #    多选时逐台 find_server + 角色授权校验：任一台跨租户 / 未授权 → 404，**不建任务、不预检**。
     targets, results = await run_in_threadpool(
-        _preflight, tenant_id=tenant_id, server_id=payload.server_id, allowed=allowed
+        _preflight,
+        tenant_id=tenant_id,
+        server_id=payload.server_id if server_ids is None else None,
+        server_ids=server_ids,
+        allowed=allowed,
     )
     failed = [r for r in results if not r.ok]
     if failed:
@@ -572,10 +719,6 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     con = _connect_rw()
     try:
         repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
-        target_server_id: int | None = None
-        if payload.server_id is not None:
-            # 预检已校验过存在 + 授权，这里只取 id（targets[0] 即所选那台）
-            target_server_id = int(targets[0]["id"])
         task_id = repo.insert(
             con,
             tenant_id=tenant_id,
@@ -585,6 +728,10 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
             status=TASK_RUNNING,
             created_at=_now(),
         )
+        # 多选清单写进 task_servers（卡 t_7dd725ef）：tasks.server_id 仍是起始机器（第一台），
+        # 完整清单在这里。客户级排查（server_ids 为 None）不写任何行。
+        if server_ids:
+            repo.add_task_servers(con, task_id=task_id, server_ids=server_ids)
         for r in results:
             diagnose._insert_step(  # noqa: SLF001 —— 同一模块族的落库口径，避免两份实现
                 con,

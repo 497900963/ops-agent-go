@@ -1991,6 +1991,74 @@ class PostgresTaskRepository(TaskRepository):
         )
         return int(cur.lastrowid or 0)
 
+    def add_task_servers(
+        self,
+        con: StoreConnection,
+        *,
+        task_id: int,
+        server_ids: Sequence[int],
+    ) -> None:
+        """写一条任务的多选机器清单（卡 t_7dd725ef）：``ON CONFLICT DO NOTHING`` 幂等。
+
+        ``task_servers`` 没有 ``tenant_id`` 列，不挂 RLS——但 ``task_id`` 指向的 ``tasks``
+        行受 RLS 约束（跨租户的 task_id 在 :meth:`insert` / ``load_task`` 那一道已拦），
+        所以这里不再 ``set_tenant``，写归属由调用方保证 task_id 属本租户。空清单不写。
+        """
+        if not server_ids:
+            return
+        rows = [(int(task_id), int(sid)) for sid in server_ids]
+        con.executemany(
+            "INSERT INTO task_servers (task_id, server_id) VALUES (?, ?) "
+            "ON CONFLICT (task_id, server_id) DO NOTHING",
+            rows,
+        )
+
+    def list_task_servers(
+        self, con: StoreConnection, *, task_id: int, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        """取一条任务选中的机器清单（卡 t_7dd725ef），JOIN servers 按租户交叉校验。
+
+        先验任务归属：``tasks`` 行不属于 ``tenant_id`` 就返回空清单——``tasks`` 挂了 RLS，
+        这里 ``set_tenant(tenant_id)`` 后 ``tasks`` 行在租户策略下不可见就是别人的任务，
+        不给「查别人的任务」开侧门（API 层 :meth:`load_task` 那道已经 404，这里是仓储层兜底）。
+        任务属于本租户时，``task_servers`` 没有 ``tenant_id``，靠 JOIN ``servers`` 的
+        RLS + 显式 ``tenant_id`` 条件兜底；机器被删 / 换租户时退回「服务器#id / host —」占位。
+        ``status`` 当前为空串（servers 无该列，前置兼容字段）。
+        """
+        con.set_tenant(tenant_id)
+        owned = con.execute(
+            "SELECT 1 FROM tasks WHERE id = ? AND tenant_id = ?",
+            (int(task_id), int(tenant_id)),
+        ).fetchone()
+        if owned is None:
+            return []
+        rows = con.execute(
+            """
+            SELECT ts.server_id AS id, s.name AS name, s.host AS host
+            FROM task_servers ts
+            LEFT JOIN servers s ON s.id = ts.server_id AND s.tenant_id = ?
+            WHERE ts.task_id = ?
+            ORDER BY ts.server_id
+            """,
+            (int(tenant_id), int(task_id)),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            sid = int(row["id"]) if row["id"] is not None else None
+            if sid is None:
+                continue
+            name = row["name"]
+            host = row["host"]
+            result.append(
+                {
+                    "id": sid,
+                    "name": str(name).strip() if name is not None else f"服务器#{sid}",
+                    "host": (str(host).strip() if host is not None else "") or "—",
+                    "status": "",
+                }
+            )
+        return result
+
 
 class PostgresModelConfigRepository(ModelConfigRepository):
     """模型池仓储（Postgres）：全局一份模型池，``model_configs`` 没有 tenant_id。

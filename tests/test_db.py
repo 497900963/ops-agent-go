@@ -57,6 +57,9 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
         "updated_by",
     ],
     "role_servers": ["role", "server_id", "created_at"],
+    # 任务→服务器多选（看板卡 t_7dd725ef）：没有 tenant_id 列（与 role_servers 同口径），
+    # 归属靠 JOIN servers 按会话租户交叉校验。组合主键自带唯一性。
+    "task_servers": ["task_id", "server_id"],
     # 全局模型池（模型配置卡 t_65f20486）：没有 tenant_id——系统级配置，不按租户分；
     # 「同一时刻最多一条 enabled=1」由部分唯一索引 ux_model_configs_enabled 在库级兜住
     "model_configs": [
@@ -88,6 +91,8 @@ EXPECTED_FOREIGN_KEYS: list[tuple[str, str, str]] = [
     ("audit_logs", "tenant_id", "tenants"),
     ("tenant_models", "tenant_id", "tenants"),
     ("role_servers", "server_id", "servers"),
+    ("task_servers", "task_id", "tasks"),
+    ("task_servers", "server_id", "servers"),
 ]
 
 EXE = Path(sys.executable).parent / "ops-agent"
@@ -384,6 +389,8 @@ EXPECTED_TENANT_INDEXES: dict[str, tuple[str, ...]] = {
     "idx_tasks_server": ("server_id",),
     "idx_task_steps_task": ("task_id", "seq"),
     "idx_audit_logs_tenant_created": ("tenant_id", "created_at"),
+    # 看板卡 t_7dd725ef：任务多选机器的反查索引（按 task_id 取全部选中机器）
+    "idx_task_servers_task": ("task_id",),
 }
 
 #: 随包分发的参考 DDL；init_db 实际执行的是 db.SCHEMA_SQL，两份不能漂移。
@@ -558,7 +565,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "表（11）" in out.stdout  # 表（11）：10 张业务表 + kb_chunks
+    assert "表（12）" in out.stdout  # 表（12）：11 张业务表（含 task_servers）+ kb_chunks
 
     con = _connect(target)
     try:

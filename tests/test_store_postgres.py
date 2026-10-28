@@ -63,7 +63,7 @@ MULTI_TENANT_TABLES = (
 )
 
 #: 没有 tenant_id 列（或刻意全局共享）所以不挂 RLS 的表
-NO_RLS_TABLES = ("model_configs", "role_servers")
+NO_RLS_TABLES = ("model_configs", "role_servers", "task_servers")
 
 APPEND_ONLY_TRIGGERS = frozenset(
     {"audit_logs_append_only_no_update", "audit_logs_append_only_no_delete"}
@@ -566,6 +566,12 @@ def _seed_source_db(path: Path, blobs: tuple[Any, ...]) -> None:
             "INSERT INTO role_servers (role, server_id, created_at) VALUES (?, ?, ?)",
             [("member", 1, _ts(8)), ("member", 2, _ts(8))],
         )
+        # 任务→服务器多选（卡 t_7dd725ef）：tasks.server_id 是起始机器，完整清单在 task_servers。
+        # 给任务 1 配两台（跨机排查）、任务 2 配一台（兼容老语义）。
+        con.executemany(
+            "INSERT INTO task_servers (task_id, server_id) VALUES (?, ?)",
+            [(1, 1), (1, 2), (2, 2)],
+        )
     finally:
         con.close()
 
@@ -730,3 +736,59 @@ def test_migrate_rejects_a_non_postgres_target(tmp_path: Path):
     assert result.returncode == 2, result.stdout + result.stderr
     assert "scheme" in result.stderr.lower()
     assert not target.exists(), "配置错不该动任何数据"
+
+
+# ================================================================ 6. task_servers（卡 t_7dd725ef）
+
+
+def test_task_servers_table_exists_and_has_no_rls(pg_admin_con):
+    """``task_servers`` 表建出来了，且不挂 RLS（没有 tenant_id 列，与 role_servers 同口径）。"""
+    exists = pg_admin_con.execute(
+        "SELECT to_regclass('public.task_servers')"
+    ).fetchone()[0]
+    assert exists == "task_servers"
+    # 列与 schema_pg.sql 一致：组合主键两列
+    columns = [
+        row["column_name"]
+        for row in pg_admin_con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'task_servers' ORDER BY ordinal_position"
+        )
+    ]
+    assert columns == ["task_id", "server_id"]
+    # 不挂 RLS（没有 tenant_id 可判定）
+    row = pg_admin_con.execute(
+        "SELECT relrowsecurity FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'public' AND c.relname = 'task_servers'"
+    ).fetchone()
+    assert row is not None and row[0] is False
+
+
+def test_add_and_list_task_servers_with_tenant_filter(pg_env, pg_seed_con):
+    """``add_task_servers`` 幂等写入、``list_task_servers`` JOIN servers 按租户交叉校验。"""
+    repo = pg_env.store.tasks
+    # 建一条任务（租户 1，起始机器 = web-1）
+    pg_seed_con.set_tenant(1)
+    task_id = repo.insert(
+        pg_seed_con, tenant_id=1, server_id=1, user_id=1,
+        title="多机磁盘满", status="running", created_at=_ts(1),
+    )
+    # 写多选清单（web-1 + web-2，都在租户 1）
+    repo.add_task_servers(pg_seed_con, task_id=task_id, server_ids=[1, 2])
+    # 幂等：重复写不报错、不重复行
+    repo.add_task_servers(pg_seed_con, task_id=task_id, server_ids=[1, 2])
+
+    rows = repo.list_task_servers(pg_seed_con, task_id=task_id, tenant_id=1)
+    assert [r["id"] for r in rows] == [1, 2]
+    assert all(r["status"] == "" for r in rows)  # servers 表无 status 列 → 空串
+    assert {r["name"] for r in rows} == {"web-1", "web-2"}
+
+    # 跨租户：切到租户 2，同一 task_id 看不到（task 本身 RLS 拦了），list 返回空
+    pg_seed_con.set_tenant(2)
+    rows_t2 = repo.list_task_servers(pg_seed_con, task_id=task_id, tenant_id=2)
+    assert rows_t2 == []
+
+    # 空清单不写任何行
+    pg_seed_con.set_tenant(1)
+    repo.add_task_servers(pg_seed_con, task_id=task_id, server_ids=[])

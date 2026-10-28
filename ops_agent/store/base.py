@@ -27,7 +27,7 @@ import os
 import sqlite3
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Protocol, runtime_checkable
@@ -464,6 +464,35 @@ class TaskRepository(ABC):
         ``server_id`` 为 ``None`` = **客户级排查**（看板卡 t_3e93b993）：任务不绑起始机器，
         由引擎用 ``list_servers()`` 自己决定去哪台查；每条步骤的实际机器记在
         ``task_steps.server_id`` 上。
+        """
+
+    @abstractmethod
+    def add_task_servers(
+        self,
+        con: StoreConnection,
+        *,
+        task_id: int,
+        server_ids: Sequence[int],
+    ) -> None:
+        """写一条任务的多选机器清单到 ``task_servers``（看板卡 t_7dd725ef）。
+
+        幂等：重复调用不报错、不重复写（SQLite ``INSERT OR IGNORE`` / Postgres
+        ``ON CONFLICT DO NOTHING``）。``server_ids`` 为空时不写任何行（客户级排查）。
+        调用方负责先把任务建出来（``task_id`` 必须已存在，外键约束兜底）。
+        """
+
+    @abstractmethod
+    def list_task_servers(
+        self, con: StoreConnection, *, task_id: int, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        """取一条任务选中的机器清单（看板卡 t_7dd725ef），按 ``server_id`` 升序。
+
+        ``task_servers`` 这张表本身没有 ``tenant_id`` 列（与 ``role_servers`` 同口径），
+        所以这里 JOIN ``servers`` 按会话租户交叉校验：跨租户的 ``task_id`` 在
+        :meth:`find_server` / ``load_task`` 那一道就拦住了，这里是兜底——
+        机器被删 / 换租户时拿不到行，按既有「服务器#id / host —」口径退回占位，
+        不谎称在另一台机器上跑过。返回 ``[{id, name, host, status}]``，
+        ``status`` 取 ``servers`` 行（未在表里登记 status 列时为空串）。
         """
 
 

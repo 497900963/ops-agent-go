@@ -133,6 +133,17 @@ CREATE TABLE IF NOT EXISTS role_servers(
     PRIMARY KEY (role, server_id)
 );
 
+-- 任务→服务器多选（看板卡 t_7dd725ef：一次排查可选多台机器，引擎在每台上跑同样的检查）
+-- ``tasks.server_id`` 仍是「起始机器」（向后兼容 + 客户级 NULL 语义），多选的完整清单写在这里。
+-- 这张表**没有 tenant_id 列**（与 role_servers 同口径）：机器才带租户，归属靠 JOIN servers
+-- 按会话租户交叉校验，不能挂 RLS。组合主键自带唯一性，重复 INSERT 直接撞主键忽略。
+-- 老库迁移：tasks.server_id 非 NULL 的老任务回填一行（见 sqlite.py 的 _migrate_task_servers）。
+CREATE TABLE IF NOT EXISTS task_servers(
+    task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, server_id)
+);
+
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
 -- 文档 §表结构 原文：CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
 -- vec0 是扩展模块，必须先在连接上装载 sqlite-vec，所以这句不在本文件里执行：
@@ -143,6 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_i
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
 CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_task_servers_task ON task_servers(task_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created ON audit_logs(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time ON audit_logs(server_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at);

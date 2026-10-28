@@ -238,6 +238,17 @@ CREATE TABLE IF NOT EXISTS public.role_servers(
     PRIMARY KEY (role, server_id)
 );
 
+-- 任务→服务器多选（看板卡 t_7dd725ef：一次排查可选多台机器，引擎在每台上跑同样的检查）。
+-- ``tasks.server_id`` 仍是「起始机器」（向后兼容 + 客户级 NULL 语义），多选的完整清单写在这里。
+-- 这张表**没有 tenant_id 列**（与 role_servers 同口径）：机器才带租户，归属靠 JOIN servers
+-- 按会话租户交叉校验，不能挂 RLS。组合主键自带唯一性，重复 INSERT 走 ON CONFLICT DO NOTHING。
+-- 老库迁移：tasks.server_id 非 NULL 的老任务回填一行（见 sqlite.py 的 _migrate_task_servers）。
+CREATE TABLE IF NOT EXISTS public.task_servers(
+    task_id   BIGINT NOT NULL REFERENCES public.tasks(id) ON DELETE CASCADE,
+    server_id BIGINT NOT NULL REFERENCES public.servers(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, server_id)
+);
+
 
 -- ================================================================ 5. 知识库向量表
 -- pgvector：vector(768) + HNSW。维度与 SQLite 侧的 embedding FLOAT[768] 硬绑定
@@ -344,6 +355,7 @@ CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON public.credentials(t
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON public.tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON public.tasks(server_id);
 CREATE INDEX IF NOT EXISTS idx_task_steps_task ON public.task_steps(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_task_servers_task ON public.task_servers(task_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created ON public.audit_logs(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time ON public.audit_logs(server_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON public.audit_logs(created_at);

@@ -1088,9 +1088,34 @@ def load_steps(con: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
     （任务本身带租户），跨租户的 ``task_id`` 在这里到不了。
     """
     rows = con.execute(
-        "SELECT id, task_id, seq, action, command, output, created_at "
+        "SELECT id, task_id, seq, action, command, output, created_at, server_id "
         "FROM task_steps WHERE task_id = ? ORDER BY seq, id",
         (int(task_id),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def load_task_servers(
+    con: sqlite3.Connection, task_id: int, *, tenant_id: int
+) -> list[dict[str, Any]]:
+    """取一条任务多选的机器清单（卡 t_7dd725ef），返回完整 server 行（供 :func:`resolve_executor` 用）。
+
+    ``task_servers`` 没有 ``tenant_id`` 列（与 ``role_servers`` 同口径），这里 JOIN ``servers``
+    按会话租户交叉校验：跨租户的 ``task_id`` 在 :func:`load_task` 那一道已拦住，这里是兜底——
+    机器换租户 / 被删时拿不到行，直接跳过（不在清单里 = 不在本次排查范围内）。
+
+    返回 ``[{id, name, host, port, ssh_user}]``（按 ``server_id`` 升序），空列表 = 客户级排查
+    或老数据迁移前（引擎退回单服务器 / 客户级老行为）。
+    """
+    rows = con.execute(
+        """
+        SELECT s.id, s.name, s.host, s.port, s.ssh_user
+        FROM task_servers ts
+        JOIN servers s ON s.id = ts.server_id AND s.tenant_id = ?
+        WHERE ts.task_id = ?
+        ORDER BY ts.server_id
+        """,
+        (int(tenant_id), int(task_id)),
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -1189,6 +1214,17 @@ def start_investigation(
     """跑一次排查：计划 → 只读检查 →（有危险处置则挂起等审批）→ 报告。
 
     同步函数，由 API 层丢进后台线程跑；每一步落库后前端通过 SSE 立刻能看到。
+
+    看板卡 t_7dd725ef：支持多选服务器。``task_servers`` 有**多台**时，每条检查在**每台**上
+    各跑一次（check × server 展开），``task_steps.server_id`` 记实际机器；审批**只挂一张卡**
+    （同一条危险命令在多台上的处置聚合审批一次），审批卡正文写明「影响台数：N」与机器清单；
+    单台失败不中断其它台（继续跑、继续落 step + 审计），报告里写「N 台成功 / M 台失败」。
+
+    只有一台（含老的单选 ``server_id`` 调用，等价于 ``server_ids=[server_id]``）与客户级
+    （``task_servers`` 为空且 ``server_id`` 为 NULL）走**老的单服务器路径**：单执行器从
+    ``tasks.server_id`` 建（NULL 时退回不可用执行器），不展开。这一刀很关键——单选任务
+    的引擎异常语义（初始化失败落一条异常 step 而非每项检查一条「无法初始化执行器」）必须
+    与卡 t_7dd725ef 之前逐字节一致，兼容用例才成立；只有真正选了两台以上才走多机路径。
     """
     con = connect()
     task: dict[str, Any] | None = None  # 异常分支要能安全读到 server_id（卡 t_bfc066db）
@@ -1196,6 +1232,109 @@ def start_investigation(
         task = load_task(con, task_id, tenant_id=tenant_id)
         if task is None:
             return
+        # 多选机器清单（卡 t_7dd725ef）：>1 台 = 多机排查，<=1 台 = 老的单服务器 / 客户级路径
+        selected_servers = load_task_servers(con, task_id, tenant_id=tenant_id)
+        plan = build_plan(description)
+
+        if len(selected_servers) > 1:
+            # ---- 多机路径：check × server 展开，单台失败不中断 ----
+            # 计划步骤先落（任务级，server_id 为 NULL）：多机路径里 resolve_executor 是逐台
+            # 在循环里 try/except 兜底的，不会在顶部炸掉，所以计划可以先写。
+            _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
+            con.commit()
+            # 每台建一个执行器，逐条检查在每台上各跑一次。机器维度的成败汇总到
+            # ``machine_ok``：一台只要任一检查「没在目标上真实执行」（note 非空且非保护）
+            # 就算那台失败，不影响其它台继续。
+            executors: list[tuple[dict[str, Any], Any]] = []
+            for srv in selected_servers:
+                # 单台建执行器失败（凭证不可用 / 目标不合法）不中断其它台：
+                # resolve_executor 理论上不抛（凭证失败返回 UnavailableExecutor），但兜底
+                # 住任何异常，退回 UnavailableExecutor，后续 check 会如实记 note。
+                try:
+                    ex = resolve_executor(
+                        srv, tenant_id=tenant_id, con=con, allow_writes=allow_writes
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 单台炸了不中断其它台
+                    ex = UnavailableExecutor(
+                        note=f"无法初始化执行器：{type(exc).__name__}: {exc}"
+                    )
+                executors.append((srv, ex))
+
+            machine_ok: dict[int, bool] = {int(srv["id"]): True for srv, _ in executors}
+            check_results: list[ExecResult] = []
+            for check in plan.checks:
+                for srv, ex in executors:
+                    sid = int(srv["id"])
+                    try:
+                        result = ex.run(check.command)
+                    except Exception as exc:  # noqa: BLE001 —— 单台炸了不中断其它台
+                        result = ExecResult(
+                            check.command,
+                            note=f"执行异常：{type(exc).__name__}: {exc}",
+                        )
+                    check_results.append(result)
+                    _insert_step(
+                        con,
+                        task_id=task_id,
+                        action=STEP_CHECK,
+                        command=check.command,
+                        output=result.as_output(),
+                        server_id=sid,
+                    )
+                    _audit(
+                        con,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        server_id=sid,
+                        command=check.command,
+                        result=result.as_output(),
+                    )
+                    con.commit()
+                    if result.note is not None and not result.protected:
+                        machine_ok[sid] = False
+
+            if plan.proposal is not None:
+                # 危险处置：多机聚合审批——只挂一张卡（卡 t_7dd725ef）。同一条命令在 N 台上
+                # 都要跑，审批一次即授权全部；server_id 记第一台（指回起始机器），
+                # 正文写明影响台数与机器清单。
+                first_sid = int(selected_servers[0]["id"])
+                names = ", ".join(
+                    str(srv.get("name") or f"服务器#{srv['id']}").strip()
+                    for srv in selected_servers
+                )
+                _insert_step(
+                    con,
+                    task_id=task_id,
+                    action=STEP_APPROVAL,
+                    command=plan.proposal.command,
+                    output=(
+                        f"处置建议：{plan.proposal.title}\n"
+                        f"风险：{plan.proposal.risk}\n"
+                        f"影响台数：{len(selected_servers)}（{names}）\n"
+                        "状态：等待客户审批（未批准不执行，批准后在所选每台上各执行一次）"
+                    ),
+                    server_id=first_sid,
+                )
+                _set_status(con, task_id, TASK_PENDING_APPROVAL, tenant_id=tenant_id)
+                con.commit()
+                return
+
+            # 多机无危险处置：按机器成败汇总收尾。「不可达目标不得静默变 done」：
+            # 任一台没真实执行就落 failed，报告里写 N 台成功 / M 台失败。
+            ok_count = sum(1 for ok in machine_ok.values() if ok)
+            fail_count = len(machine_ok) - ok_count
+            _finish_multi(
+                con,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                description=description,
+                status=TASK_FAILED if fail_count > 0 else TASK_DONE,
+                ok_count=ok_count,
+                fail_count=fail_count,
+            )
+            return
+
+        # ---- 单服务器 / 客户级老路径（task_servers 为空）----
         server = {
             "id": task["server_id"],
             "host": task["server_host"],
@@ -1204,12 +1343,14 @@ def start_investigation(
             "ssh_user": task["server_ssh_user"],
         }
         executor = resolve_executor(server, tenant_id=tenant_id, con=con, allow_writes=allow_writes)
-        plan = build_plan(description)
 
+        # 计划步骤在 resolve_executor **之后**落（老语义，卡 t_bfc066db 之前就如此）：
+        # 执行器初始化失败时异常在 resolve_executor 这一行就抛了，计划不该先写一条再被
+        # 异常步骤盖掉——时间线上就「预检 + 一条引擎异常说明」，不出现孤儿计划。
         _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
         con.commit()
 
-        check_results: list[ExecResult] = []
+        check_results = []
         for check in plan.checks:
             result = executor.run(check.command)
             check_results.append(result)
@@ -1371,6 +1512,68 @@ def decide_approval(
             )
             return True
 
+        # 看板卡 t_7dd725ef：多机排查时审批通过 → 在所选每台上各执行一次 run_approved，
+        # 每台落一条 fix 步骤（server_id 各自），单台失败不中断其它台。
+        # 只选了一台（老单选调用）走下方单服务器老路径，保审批语义不变。
+        selected_servers = load_task_servers(con, task_id, tenant_id=tenant_id)
+        if len(selected_servers) > 1:
+            machine_ok: dict[int, bool] = {}
+            for srv in selected_servers:
+                sid = int(srv["id"])
+                # resolve_executor 理论上不抛（凭证失败返回 UnavailableExecutor），但兜底
+                # 住任何异常，退回 UnavailableExecutor，后续 run_approved 会如实记 note——
+                # 单台炸了不中断其它台（与 start_investigation 多机路径同口径）。
+                try:
+                    ex = resolve_executor(
+                        srv, tenant_id=tenant_id, con=con, allow_writes=allow_writes
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    ex = UnavailableExecutor(
+                        note=f"无法初始化执行器：{type(exc).__name__}: {exc}"
+                    )
+                try:
+                    result = ex.run_approved(command)
+                except Exception as exc:  # noqa: BLE001 —— 单台炸了不中断其它台
+                    result = ExecResult(
+                        command, exit_code=None, note=f"执行处置时出现异常：{type(exc).__name__}: {exc}"
+                    )
+                _insert_step(
+                    con,
+                    task_id=task_id,
+                    action=STEP_FIX,
+                    command=command,
+                    output=result.as_output(),
+                    server_id=sid,
+                )
+                _audit(
+                    con,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    server_id=sid,
+                    command=command,
+                    result=result.as_output(),
+                )
+                con.commit()
+                failed = (
+                    result.exit_code not in (0, None)
+                    or has_exception_note(result.note)
+                    or (result.exit_code is None and result.note is not None and not result.protected)
+                )
+                machine_ok[sid] = not failed
+            ok_count = sum(1 for ok in machine_ok.values() if ok)
+            fail_count = len(machine_ok) - ok_count
+            _finish_multi(
+                con,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                description=task["title"],
+                status=TASK_FAILED if fail_count > 0 else TASK_DONE,
+                ok_count=ok_count,
+                fail_count=fail_count,
+            )
+            return True
+
+        # 单服务器老路径：只在起始机器上执行一次
         executor = resolve_executor(
             {
                 "host": task["server_host"],
@@ -1441,6 +1644,50 @@ def _finish(
         # 报告抬头要写「已完成/已拒绝」，而库里这一行此刻还是 running：先按终态构造
         task = {**task, "status": status, "finished_at": _now()}
     report = build_report(task=task, steps=steps, description=description)
+    _insert_step(
+        con,
+        task_id=task_id,
+        action=STEP_REPORT,
+        command=None,
+        output=f"{report['headline']}\n（完整报告已生成，见下方「排查报告」）",
+    )
+    _set_status(con, task_id, status, tenant_id=tenant_id, finished=True)
+    con.commit()
+
+
+def _finish_multi(
+    con: sqlite3.Connection,
+    *,
+    task_id: int,
+    tenant_id: int,
+    description: str,
+    status: str,
+    ok_count: int,
+    fail_count: int,
+) -> None:
+    """多机排查收尾（卡 t_7dd725ef）：与 :func:`_finish` 同口径，额外在报告里写
+    「N 台成功 / M 台失败」的机器维度汇总。
+
+    ``status`` 由调用方按「任一台失败 → failed」给；报告的结论段会附上机器成败计数，
+    让客户一眼看到是哪几台没跑通。``build_report`` 本身不改（它从 steps 推指标），
+    这里只在结论段后补一行机器维度汇总——steps 里每条 check 已带 ``server_id``，
+    报告的证据段已经按机器分组，这里只是把汇总数写到抬头 / 结论。
+    """
+    steps = load_steps(con, task_id)
+    task = load_task(con, task_id, tenant_id=tenant_id)
+    if task is not None:
+        task = {**task, "status": status, "finished_at": _now()}
+    report = build_report(task=task, steps=steps, description=description)
+    # 在结论段补机器维度汇总（卡 t_7dd725ef 验收：报告写清 N 台成功 / M 台失败）
+    for section in report.get("sections", []):
+        if section.get("key") == "conclusion":
+            section["body"] = (
+                section.get("body", "")
+                + f"\n多机排查结果：{ok_count} 台成功 / {fail_count} 台失败。"
+            )
+            break
+    # 抬头也带上机器维度计数
+    report["headline"] = f"{report.get('headline', '')}（{ok_count} 台成功 / {fail_count} 台失败）"
     _insert_step(
         con,
         task_id=task_id,

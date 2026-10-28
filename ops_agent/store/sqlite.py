@@ -20,6 +20,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 from typing import Any
+from collections.abc import Sequence
 
 from .base import (
     AuditLogRepository,
@@ -82,6 +83,16 @@ CREATE TABLE IF NOT EXISTS task_steps(
     seq INTEGER, action TEXT, command TEXT, output TEXT, created_at TEXT,
     server_id INTEGER REFERENCES servers(id));
 
+-- 任务→服务器多选（看板卡 t_7dd725ef：一次排查可选多台机器，引擎在每台上跑同样的检查）
+-- ``tasks.server_id`` 仍是「起始机器」（向后兼容 + 客户级 NULL 语义），多选的完整清单写在这里。
+-- 这张表**没有 tenant_id 列**（与 role_servers 同口径）：机器才带租户，归属靠 JOIN servers
+-- 按会话租户交叉校验。组合主键自带唯一性，重复 INSERT 直接撞主键忽略（INSERT OR IGNORE）。
+-- 老库迁移：tasks.server_id 非 NULL 的老任务回填一行（见下面的 _migrate_task_servers）。
+CREATE TABLE IF NOT EXISTS task_servers(
+    task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    server_id INTEGER REFERENCES servers(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, server_id));
+
 -- 审计日志（append-only，只插不改；差异化卖点的落地）
 CREATE TABLE IF NOT EXISTS audit_logs(
     id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
@@ -139,6 +150,7 @@ CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_i
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
 CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, seq);
+CREATE INDEX IF NOT EXISTS idx_task_servers_task ON task_servers(task_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created
     ON audit_logs(tenant_id, created_at);
 
@@ -214,6 +226,58 @@ def _migrate_task_steps_server_id(con: StoreConnection) -> bool:
     if "server_id" in _columns(con.raw(), "task_steps"):
         return False
     con.execute("ALTER TABLE task_steps ADD COLUMN server_id INTEGER REFERENCES servers(id)")
+    return True
+
+
+def _migrate_task_servers(con: StoreConnection) -> bool:
+    """老库升级 ``task_servers`` 回填：把 ``tasks.server_id`` 非 NULL 的老任务补一行到 ``task_servers``。
+
+    多选服务器排查（看板卡 t_7dd725ef）之后，一次排查的完整机器清单写在 ``task_servers``；
+    ``tasks.server_id`` 仍保留（起始机器 + 向后兼容），老任务只有一台机器，回填成
+    ``task_servers(task_id, server_id=tasks.server_id)`` 一行，时间线与详情的「机器清单」
+    读路径就能统一走 ``task_servers``，不必再为老数据走 steps 回退分支。
+
+    ``task_servers`` 这张表本身由 :data:`SCHEMA_SQL` 的 ``CREATE TABLE IF NOT EXISTS`` 在
+    ``executescript`` 阶段建好（老库首次跑新版本 init-db 时也会建出空表），所以**这里不再建表**，
+    只负责回填——与 :func:`_migrate_users_role` / :func:`_migrate_task_steps_server_id`
+    「补列」的语义不同（那两个是 ALTER TABLE ADD COLUMN，CREATE TABLE IF NOT EXISTS 不会
+    给已有表补列；这里是整张新表，CREATE TABLE IF NOT EXISTS 已经建好）。
+
+    - **幂等信号**：用「``tasks.server_id`` 非 NULL 但 ``task_servers`` 里还没有对应行」
+      的任务数判断。回填后这个计数为 0，下次 init-db 直接返回 False，不重跑；
+    - **只回填 server_id 非 NULL 的任务**：客户级排查（NULL）本来就没有选中机器，
+      不编造一行；
+    - 回填用 ``INSERT OR IGNORE`` 兜住并发竞争（理论上的重复写），主键冲突直接忽略；
+    - 回填在 own_transaction 模式里跑，半路失败回滚，不留半个回填。
+    """
+    cur = con.execute(
+        "SELECT COUNT(*) FROM tasks t "
+        "WHERE t.server_id IS NOT NULL "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM task_servers ts "
+        "  WHERE ts.task_id = t.id AND ts.server_id = t.server_id)"
+    )
+    pending = int(cur.fetchone()[0] or 0)
+    if pending == 0:
+        return False
+    own_transaction = not con.in_transaction
+    if own_transaction:
+        con.execute(con.dialect.begin_statement)
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO task_servers (task_id, server_id) "
+            "SELECT id, server_id FROM tasks "
+            "WHERE server_id IS NOT NULL "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM task_servers ts "
+            "  WHERE ts.task_id = tasks.id AND ts.server_id = tasks.server_id)"
+        )
+    except BaseException:
+        if own_transaction:
+            con.execute(con.dialect.rollback_statement)
+        raise
+    if own_transaction:
+        con.execute(con.dialect.commit_statement)
     return True
 
 
@@ -341,6 +405,7 @@ class SqliteStore(Store):
             # 老库升级：IF NOT EXISTS 不会给已有表补列，靠 ALTER TABLE 补出来
             _migrate_users_role(con)
             _migrate_task_steps_server_id(con)  # 跨机器排查：task_steps.server_id
+            _migrate_task_servers(con)  # 多选服务器排查：老任务按 server_id 回填 task_servers
             # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
             # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
             # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。
@@ -573,6 +638,73 @@ class SqliteTaskRepository(TaskRepository):
             ),
         )
         return int(cur.lastrowid or 0)
+
+    def add_task_servers(
+        self,
+        con: StoreConnection,
+        *,
+        task_id: int,
+        server_ids: Sequence[int],
+    ) -> None:
+        """写一条任务的多选机器清单（卡 t_7dd725ef）：``INSERT OR IGNORE`` 幂等。
+
+        空清单不写任何行（客户级排查）。调用方先建好任务（外键兜底），
+        重复写撞主键直接忽略——同一任务多次 ``add`` 不会重复行、也不报错。
+        """
+        if not server_ids:
+            return
+        rows = [(int(task_id), int(sid)) for sid in server_ids]
+        con.executemany(
+            "INSERT OR IGNORE INTO task_servers (task_id, server_id) VALUES (?, ?)",
+            rows,
+        )
+
+    def list_task_servers(
+        self, con: StoreConnection, *, task_id: int, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        """取一条任务选中的机器清单（卡 t_7dd725ef），JOIN servers 按租户交叉校验。
+
+        先验任务归属：``tasks`` 行不属于 ``tenant_id`` 就返回空清单——跨租户的
+        ``task_id`` 在这里拿不到行（在 API 层 :meth:`load_task` 那道已经 404，这里是
+        仓储层兜底，不给「查别人的任务」开侧门）。任务属于本租户时，``task_servers``
+        没有 ``tenant_id`` 列（与 ``role_servers`` 同口径），归属靠 JOIN ``servers``
+        上的 ``tenant_id`` 兜住：机器换租户 / 被删时这里拿不到行，按「服务器#id / host —」
+        口径退回占位，不谎称在别的机器上跑过。``status`` 取 ``servers`` 行（当前 schema
+        没有该列时为空串，留作前置兼容字段）。
+        """
+        owned = con.execute(
+            "SELECT 1 FROM tasks WHERE id = ? AND tenant_id = ?",
+            (int(task_id), int(tenant_id)),
+        ).fetchone()
+        if owned is None:
+            return []
+        rows = con.execute(
+            """
+            SELECT ts.server_id AS id, s.name AS name, s.host AS host
+            FROM task_servers ts
+            LEFT JOIN servers s ON s.id = ts.server_id AND s.tenant_id = ?
+            WHERE ts.task_id = ?
+            ORDER BY ts.server_id
+            """,
+            (int(tenant_id), int(task_id)),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            sid = int(row["id"]) if row["id"] is not None else None
+            if sid is None:
+                continue
+            name = row["name"]
+            host = row["host"]
+            # 机器被删 / 换租户时 JOIN 拿不到行，退回既有占位口径
+            result.append(
+                {
+                    "id": sid,
+                    "name": str(name).strip() if name is not None else f"服务器#{sid}",
+                    "host": (str(host).strip() if host is not None else "") or "—",
+                    "status": "",  # servers 当前没有 status 列，留空串作前置兼容字段
+                }
+            )
+        return result
 
 
 class SqliteModelConfigRepository(ModelConfigRepository):

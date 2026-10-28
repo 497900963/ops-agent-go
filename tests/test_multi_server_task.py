@@ -288,6 +288,89 @@ def test_init_db_migrates_legacy_task_steps_without_losing_history(tmp_path):
         con.close()
 
 
+def test_init_db_migrates_task_servers_backfill_from_tasks_server_id(tmp_path):
+    """老库升级 ``task_servers``（卡 t_7dd725ef）：``tasks.server_id`` 非 NULL 的回填一行。
+
+    幂等：重复 init-db 不重复写、不丢已有数据；客户级任务（server_id 为 NULL）不回填。
+    """
+    db_file: Path = tmp_path / "legacy.db"
+    con = sqlite3.connect(db_file)
+    con.executescript(LEGACY_SCHEMA)
+    con.executemany("INSERT INTO tenants(id, name) VALUES (?, ?)", [(1, "acme"), (2, "globex")])
+    con.executemany(
+        "INSERT INTO servers(id, tenant_id, name, host) VALUES (?, ?, ?, ?)",
+        [(1, 1, "nginx", "10.0.0.11"), (2, 1, "app", "10.0.0.12"), (3, 2, "other", "10.9.9.9")],
+    )
+    con.executemany(
+        "INSERT INTO tasks(id, tenant_id, server_id, title, status) VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, 1, 1, "nginx 挂了", "done"),  # server_id 非 NULL → 回填一行
+            (2, 1, 2, "app 内存满", "done"),  # server_id 非 NULL → 回填一行
+            (3, 1, None, "客户级排查", "done"),  # server_id NULL → 不回填
+        ],
+    )
+    con.commit()
+    con.close()
+
+    db.init_db(db_file)
+
+    con = db.connect_writable(db_file)
+    try:
+        # task_servers 表建出来了
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_servers'"
+            )
+        }
+        assert "task_servers" in tables
+
+        # tasks.server_id 非 NULL 的回填了一行；NULL 的没回填
+        rows = con.execute(
+            "SELECT task_id, server_id FROM task_servers ORDER BY task_id, server_id"
+        ).fetchall()
+        assert [(r[0], r[1]) for r in rows] == [(1, 1), (2, 2)]
+    finally:
+        con.close()
+
+    # 幂等：重复 init-db 不重复写、不丢已有数据
+    db.init_db(db_file)
+    db.init_db(db_file)
+    con = db.connect_writable(db_file)
+    try:
+        rows = con.execute(
+            "SELECT task_id, server_id FROM task_servers ORDER BY task_id, server_id"
+        ).fetchall()
+        assert [(r[0], r[1]) for r in rows] == [(1, 1), (2, 2)]
+    finally:
+        con.close()
+
+    # 新建的多选任务手动写 task_servers 不被迁移影响
+    con = db.connect_writable(db_file)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "INSERT INTO tasks(id, tenant_id, server_id, title, status) VALUES (4, 1, 1, '多机', 'running')"
+        )
+        con.executemany(
+            "INSERT INTO task_servers(task_id, server_id) VALUES (?, ?)",
+            [(4, 1), (4, 2)],
+        )
+        con.execute("COMMIT")
+    finally:
+        con.close()
+
+    db.init_db(db_file)  # 再迁移：已有行不丢、不重复
+    con = db.connect_writable(db_file)
+    try:
+        rows = con.execute(
+            "SELECT task_id, server_id FROM task_servers WHERE task_id = 4 ORDER BY server_id"
+        ).fetchall()
+        assert [(r[0], r[1]) for r in rows] == [(4, 1), (4, 2)]
+    finally:
+        con.close()
+
+
 # ============================================================ 机器发现：list_servers
 
 
@@ -788,7 +871,7 @@ def test_task_detail_exposes_the_server_of_each_step(client, env):
 
     assert [step["seq"] for step in task["steps"]] == [1, 2, 3]
     assert [step["server_id"] for step in task["steps"]] == [1, 3, None]
-    assert task["steps"][0]["server"] == {"id": 1, "name": "nginx-web", "host": "10.0.0.11"}
+    assert task["steps"][0]["server"] == {"id": 1, "name": "nginx-web", "host": "10.0.0.11", "status": ""}
     assert task["steps"][1]["server"]["host"] == "10.0.0.20"
     assert task["steps"][2]["server"]["id"] is None
     # 机器列表按首次出现顺序，前端直接照它分组
@@ -853,7 +936,7 @@ def test_pending_approval_card_names_the_target_machine(client, env):
     assert task["pending_approval"]["server_id"] == 3
     assert task["pending_approval"]["server_name"] == "db-primary"
     assert task["pending_approval"]["server_host"] == "10.0.0.20"
-    assert task["pending_approval"]["server"] == {"id": 3, "name": "db-primary", "host": "10.0.0.20"}
+    assert task["pending_approval"]["server"] == {"id": 3, "name": "db-primary", "host": "10.0.0.20", "status": ""}
     # 机器列表里两台都出现了：检查在 nginx 上，处置提议在数据库上
     assert [server["id"] for server in task["servers"]] == [1, 3]
 

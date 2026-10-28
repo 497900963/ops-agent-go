@@ -629,3 +629,224 @@ def test_run_preflight_resolver_exception_falls_back_to_unavailable(monkeypatch)
     assert results[0].ok is False
     assert "无法初始化执行器" in results[0].reason
 
+
+# ----------------------------------------------- 多选服务器排查（卡 t_7dd725ef）
+
+
+@pytest.fixture()
+def _multi_db(tmp_path, monkeypatch):
+    """独立库 + 三台本机机器（127.0.0.1 → LocalExecutor）+ 一条多选任务（task_servers 三行）。"""
+    db_file = tmp_path / "ops-agent.db"
+    monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
+    monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("OPS_AGENT_EXEC_ALLOW_WRITES", raising=False)
+    db.init_db(db_file)
+
+    now = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(db_file)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    con.execute("INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)", (1, "acme", now))
+    con.execute(
+        "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        (1, "alice", "x", 1, now),
+    )
+    # 三台本机机器：1 / 2 / 3（都走 LocalExecutor，不依赖 SSH 凭证）
+    con.executemany(
+        "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, 1, "web-1", "127.0.0.1", 22, "ops", now),
+            (2, 1, "web-2", "127.0.0.1", 22, "ops", now),
+            (3, 1, "web-3", "127.0.0.1", 22, "ops", now),
+        ],
+    )
+    # 多选任务：tasks.server_id = 1（起始机器），task_servers 写全 3 台
+    con.execute(
+        "INSERT INTO tasks (id, tenant_id, server_id, user_id, title, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (1, 1, 1, 1, "多台机器磁盘都满了", diagnose.TASK_RUNNING, now),
+    )
+    con.executemany(
+        "INSERT INTO task_servers (task_id, server_id) VALUES (?, ?)",
+        [(1, 1), (1, 2), (1, 3)],
+    )
+    con.commit()
+    con.close()
+    return db_file
+
+
+def test_multi_server_check_steps_expand_per_machine(_multi_db):
+    """多选 3 台：每条检查在每台上各跑一次，check 步骤的 server_id 覆盖 3 个不同值。"""
+    diagnose.start_investigation(
+        task_id=1,
+        tenant_id=1,
+        user_id=1,
+        description="帮我看看机器状态",  # 无危险处置：检查跑完即收尾
+    )
+
+    con = sqlite3.connect(_multi_db)
+    con.row_factory = sqlite3.Row
+    try:
+        check_rows = con.execute(
+            "SELECT server_id FROM task_steps WHERE action = ? ORDER BY seq, server_id",
+            (diagnose.STEP_CHECK,),
+        ).fetchall()
+        assert check_rows, "没有 check 步骤"
+        # 每台都跑过：server_id 集合 = {1, 2, 3}
+        assert {row["server_id"] for row in check_rows} == {1, 2, 3}
+        # check 步骤数 = 检查项数 × 机器数（每条检查在每台上各一条）
+        assert len(check_rows) % 3 == 0  # 3 台
+
+        task = diagnose.load_task(con, 1, tenant_id=1)
+        assert task["status"] == diagnose.TASK_DONE
+    finally:
+        con.close()
+
+
+def test_multi_server_approval_aggregated_once_with_affected_count(_multi_db):
+    """多选 + 危险处置：只挂一张审批卡，正文写「影响台数：3」与机器清单。"""
+    diagnose.start_investigation(
+        task_id=1,
+        tenant_id=1,
+        user_id=1,
+        description="服务器磁盘快满了，日志写不进去",  # 触发危险处置 → 挂审批
+    )
+
+    con = sqlite3.connect(_multi_db)
+    con.row_factory = sqlite3.Row
+    try:
+        task = diagnose.load_task(con, 1, tenant_id=1)
+        assert task["status"] == diagnose.TASK_PENDING_APPROVAL
+
+        approval_rows = con.execute(
+            "SELECT command, output, server_id FROM task_steps WHERE action = ?",
+            (diagnose.STEP_APPROVAL,),
+        ).fetchall()
+        assert len(approval_rows) == 1, "多机排查审批只挂一张卡（聚合审批）"
+        approval = approval_rows[0]
+        assert "影响台数：3" in approval["output"]
+        assert "web-1" in approval["output"] and "web-2" in approval["output"] and "web-3" in approval["output"]
+        # 审批卡 server_id 指回起始机器（第一台）
+        assert approval["server_id"] == 1
+    finally:
+        con.close()
+
+
+def test_multi_server_approval_runs_fix_on_each_machine(_multi_db):
+    """多机审批通过：在每台上各执行一次 run_approved，每台落一条 fix 步骤（server_id 各自）。"""
+    diagnose.start_investigation(
+        task_id=1, tenant_id=1, user_id=1,
+        description="服务器磁盘快满了，日志写不进去",
+    )
+    diagnose.decide_approval(
+        task_id=1, tenant_id=1, user_id=1, username="alice", decision="approve",
+    )
+
+    con = sqlite3.connect(_multi_db)
+    con.row_factory = sqlite3.Row
+    try:
+        fix_rows = con.execute(
+            "SELECT server_id FROM task_steps WHERE action = ? ORDER BY server_id",
+            (diagnose.STEP_FIX,),
+        ).fetchall()
+        # 每台都执行了处置：3 条 fix，server_id 各不同
+        assert len(fix_rows) == 3
+        assert [row["server_id"] for row in fix_rows] == [1, 2, 3]
+
+        task = diagnose.load_task(con, 1, tenant_id=1)
+        assert task["status"] in diagnose.TERMINAL_STATUSES
+    finally:
+        con.close()
+
+
+def test_multi_server_single_failure_does_not_interrupt_others(_multi_db, monkeypatch):
+    """单台失败不中断其它台：注入第 2 台执行器抛异常，第 1 / 3 台仍正常跑完。"""
+
+    # 把 resolve_executor 桩成：server_id=2 抛异常，其余走真实 LocalExecutor
+    real_resolve = diagnose.resolve_executor
+
+    def patched_resolver(server, *, tenant_id, con, allow_writes=None, timeout=None, runner=None):
+        if int(server.get("id") or 0) == 2:
+            raise RuntimeError("第 2 台连不上（注入失败）")
+        return real_resolve(
+            server, tenant_id=tenant_id, con=con, allow_writes=allow_writes, timeout=timeout
+        )
+
+    monkeypatch.setattr(diagnose, "resolve_executor", patched_resolver)
+
+    diagnose.start_investigation(
+        task_id=1, tenant_id=1, user_id=1,
+        description="帮我看看机器状态",  # 无危险处置
+    )
+
+    con = sqlite3.connect(_multi_db)
+    con.row_factory = sqlite3.Row
+    try:
+        check_rows = con.execute(
+            "SELECT server_id, output FROM task_steps WHERE action = ? ORDER BY server_id",
+            (diagnose.STEP_CHECK,),
+        ).fetchall()
+        # 三台都有 check 步骤（第 2 台虽然炸了，也落了 step，不中断 1 / 3）
+        assert {row["server_id"] for row in check_rows} == {1, 2, 3}
+        # 第 2 台的 check output 里有「无法初始化执行器」留痕（兜底退回 UnavailableExecutor）
+        server2_checks = [r for r in check_rows if r["server_id"] == 2]
+        assert server2_checks, "第 2 台没落 step（被中断了？）"
+        assert "无法初始化执行器" in (server2_checks[0]["output"] or "")
+
+        task = diagnose.load_task(con, 1, tenant_id=1)
+        # 第 2 台失败 → 任务落 failed（有一台没跑通就不算 done）
+        assert task["status"] == diagnose.TASK_FAILED
+
+        # 报告里写了 N 台成功 / M 台失败
+        report_row = con.execute(
+            "SELECT output FROM task_steps WHERE action = ?", (diagnose.STEP_REPORT,)
+        ).fetchone()
+        assert report_row is not None
+        assert "2 台成功" in report_row["output"]
+        assert "1 台失败" in report_row["output"]
+    finally:
+        con.close()
+
+
+def test_multi_server_approval_single_failure_does_not_interrupt_others(_multi_db, monkeypatch):
+    """多机审批通过时单台执行失败不中断其它台（卡 t_7dd725ef 引擎要求）。"""
+
+    real_resolve = diagnose.resolve_executor
+
+    def patched_resolver(server, *, tenant_id, con, allow_writes=None, timeout=None, runner=None):
+        if int(server.get("id") or 0) == 2:
+            raise RuntimeError("第 2 台连不上（注入失败）")
+        return real_resolve(
+            server, tenant_id=tenant_id, con=con, allow_writes=allow_writes, timeout=timeout
+        )
+
+    monkeypatch.setattr(diagnose, "resolve_executor", patched_resolver)
+
+    diagnose.start_investigation(
+        task_id=1, tenant_id=1, user_id=1,
+        description="服务器磁盘快满了，日志写不进去",  # 触发危险处置 → 挂审批
+    )
+    diagnose.decide_approval(
+        task_id=1, tenant_id=1, user_id=1, username="alice", decision="approve",
+    )
+
+    con = sqlite3.connect(_multi_db)
+    con.row_factory = sqlite3.Row
+    try:
+        fix_rows = con.execute(
+            "SELECT server_id, output FROM task_steps WHERE action = ? ORDER BY server_id",
+            (diagnose.STEP_FIX,),
+        ).fetchall()
+        # 每台都落了 fix 步骤（第 2 台虽然炸了，也不中断 1 / 3）
+        assert len(fix_rows) == 3
+        assert [row["server_id"] for row in fix_rows] == [1, 2, 3]
+        server2 = [r for r in fix_rows if r["server_id"] == 2][0]
+        assert "无法初始化执行器" in (server2["output"] or "")
+
+        task = diagnose.load_task(con, 1, tenant_id=1)
+        # 第 2 台失败 → 任务落 failed
+        assert task["status"] == diagnose.TASK_FAILED
+    finally:
+        con.close()
+

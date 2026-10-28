@@ -321,6 +321,14 @@ TABLES: tuple[TableSpec, ...] = (
         ("role", "server_id", "created_at"),
         timestamps=("created_at",),
     ),
+    # 任务→服务器多选（卡 t_7dd725ef）：组合主键 (task_id, server_id)，没有 tenant_id，
+    # 归属靠 servers / tasks 反查。与 role_servers 同口径。
+    TableSpec(
+        "task_servers",
+        ("task_id", "server_id"),
+        ("task_id", "server_id"),
+        timestamps=(),
+    ),
     # 知识库：vec0 虚拟表用隐式 rowid 当 id，embedding 是 FLOAT[768] 字节串。
     TableSpec(
         "kb_chunks",
@@ -716,8 +724,13 @@ def _upsert_sql(spec: TableSpec, columns: tuple[str, ...]) -> str:
     )
     if spec.conflict == "nothing":
         return sql + " DO NOTHING"
-    # DO UPDATE 不能列主键列（冲突列本身就是它们），只更新业务列
+    # DO UPDATE 不能列主键列（冲突列本身就是它们），只更新业务列。
+    # 纯组合主键表（task_servers / role_servers 这类没有业务列可更新的）没有 SET 子句，
+    # 撞主键就是「行已存在」——DO NOTHING 与 DO UPDATE 语义等价（没有可更新的列），
+    # 且不产生 `DO UPDATE SET` 空尾巴的语法错。
     updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c not in spec.pk)
+    if not updates:
+        return sql + " DO NOTHING"
     return f"{sql} DO UPDATE SET {updates}"
 
 

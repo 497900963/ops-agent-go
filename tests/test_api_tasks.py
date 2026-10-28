@@ -417,3 +417,109 @@ def test_unknown_task_is_404(client):
     _login(client)
     assert client.get("/opsapi/tasks/9999").status_code == 404
     assert client.get("/opsapi/tasks/9999/report").status_code == 404
+
+
+# --------------------------------------------------- 多选服务器（卡 t_7dd725ef）
+
+
+def test_multi_select_creates_task_servers_and_check_steps_per_machine(client, app_env, monkeypatch):
+    """多选 3 台：task_servers 写全 3 台，check 步骤在每台上各跑一次，server_id 三个不同值。"""
+    _add_server(app_env["db"], 11, "127.0.0.1")
+    _add_server(app_env["db"], 12, "127.0.0.1")
+    _stub_preflight(monkeypatch, {1: "ok", 11: "ok", 12: "ok"})
+    _login(client)
+
+    resp = client.post(
+        "/opsapi/tasks",
+        json={"server_ids": [1, 11, 12], "description": "多台机器磁盘都满了"},
+    )
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    task_id = task["id"]
+
+    # task_servers 写了 3 台，servers 字段读自 task_servers
+    assert [s["id"] for s in task["servers"]] == [1, 11, 12]
+    assert all(s["status"] == "" for s in task["servers"])  # 契约字段（servers 表无该列 → 空串）
+
+    done = _wait_task(client, task_id, until=("done", "failed", "pending_approval"))
+    steps = client.get(f"/opsapi/tasks/{task_id}").json()["task"]["steps"]
+    check_steps = [s for s in steps if s["action"] == "check"]
+    # 每台都跑过检查：check 步骤的 server_id 覆盖全部 3 台
+    assert {s["server_id"] for s in check_steps} == {1, 11, 12}
+
+    # 库里 task_servers 也是 3 行
+    con = sqlite3.connect(app_env["db"])
+    try:
+        rows = con.execute(
+            "SELECT server_id FROM task_servers WHERE task_id = ? ORDER BY server_id", (task_id,)
+        ).fetchall()
+    finally:
+        con.close()
+    assert [r[0] for r in rows] == [1, 11, 12]
+    # tasks.server_id 仍是起始机器（第一台）
+    assert task["server"]["id"] == 1
+
+
+def test_multi_select_with_cross_tenant_server_returns_404_no_task(client, app_env, monkeypatch):
+    """多选里混入别租户的机器：404，不建任务、不预检。"""
+    _add_server(app_env["db"], 11, "127.0.0.1")
+    _stub_preflight(monkeypatch, {1: "ok", 11: "ok", 2: "ok"})
+    _login(client)
+    # server 2 属于租户 2（bob），alice 选不到
+    resp = client.post(
+        "/opsapi/tasks",
+        json={"server_ids": [1, 11, 2], "description": "混入了别人的机器"},
+    )
+    assert resp.status_code == 404
+    # 没建任务
+    con = sqlite3.connect(app_env["db"])
+    try:
+        assert con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM task_servers").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_multi_select_empty_array_returns_400(client):
+    """server_ids 给空数组：400「至少要选一台」（空多选无意义）。"""
+    _login(client)
+    resp = client.post(
+        "/opsapi/tasks", json={"server_ids": [], "description": "磁盘满"}
+    )
+    assert resp.status_code == 400
+    assert "至少要选一台" in resp.json()["detail"]
+
+
+def test_multi_select_inconsistent_with_server_id_returns_400(client):
+    """server_ids 与 server_id 同时给但不一致：400。"""
+    _login(client)
+    resp = client.post(
+        "/opsapi/tasks",
+        json={"server_ids": [1, 2], "server_id": 1, "description": "磁盘满"},
+    )
+    assert resp.status_code == 400
+    assert "不一致" in resp.json()["detail"]
+
+
+def test_multi_select_consistent_with_server_id_is_accepted(client, monkeypatch):
+    """server_ids == [server_id]（一致）：合法，按多选走（等价于单选）。"""
+    _stub_preflight(monkeypatch, {1: "ok"})
+    _login(client)
+    resp = client.post(
+        "/opsapi/tasks",
+        json={"server_ids": [1], "server_id": 1, "description": "磁盘满"},
+    )
+    assert resp.status_code == 201, resp.text
+
+
+def test_single_server_id_backward_compat_writes_task_servers(client, monkeypatch):
+    """老调用方只给 server_id：等价于 server_ids=[server_id]，task_servers 写一行，行为不变。"""
+    _stub_preflight(monkeypatch, {1: "ok"})
+    _login(client)
+    resp = client.post(
+        "/opsapi/tasks", json={"server_id": 1, "description": "磁盘满"}
+    )
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    # servers 字段从 task_servers 读出，就一台
+    assert [s["id"] for s in task["servers"]] == [1]
