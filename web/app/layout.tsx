@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 
 import { BootScreen } from "@/components/BootScreen";
+import { ToastProvider } from "@/components/Toast";
 
 import "./globals.css";
 
@@ -29,7 +30,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="zh-CN">
       <body>
         <BootScreen />
-        {children}
+        {/* 全局 toast 出口（卡 t_0b1d548f）：挂在根布局，登录页与应用外壳共用同一份。 */}
+        <ToastProvider>{children}</ToastProvider>
       </body>
     </html>
   );

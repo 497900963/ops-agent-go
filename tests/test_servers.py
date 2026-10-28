@@ -14,7 +14,7 @@ from functools import lru_cache
 import pytest
 from fastapi.testclient import TestClient
 
-from ops_agent import auth, db, servers
+from ops_agent import auth, config, db, servers
 from ops_agent.app import create_app
 
 PASSWORD = "correct horse battery staple"
@@ -175,6 +175,39 @@ def test_create_accepts_explicit_port(client, app_env):
     assert resp.status_code == 201, resp.text
     assert resp.json()["server"]["port"] == 2222
     assert _rows(app_env["db"])[-1]["port"] == 2222
+
+
+def test_create_duplicate_host_port_in_same_tenant_is_409(client, app_env):
+    """同租户同 host:port 重复登记 → 409（GUI 验收发现：之前完全不拦截，重复纳管成对出现）。"""
+    _login(client)
+    first = _create(client, name="web-01", host="10.0.0.1", ssh_user="deploy")
+    assert first.status_code == 201, first.text
+    dup = _create(client, name="web-01-副本", host="10.0.0.1", ssh_user="deploy")
+    assert dup.status_code == 409, dup.text
+    detail = dup.json()["detail"]
+    assert "10.0.0.1:22" in detail and "web-01" in detail
+    # 拦截之后库里还是一台（预置的 100 + 第一台）
+    assert [row["id"] for row in _rows(app_env["db"])] == [100, first.json()["server"]["id"]]
+
+
+def test_create_same_host_in_different_tenant_is_allowed(client, app_env):
+    """唯一性是「客户 + host:port」：不同客户登记同一台机器的坐标不冲突（预置 10.9.9.9 在租户 2）。"""
+    _login(client)
+    resp = _create(client, name="同坐标不同客户", host="10.9.9.9", ssh_user="dba")
+    assert resp.status_code == 201, resp.text
+
+
+def test_patch_host_onto_existing_host_is_409(client, app_env):
+    """PATCH 把一台机器改成另一台的坐标也要拦下，否则唯一性从编辑口漏掉。"""
+    _login(client)
+    a = _create(client, name="a", host="10.0.0.10", ssh_user="root").json()["server"]
+    b = _create(client, name="b", host="10.0.0.11", ssh_user="root").json()["server"]
+    resp = client.patch(f"/opsapi/servers/{b['id']}", json={"host": "10.0.0.10"})
+    assert resp.status_code == 409, resp.text
+    # 只改端口/名字不碰 host，不受影响
+    ok = client.patch(f"/opsapi/servers/{b['id']}", json={"port": 2222, "name": "b2"})
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["server"]["host"] == "10.0.0.11"
 
 
 def test_create_rejects_tenant_id_in_body(client, app_env):
@@ -435,3 +468,74 @@ def test_delete_missing_server_is_404_and_leaves_credentials_alone(client, app_e
         con.close()
     assert client.delete(f"/opsapi/servers/{server_id}", params={"cascade": "true"}).status_code == 404
     assert _credential_count(app_env["db"]) == 1
+
+
+# -------------------------------------------------- 单机版新增服务器：请求体 tenant_id
+#
+# 卡 t_09a5f9f6：单机版「新增服务器」按所选客户归属，请求体里带 tenant_id 后端要接受；
+# 服务器版保持「请求体带 tenant_id 一律 422」不变（conftest 已把既有用例固定在 server 模式）。
+
+
+@pytest.fixture()
+def single_mode(monkeypatch):
+    """把本用例切到 single 模式（覆盖 conftest 的 session 级 server 固定）。"""
+    monkeypatch.setenv(config.MODE_ENV, config.MODE_SINGLE)
+    yield
+
+
+@pytest.fixture()
+def single_client(app_env, single_mode):
+    with TestClient(create_app()) as c:
+        yield c
+
+
+def test_create_single_mode_uses_body_tenant_id_for_existing_customer(single_client, app_env):
+    """single 模式带已存在客户的 tenant_id → 201，落库归属等于所选客户，不是会话租户。"""
+    _login(single_client)  # alice，会话租户 = 1
+    resp = single_client.post(
+        "/opsapi/servers",
+        json={"name": "globex-web", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 2},
+    )
+    assert resp.status_code == 201, resp.text
+    server = resp.json()["server"]
+    assert server["tenant_id"] == 2  # 所选客户（globex），不是会话租户 1
+
+    rows = _rows(app_env["db"])
+    created = [row for row in rows if row["id"] != 100][0]
+    assert created["tenant_id"] == 2 and created["name"] == "globex-web"
+
+
+def test_create_single_mode_rejects_nonexistent_tenant(single_client, app_env):
+    """single 模式带不存在的 tenant_id → 4xx 且 detail 说明租户不存在；库里不多出行。"""
+    _login(single_client)
+    resp = single_client.post(
+        "/opsapi/servers",
+        json={"name": "x", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 999},
+    )
+    assert 400 <= resp.status_code < 500, resp.text
+    assert resp.status_code != 500
+    assert "租户不存在" in resp.json()["detail"]
+    # 预置的租户 2 机器之外没有多出行
+    assert [row["id"] for row in _rows(app_env["db"])] == [100]
+
+
+def test_create_single_mode_without_tenant_id_uses_session_tenant(single_client, app_env):
+    """single 模式不带 tenant_id → 行为与改动前一致：归属会话租户。"""
+    _login(single_client)  # 会话租户 = 1
+    resp = _create(single_client, name="acme-web")
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["server"]["tenant_id"] == 1  # 来自会话，不是请求体
+    created = [row for row in _rows(app_env["db"]) if row["id"] != 100][0]
+    assert created["tenant_id"] == 1
+
+
+def test_create_server_mode_still_rejects_tenant_id_in_body(client, app_env):
+    """server 模式：请求体带 tenant_id 仍 422（隔离不因 single 例外被削弱）。"""
+    _login(client)
+    resp = client.post(
+        "/opsapi/servers",
+        json={"name": "x", "host": "10.0.0.2", "ssh_user": "root", "tenant_id": 2},
+    )
+    assert resp.status_code == 422, resp.text
+    assert [row["id"] for row in _rows(app_env["db"])] == [100]
+

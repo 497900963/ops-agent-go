@@ -26,6 +26,7 @@ import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch, authMe, DEFAULT_MODE, type OpsMode } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 type TenantRow = {
   id: number;
@@ -75,7 +76,7 @@ function TenantModal({
 }) {
   const [name, setName] = useState(mode.mode === "edit" ? mode.tenant.name : "");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
   const isEdit = mode.mode === "edit";
 
   useEffect(() => {
@@ -89,12 +90,12 @@ function TenantModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    setError(null);
     setBusy(true);
     try {
       await onSubmit(name);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "提交失败");
+      // 错误统一走右上角 toast（卡 t_0b1d548f），重名等后端原因原样透传。
+      toast.error(err instanceof Error ? err.message : "提交失败");
     } finally {
       setBusy(false);
     }
@@ -127,12 +128,6 @@ function TenantModal({
           <span className="section-note">
             名称是本页唯一的可编辑字段：改名后立即生效，重名会被后端 409 拦下。
           </span>
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
         </form>
 
         <div className="modal-foot">
@@ -156,6 +151,7 @@ function TenantModal({
 
 export function TenantsView() {
   const router = useRouter();
+  const toast = useToast();
   const [rows, setRows] = useState<TenantRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<LoadError | null>(null);
@@ -218,6 +214,9 @@ export function TenantsView() {
         });
       }
       setModal(null);
+      toast.success(
+        modal?.mode === "create" ? `已创建${noun}「${name.trim()}」` : `已保存${noun}「${name.trim()}」`,
+      );
       await load();
     } finally {
       setBusy(false);
@@ -232,16 +231,16 @@ export function TenantsView() {
         await apiFetch(`/tenants/${row.id}`, { method: "DELETE" });
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
-          // 后端 detail 是 { message, servers, users, ... }，直接展示 message
-          const text = typeof err.message === "string" ? err.message : "删除被后端拒绝";
-          window.alert(`删除被后端拒绝：${text}`);
+          // 后端 detail 是 { message, servers, users, ... }，err.message 已是可读文案，原样透传。
+          toast.error(err.message);
           return;
         }
         throw err;
       }
+      toast.success(`已删除${noun}「${row.name}」`);
       await load();
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "删除失败");
+      toast.error(err instanceof Error ? err.message : "删除失败");
     } finally {
       setBusy(false);
     }

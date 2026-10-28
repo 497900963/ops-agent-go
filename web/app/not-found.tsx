@@ -23,7 +23,7 @@ export default function NotFound() {
             <br />
             <span>不存在。</span>
           </h1>
-          <p>链接可能已经变了。控制台目前只有总览、智能排查和审计日志三个入口。</p>
+          <p>链接可能已经变了。所有入口都在左侧导航（窄屏在底部标签栏）里，从总览出发就好。</p>
         </div>
       </section>
 

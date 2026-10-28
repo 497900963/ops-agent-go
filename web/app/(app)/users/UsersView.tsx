@@ -22,6 +22,7 @@ import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch, type SessionUser } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 type UserRow = {
   id: number;
@@ -106,7 +107,7 @@ function UserFormModal({
   );
   const [newPassword, setNewPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -123,7 +124,6 @@ function UserFormModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    setError(null);
     setBusy(true);
     try {
       if (isPassword && mode.mode === "password") {
@@ -137,7 +137,8 @@ function UserFormModal({
         setForm((prev) => ({ ...prev, password: "" }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "提交失败");
+      // 错误统一走右上角 toast（卡 t_0b1d548f），后端下发的可读原因原样透传。
+      toast.error(err instanceof Error ? err.message : "提交失败");
     } finally {
       setBusy(false);
     }
@@ -238,12 +239,6 @@ function UserFormModal({
             </>
           )}
 
-          {error ? (
-            <div className="form-error" role="alert">
-              <Icon name="alert" size={16} />
-              <span>{error}</span>
-            </div>
-          ) : null}
         </form>
 
         <div className="modal-foot">
@@ -278,6 +273,7 @@ function RoleBadge({ role }: { role: "admin" | "member" }) {
 
 export function UsersView() {
   const router = useRouter();
+  const toast = useToast();
   const [rows, setRows] = useState<UserRow[]>([]);
   const [tenants, setTenants] = useState<TenantOption[]>([]);
   const [self, setSelf] = useState<SessionUser | null>(null);
@@ -328,6 +324,7 @@ export function UsersView() {
           body: JSON.stringify({ password: payload.password }),
         });
         setModal(null);
+        toast.success("已重置密码");
         await load();
         return;
       }
@@ -342,6 +339,7 @@ export function UsersView() {
             role: payload.form.role,
           }),
         });
+        toast.success(`已创建用户「${payload.form.username.trim()}」`);
       } else if (payload.kind === "edit") {
         const body: Record<string, unknown> = {};
         if (payload.form.tenant_id) body.tenant_id = Number(payload.form.tenant_id);
@@ -356,6 +354,7 @@ export function UsersView() {
           method: "PATCH",
           body: JSON.stringify(body),
         });
+        toast.success(`已保存用户「${payload.form.username}」的修改`);
       }
       setModal(null);
       await load();
@@ -372,14 +371,15 @@ export function UsersView() {
         await apiFetch(`/users/${row.id}`, { method: "DELETE" });
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
-          window.alert(`删除被后端拒绝：${err.message}`);
+          toast.error(err.message);
           return;
         }
         throw err;
       }
+      toast.success(`已删除用户「${row.username}」`);
       await load();
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "删除失败");
+      toast.error(err instanceof Error ? err.message : "删除失败");
     } finally {
       setBusy(false);
     }

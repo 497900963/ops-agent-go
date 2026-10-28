@@ -24,6 +24,7 @@ import { useRouter } from "next/navigation";
 
 import { ApiError, apiFetch } from "@/lib/api";
 import { Icon } from "@/components/Icon";
+import { useToast } from "@/components/Toast";
 
 import styles from "./diagnose.module.css";
 
@@ -197,6 +198,7 @@ function formatDateTime(iso: string | null): string {
 
 export default function DiagnoseView() {
   const router = useRouter();
+  const toast = useToast();
 
   const [servers, setServers] = useState<ServerOption[]>([]);
   const [serverId, setServerId] = useState<string>("");
@@ -208,6 +210,8 @@ export default function DiagnoseView() {
 
   const [booting, setBooting] = useState(true);
   const [busy, setBusy] = useState(false);
+  // 排查页保留内嵌错误条（卡 t_0b1d548f：原 .form-error 可保留），同时所有 API 错误
+  // 也走右上角 toast——toast 是统一出口，内嵌条是页面上下文的辅助显示。
   const [error, setError] = useState<string | null>(null);
   const [live, setLive] = useState<"idle" | "live" | "closed" | "reconnecting">("idle");
   const [note, setNote] = useState("");
@@ -217,6 +221,10 @@ export default function DiagnoseView() {
    * 切换 / 发起新任务时必须重置，否则两个同状态的任务之间会漏掉一次状态刷新。
    */
   const lastStatus = useRef<string | null>(null);
+  // 时间线自动跟随（GUI 验收反馈：审批卡在长.timeline 底部，发起后停在页首容易漏看）
+  const timelineRef = useRef<HTMLOListElement | null>(null);
+  const lastFollowedStepCount = useRef(0);
+  const lastFollowedStatus = useRef<string | null>(null);
 
   const onApiError = useCallback(
     (err: unknown, fallback: string) => {
@@ -224,9 +232,12 @@ export default function DiagnoseView() {
         router.replace("/login/"); // 会话过期：排查数据不公开
         return;
       }
-      setError(err instanceof Error ? err.message : fallback);
+      // 错误同时落到右上角 toast（统一出口，卡 t_0b1d548f）与页内错误条（上下文可见）。
+      const message = err instanceof Error ? err.message : fallback;
+      setError(message);
+      toast.error(message);
     },
-    [router],
+    [router, toast],
   );
 
   const loadHistory = useCallback(async (): Promise<TaskSummary[]> => {
@@ -323,6 +334,21 @@ export default function DiagnoseView() {
 
     return () => source.close();
   }, [task?.id, task?.is_terminal, loadHistory, loadReport, onApiError]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 时间线自动跟随：执行中的任务每长出一步就滚到最新一条，审批卡不再沉在首屏外。
+  // 只在「步骤数增加」或「转入待审批」且任务未结束时触发——回放已完成的记录、打开历史都不打扰。
+  useEffect(() => {
+    const count = task?.steps.length ?? 0;
+    const previousCount = lastFollowedStepCount.current;
+    const enteredApproval = task !== null && task.status === "pending_approval";
+    const wasApproval = lastFollowedStatus.current === "pending_approval";
+    lastFollowedStepCount.current = count;
+    lastFollowedStatus.current = task?.status ?? null;
+    if (!task || task.is_terminal) return;
+    if (count <= previousCount && !(enteredApproval && !wasApproval)) return;
+    const lastItem = timelineRef.current?.lastElementChild;
+    lastItem?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [task]);
 
   async function startInvestigation() {
     const text = description.trim();
@@ -524,7 +550,7 @@ export default function DiagnoseView() {
                   </div>
                 </div>
 
-                <ol className="timeline">
+                <ol className="timeline" ref={timelineRef}>
                   {task.steps.map((step) => (
                     <li key={step.id} className={`tl-item ${STEP_TONE[step.status] ?? ""}`}>
                       <span className="tl-dot" aria-hidden="true" />
