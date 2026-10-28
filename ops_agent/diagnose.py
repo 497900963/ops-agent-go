@@ -37,7 +37,10 @@ import subprocess
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from .ssh import SshExecutor
 
 from . import audit, config
 
@@ -129,7 +132,8 @@ TASK_STATUS_LABELS: dict[str, str] = {
 #: 表结构不加列，这个标记是两处共用的唯一口径：
 #: - 时间线（:mod:`ops_agent.api.tasks`）靠它把「这一步没跑成」标成失败；
 #: - :func:`decide_approval` 靠它把任务判成 failed。
-#: 「未接入 SSH / 只读保护模式故意没执行」不带这个标记，那两种不算失败。
+#: 「本地只读保护模式故意没执行」（``ExecResult.protected=True``）不带这个标记，
+#: 那是审批已通过、本地保护模式下故意不动手，不算失败，任务仍落 ``done``。
 EXCEPTION_MARKER = "出现异常"
 
 #: 单条命令输出入库上限（task_steps.output 是 TEXT，避免一条命令把库撑爆）
@@ -731,6 +735,10 @@ class ExecResult:
     exit_code: int | None = 0
     duration_ms: int = 0
     note: str | None = None
+    #: ``True`` = 本地只读保护模式下「审批已通过、故意没真实执行」。这是唯一一种
+    #: ``exit_code is None`` 且 ``note`` 非空却**不算失败**的情形（任务仍落 ``done``）；
+    #: SSH 执行后端的「凭证不可用 / 连接失败 / 超时」不带这个标记 → 算失败。
+    protected: bool = False
 
     @property
     def ok(self) -> bool:
@@ -840,15 +848,22 @@ class LocalExecutor:
                     f"审批已通过，但本地执行器处于只读保护模式，未真实执行——{reason}；"
                     "生产环境由 SSH 执行后端在目标机器上执行。"
                 ),
+                protected=True,
             )
         return self._spawn(command, timeout=timeout)
 
 
 class UnavailableExecutor:
-    """非本机目标：SSH 执行后端尚未接入，如实返回「没执行」。"""
+    """执行器初始化失败的兜底：拿不到可用执行器时如实返回「没执行」**并写明真实原因**。
 
-    def __init__(self, *, host: str) -> None:
-        self.host = host
+    SSH 执行后端已接入（:class:`ops_agent.ssh.SshExecutor`），非本机目标不再走这里；
+    走到本类的只剩「凭证不可用 / 目标主机名非法 / 缺少 age 或 sshpass 客户端」这类
+    构造真执行器时就有真实原因、且无法继续的情形。``note`` 必须写明真实原因，
+    不许再用「SSH 后端没接」之类的占位文案。
+    """
+
+    def __init__(self, *, note: str) -> None:
+        self.note = note
 
     def run(self, command: str, *, timeout: float | None = None) -> ExecResult:
         return self._unavailable(command)
@@ -857,22 +872,46 @@ class UnavailableExecutor:
         return self._unavailable(command)
 
     def _unavailable(self, command: str) -> ExecResult:
-        return ExecResult(
-            command,
-            exit_code=None,
-            note=(
-                f"未在 {self.host} 上执行：SSH 执行后端尚未接入"
-                "（依赖卡：SSH 执行后端），本次排查只在服务端做计划与记录。"
-            ),
-        )
+        return ExecResult(command, exit_code=None, note=self.note)
 
 
-def resolve_executor(server: Mapping[str, Any], *, allow_writes: bool | None = None) -> LocalExecutor | UnavailableExecutor:
-    """按目标主机选执行器：本机走 LocalExecutor，其余如实返回「未执行」。"""
+def resolve_executor(
+    server: Mapping[str, Any],
+    *,
+    tenant_id: int,
+    con: sqlite3.Connection,
+    allow_writes: bool | None = None,
+    timeout: float | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> LocalExecutor | UnavailableExecutor | SshExecutor:
+    """按目标主机选执行器：本机走 :class:`LocalExecutor`，非本机走 SSH 执行后端。
+
+    接口对齐 :func:`ops_agent.engine.tools.default_executor_provider`（已接好的那条路径）：
+    本机 / 非本机分流，凭证按 ``tenant_id`` + ``server_id`` 取（跨租户拿不到 → 退化为
+    agent 主机自己的 ssh 密钥，``BatchMode=yes`` 不交互），取不到或解不开 → 返回带真实
+    原因的 :class:`UnavailableExecutor`。``server`` 必须是完整行（含 ``port`` / ``ssh_user``），
+    由调用方用 :func:`load_task`（已 JOIN 出 ``server_port`` / ``server_ssh_user``）或
+    :func:`ops_agent.servers.get_server` 取得——不在这里自己拼 ssh 命令行。
+
+    非本机目标的只读检查走 ``SshExecutor.run``（白名单闸门与 :class:`LocalExecutor` 同一道），
+    审批通过后的处置走 ``run_approved``；执行器接口与 :class:`LocalExecutor` 一致，调用方不用改。
+    """
     host = str(server.get("host") or "").strip().lower()
     if host in LOCAL_HOSTS:
-        return LocalExecutor(allow_writes=allow_writes)
-    return UnavailableExecutor(host=host or "（未填写 host）")
+        return LocalExecutor(allow_writes=allow_writes, timeout=timeout or DEFAULT_TIMEOUT)
+
+    # 局部导入：ssh 模块在顶层 import 了 diagnose（用 ExecResult / classify_command / 常量），
+    # 这里反向依赖必须在函数内做，否则两边互相 import 会爆 ImportError。
+    from . import ssh as _ssh
+
+    server_id = server.get("id")
+    try:
+        if server_id is None:
+            raise _ssh.SshError("服务器没有 id，无法取凭证与建立 SSH 连接")
+        credential = _ssh.load_credential(con, tenant_id=int(tenant_id), server_id=int(server_id))
+    except (_ssh.CredentialError, _ssh.SshError) as exc:
+        return UnavailableExecutor(note=f"凭证不可用：{exc}")
+    return _ssh.SshExecutor(server, credential=credential, timeout=timeout, runner=runner)
 
 
 # ------------------------------------------------------------------ 数据访问
@@ -1018,15 +1057,19 @@ def start_investigation(
             "id": task["server_id"],
             "host": task["server_host"],
             "name": task["server_name"],
+            "port": task["server_port"],
+            "ssh_user": task["server_ssh_user"],
         }
-        executor = resolve_executor(server, allow_writes=allow_writes)
+        executor = resolve_executor(server, tenant_id=tenant_id, con=con, allow_writes=allow_writes)
         plan = build_plan(description)
 
         _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
         con.commit()
 
+        check_results: list[ExecResult] = []
         for check in plan.checks:
             result = executor.run(check.command)
+            check_results.append(result)
             _insert_step(
                 con,
                 task_id=task_id,
@@ -1061,7 +1104,19 @@ def start_investigation(
             con.commit()
             return
 
-        _finish(con, task_id=task_id, tenant_id=tenant_id, description=description, status=TASK_DONE)
+        # 没有危险处置：只读检查跑完即收尾。非本机目标不可达（连接失败 / 凭证不可用 / 超时 /
+        # 没有 ssh 客户端）时，SshExecutor 把失败翻成 ``note``（本地只读检查正常返回
+        # ``exit_code=0``、``note`` 为空）——「不可达目标不得静默变 done」，有 ``note``
+        # 即说明没在目标上真实执行，落 ``failed``。检查命令本身返回非 0 不算「没执行」
+        # （那是发现项，报告里另有口径），不算在这里。
+        checks_not_executed = any(result.note is not None and not result.protected for result in check_results)
+        _finish(
+            con,
+            task_id=task_id,
+            tenant_id=tenant_id,
+            description=description,
+            status=TASK_FAILED if checks_not_executed else TASK_DONE,
+        )
     except Exception as exc:  # 引擎异常也要在时间线上留痕，不能让任务永远「执行中」
         try:
             _insert_step(
@@ -1156,7 +1211,15 @@ def decide_approval(
             return True
 
         executor = resolve_executor(
-            {"host": task["server_host"], "id": task["server_id"], "name": task["server_name"]},
+            {
+                "host": task["server_host"],
+                "id": task["server_id"],
+                "name": task["server_name"],
+                "port": task["server_port"],
+                "ssh_user": task["server_ssh_user"],
+            },
+            tenant_id=tenant_id,
+            con=con,
             allow_writes=allow_writes,
         )
         try:
@@ -1174,9 +1237,19 @@ def decide_approval(
         )
         con.commit()
 
-        # 处置命令返回非 0，或执行后端抛了异常 → 任务失败。
-        # 注意「未真实执行」（只读保护 / 未接入 SSH）的 exit_code 是 None，那不算失败。
-        failed = result.exit_code not in (0, None) or has_exception_note(result.note)
+        # 失败判定要能区分「执行了但失败」与「没在目标上真实执行」，后者也不许落 done：
+        # - 处置命令返回非 0（含 SSH 连接失败 ssh 退出码 255）→ 失败；
+        # - 执行后端抛了异常（note 带 EXCEPTION_MARKER）→ 失败；
+        # - ``exit_code is None`` 且 ``note`` 非空且**不是**本地只读保护模式
+        #   （``result.protected``）→ 凭证不可用 / 目标不合法 / 超时 / 没有 ssh 客户端，
+        #   命令没真在目标上跑过 → 失败。
+        # 唯一例外是本地只读保护模式「审批已通过、故意没真实执行」（``protected=True``），
+        # 那是 MVP 本地保护语义，不算失败，仍落 ``done``。
+        failed = (
+            result.exit_code not in (0, None)
+            or has_exception_note(result.note)
+            or (result.exit_code is None and result.note is not None and not result.protected)
+        )
         final = TASK_FAILED if failed else TASK_DONE
         _finish(con, task_id=task_id, tenant_id=tenant_id, description=task["title"], status=final)
         return True
@@ -1317,10 +1390,18 @@ def build_report(
             }
         )
 
+    # 没在目标上真实执行的检查：output 里带 ``[说明]`` 且没有 ``[exit N]``（真跑过的命令一定
+    # 有退出码；SSH 连不上 ssh 退出码 255 也算「跑过但失败」，归到 failed_checks）。
+    # SSH 执行后端已接入，这里不再是「未接入」占位——失败原因是连接失败 / 凭证不可用 / 超时。
     failed_checks = [s for s in checks if _exit_code(s.get("output")) not in (0, None)]
-    skipped_checks = [s for s in checks if (s.get("output") or "").startswith("[说明] 未在")]
+    skipped_checks = [
+        s for s in checks
+        if "[说明]" in (s.get("output") or "") and _exit_code(s.get("output")) is None
+    ]
     if skipped_checks:
-        findings.append(f"{len(skipped_checks)} 项检查未在目标机器上执行（SSH 执行后端未接入）。")
+        findings.append(
+            f"{len(skipped_checks)} 项检查未在目标机器上真实执行（连接失败或凭证不可用，详见时间线）。"
+        )
     if failed_checks:
         findings.append(f"{len(failed_checks)} 项检查命令返回非 0 退出码，详见时间线。")
 
