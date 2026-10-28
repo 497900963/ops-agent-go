@@ -60,11 +60,55 @@ def test_record_fills_created_at_automatically_and_sorts_ascending(conn):
     assert rows[0]["created_at"] <= rows[1]["created_at"]
 
 
-def test_record_rejects_missing_tenant_and_empty_command(conn):
-    with pytest.raises(ValueError):
-        audit.record(conn, tenant_id=None, command="uptime")  # type: ignore[arg-type]
+def test_record_rejects_empty_command(conn):
     with pytest.raises(ValueError):
         audit.record(conn, tenant_id=1, command="   ")
+
+
+def test_record_global_scope_tenant_id_normalized_to_null(conn):
+    """卡 t_809dd1cf：全局作用域的 tenant_id 一律归一化为 NULL，绝不写 0。
+
+    0 号租户不存在，写 0 会撞 ``tenants(id)`` 外键；归一化后外键通过，且按
+    系统级事件（``tenant_id IS NULL``）落库，对所有租户的读视图可见。
+    """
+    audit.record(conn, tenant_id=0, command="g-0")  # 不 raise = 外键通过
+    audit.record(conn, tenant_id="0", command="g-str0")  # type: ignore[arg-type]
+    audit.record(conn, tenant_id="", command="g-empty")  # type: ignore[arg-type]
+    audit.record(conn, tenant_id=None, command="g-none")
+    audit.record(conn, tenant_id=7, command="g-flag", is_global=True)
+
+    rows = conn.execute(
+        "SELECT command, tenant_id FROM audit_logs WHERE command LIKE 'g-%' ORDER BY id"
+    ).fetchall()
+    assert len(rows) == 5
+    # 没有任何一行写成 0（或其它全局哨兵）
+    assert all(row["tenant_id"] is None for row in rows)
+
+    # 显式验收：写一条全局事件后 SELECT 出来是 NULL
+    tid = conn.execute(
+        "SELECT tenant_id FROM audit_logs WHERE command = 'g-0'"
+    ).fetchone()["tenant_id"]
+    assert tid is None
+
+    # 系统级行对所有租户的读视图都可见（卡 t_4363d4e2）
+    visible = audit.list_logs(conn, tenant_id=1)
+    assert {"g-0", "g-str0", "g-empty", "g-none", "g-flag"} <= {r["command"] for r in visible}
+
+
+def test_record_keeps_tenant_scoped_ids_unchanged(conn):
+    """卡 t_809dd1cf：非全局哨兵的 tenant_id 语义不变，照旧记在对应租户名下。"""
+    audit.record(conn, tenant_id=1, command="t-1")
+    audit.record(conn, tenant_id=2, command="t-2")
+    assert [r["tenant_id"] for r in audit.list_logs(conn, tenant_id=1) if r["command"] == "t-1"] == [1]
+    assert [r["tenant_id"] for r in audit.list_logs(conn, tenant_id=2) if r["command"] == "t-2"] == [2]
+
+
+def test_record_normalization_logs_debug(conn, caplog):
+    """卡 t_809dd1cf：0 归一化为 NULL 时记 debug 日志，便于溯源。"""
+    import logging as _logging
+    with caplog.at_level(_logging.DEBUG, logger="ops_agent.audit"):
+        audit.record(conn, tenant_id=0, command="g-log")
+    assert any("归一化为 NULL" in rec.message for rec in caplog.records)
 
 
 def test_list_logs_filters_by_time_window(conn):

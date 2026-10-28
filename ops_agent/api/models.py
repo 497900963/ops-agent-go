@@ -21,9 +21,10 @@
    **不记密钥、不记 prompt 正文**。审计写在 SAVEPOINT 里：写失败不阻断配置本身，
    但显式记 WARNING，不能静默吞掉。
 
-审计行的 ``tenant_id`` 锚在**操作者**的租户上（:func:`auth.scope_tenant_id`）：
-``model_configs`` 本身没有租户，但 ``audit_logs.tenant_id`` 是必填外键，用操作者的
-作用域是唯一的合法锚点——全局配置变更因此记在「谁改的」那个租户名下。
+审计行的 ``tenant_id`` 记 ``NULL``（卡 t_4363d4e2）：``model_configs`` 是**系统级**
+配置，不属于任何租户，所以它的操作是平台级事件，不属于任何租户。``audit_logs``
+里 ``tenant_id IS NULL`` 的行在**所有**租户的审计视图里都可见（系统级事件，
+每个租户都该看得到模型池被谁改过）。
 """
 
 from __future__ import annotations

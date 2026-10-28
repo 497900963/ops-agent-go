@@ -11,7 +11,10 @@
 3. 没有任何修改/删除的 Python 入口；同时用 SQLite 触发器在**库层**兜底，
    对 audit_logs 的 UPDATE / DELETE 直接 RAISE(ABORT)，即便有人绕过本模块
    用裸 SQL 也改不动（tests/test_audit_append_only.py 有断言证明）。
-4. 所有查询/导出都必须带 ``tenant_id``（多租户隔离，见 tenant 隔离卡）。
+4. 所有查询/导出都必须带 ``tenant_id``（多租户隔离，见 tenant 隔离卡），
+   但查询结果**始终含 ``tenant_id IS NULL`` 的系统级行**（卡 t_4363d4e2）：
+   那是平台级事件（模型池全局操作、租户管理、升级等），不属于任何租户，
+   所以对**每个**租户的视图都可见。
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
@@ -35,6 +39,13 @@ __all__ = [
     "export_csv",
     "verify",
 ]
+
+logger = logging.getLogger(__name__)
+
+#: 值属于「系统/全局作用域」即「不属于任何租户」的哨兵：0 / '0' / '' / None。
+#: 审计写入前必须把这些归一化为 NULL（卡 t_809dd1cf），否则 0 会撞
+#: ``audit_logs.tenant_id -> tenants(id)`` 的外键（0 号租户不存在）。
+_GLOBAL_TENANT_SENTINELS: tuple[Any, ...] = (0, "0", "", None)
 
 TABLE = "audit_logs"
 
@@ -134,30 +145,59 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def _normalize_tenant_id(value: Any, *, is_global: bool = False) -> int | None:
+    """把全局作用域的 tenant_id 归一化为 NULL。
+
+    审计日志的 ``tenant_id`` 是 ``tenants(id)`` 的外键：``tenant_id=0`` 会撞外键
+    约束（0 号租户不存在），而系统级事件本就「不属于任何租户」。所以凡 ``value``
+    落在哨兵集合 ``(0, '0', '', None)`` 里，或调用方显式标记 ``is_global``，
+    一律返回 ``None``（落库即 ``tenant_id IS NULL``）——既不违反外键，读视图里
+    也按系统级事件可见（卡 t_4363d4e2 / t_809dd1cf）。
+
+    非哨兵值原样返回：``tenant_id=1`` 照旧记在 1 号租户名下，语义不变。
+    """
+    if is_global or value in _GLOBAL_TENANT_SENTINELS:
+        return None
+    return value
+
+
 def record(
     conn: sqlite3.Connection,
     *,
-    tenant_id: int,
+    tenant_id: int | None,
     command: str,
     user_id: int | None = None,
     server_id: int | None = None,
     result: str | None = None,
     created_at: str | None = None,
+    is_global: bool = False,
 ) -> int:
     """追加一条审计日志，返回新行 id。
 
     每一条命令一条记录：tenant_id / user_id / server_id / command / result /
     created_at（文档 §表结构）。除插入外没有任何写入口。
+
+    ``tenant_id`` 为 ``None`` 表示**系统级事件**（卡 t_4363d4e2）：模型池全局配置
+    操作、租户管理、平台升级这类不属于任何租户的动作。``audit_logs.tenant_id``
+    允许 NULL（无 NOT NULL 约束），且 NULL 行在**所有**租户的读视图里都可见。
+
+    **全局作用域归一化**（卡 t_809dd1cf）：``tenant_id`` 落在 ``(0, '0', '', None)``
+    哨兵集合里，或 ``is_global=True`` 时，一律以 ``tenant_id IS NULL`` 落库，绝不写
+    0——0 号租户不存在，写 0 会撞 ``tenants(id)`` 外键。既有调用方传 ``tenant_id=0``
+    无需改动，行为自动从「FK 失败」变成「按系统级事件落库」。
     """
-    if tenant_id is None:
-        raise ValueError("tenant_id is required (multi-tenant isolation key)")
     if not isinstance(command, str) or not command.strip():
         raise ValueError("command must be a non-empty string")
+
+    normalized = _normalize_tenant_id(tenant_id, is_global=is_global)
+    if normalized is None and tenant_id not in (None,):
+        # 0 / '0' / '' 这类「本不该出现的全局哨兵」被归一到 NULL——记下来可溯源。
+        logger.debug("审计日志 tenant_id=%r 归一化为 NULL（系统级事件）", tenant_id)
 
     cur = conn.execute(
         "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (tenant_id, user_id, server_id, command, result, created_at or _now()),
+        (normalized, user_id, server_id, command, result, created_at or _now()),
     )
     return int(cur.lastrowid)
 
@@ -168,7 +208,9 @@ def record(
 def _where(tenant_id: int, since: str | None, until: str | None) -> tuple[str, list[Any]]:
     if tenant_id is None:
         raise ValueError("tenant_id is required (multi-tenant isolation key)")
-    clauses = ["tenant_id = ?"]
+    # 系统级事件（tenant_id IS NULL）不属于任何租户，对每个租户都可见（卡 t_4363d4e2）。
+    # 所以过滤条件是「本租户的行 或 系统级行」，而不是严格等于本租户。
+    clauses = ["(tenant_id = ? OR tenant_id IS NULL)"]
     params: list[Any] = [tenant_id]
     if since is not None:
         clauses.append("created_at >= ?")
@@ -187,7 +229,10 @@ def list_logs(
     until: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """按租户读审计日志（只读，按时间正序）。"""
+    """按租户读审计日志（只读，按时间正序）。
+
+    结果包含本租户的行 + 系统级行（``tenant_id IS NULL``，对所有租户可见）。
+    """
     where, params = _where(tenant_id, since, until)
     sql = f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE {where} ORDER BY created_at, id"
     if limit is not None:

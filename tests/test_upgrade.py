@@ -80,7 +80,7 @@ def env(tmp_path, monkeypatch):
 
 
 def upgrade_rows(db_file: Path) -> list[dict]:
-    """读升级留下的审计记录（系统级记录 tenant_id 为 NULL，得直接查库）。"""
+    """读升级留下的审计记录（系统级记录 tenant_id 为 NULL，直接查库拿全量）。"""
     con = sqlite3.connect(db_file)
     con.row_factory = sqlite3.Row
     try:
@@ -533,7 +533,7 @@ def test_upgrade_restarts_after_a_successful_rollback(env, monkeypatch):
 
 
 def test_upgrade_audit_rows_are_tenant_less(env):
-    """系统级记录 tenant_id 为 NULL：不会污染任何租户的审计列表，但库里查得到。"""
+    """系统级记录 tenant_id 为 NULL：平台事件对所有租户的读视图都可见（卡 t_4363d4e2）。"""
     new = make_wheel(env["tmp"], "0.1.1")
     assert cli.run_upgrade(
         wheel=str(new), db=str(env["db"]),
@@ -547,10 +547,10 @@ def test_upgrade_audit_rows_are_tenant_less(env):
         con.row_factory = sqlite3.Row
         assert con.execute("SELECT tenant_id FROM audit_logs WHERE command = ?",
                            (cli.UPGRADE_AUDIT_COMMAND,)).fetchone()[0] is None
-        # 租户视图（一律带 tenant_id 过滤）看不到它
+        # 租户视图（一律带 tenant_id 过滤）也看得到它——平台级事件对每个租户都可见
         from ops_agent import audit
 
-        assert all(row["command"] != cli.UPGRADE_AUDIT_COMMAND for row in audit.list_logs(con, tenant_id=1))
+        assert any(row["command"] == cli.UPGRADE_AUDIT_COMMAND for row in audit.list_logs(con, tenant_id=1))
     finally:
         con.close()
 

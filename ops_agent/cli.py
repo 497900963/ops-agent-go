@@ -1292,12 +1292,13 @@ def record_upgrade_audit(
 ) -> None:
     """给这次升级写一条 ``audit_logs``（``command = system.upgrade``）。
 
-    为什么**不**走 ``audit.record()``：那个函数强制 ``tenant_id`` 非空（多租户隔离键），
-    但升级是**平台级**动作，不属于任何租户——硬塞一个租户 id，会把某个客户的审计页
-    污染成「平台升级记录」。这里直接 INSERT ``tenant_id = NULL``：外键允许 NULL，
-    append-only 触发器照常在库层生效（只插不改的兜底与用哪个写入函数无关）；而
-    ``list_logs`` 一律带 ``tenant_id = ?`` 过滤，所以这条系统记录不会出现在任何租户的
-    审计列表里。要查它：``SELECT * FROM audit_logs WHERE command = 'system.upgrade'``。
+    升级是**平台级**动作，不属于任何租户，所以记 ``tenant_id = NULL``（系统级事件）。
+    这里直接 INSERT，不走 :func:`audit.record`：CLI 顶层保持轻量（延迟导入），且升级
+    审计不参与 ``record`` 的参数校验——语义与 ``record(..., tenant_id=None)`` 完全一致
+    （卡 t_809dd1cf 归一化后 NULL 就是全局事件的落库口径）。外键允许 NULL，append-only
+    触发器照常在库层生效（只插不改的兜底与用哪个写入函数无关）；``list_logs`` 的结果
+    **始终包含**系统级行（卡 t_4363d4e2），所以这条记录在**每个**租户的审计页都可见。
+    要查它：``SELECT * FROM audit_logs WHERE command = 'system.upgrade'``。
     """
     from . import audit  # 延迟导入：保持 CLI 顶层轻量
 

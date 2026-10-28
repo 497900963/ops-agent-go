@@ -478,15 +478,20 @@ def test_data_layer_queries_are_tenant_scoped(app_env):
 
 
 def test_tenantless_cannot_be_persisted_by_the_data_layer(app_env):
-    """写入口也不允许缺租户键：servers / audit_logs 都直接拒绝，不留裸插入。"""
+    """写入口仍拒绝缺租户键；审计写入口例外——系统级事件允许 tenant_id=NULL。
+
+    servers.create_server 与 audit.list_logs 都要求 tenant_id；但 audit.record 的
+    写入口刻意放宽：tenant_id IS NULL 是平台级事件（卡 t_4363d4e2 / t_809dd1cf），
+    属于合法写入，落库为 NULL。读侧（list_logs）始终要带租户。
+    """
     from ops_agent import audit
 
     con = servers.connect(app_env["db"])
     try:
         with pytest.raises(ValueError, match="tenant_id"):
             servers.create_server(con, tenant_id=None, name="x", host="1.2.3.4", ssh_user="root")
-        with pytest.raises(ValueError, match="tenant_id"):
-            audit.record(con, tenant_id=None, command="df -h")
+        # 审计写入口允许系统级（NULL）事件——不 raise，落库为 tenant_id IS NULL
+        audit.record(con, tenant_id=None, command="df -h")
         with pytest.raises(ValueError, match="tenant_id"):
             audit.list_logs(con, tenant_id=None)
     finally:
