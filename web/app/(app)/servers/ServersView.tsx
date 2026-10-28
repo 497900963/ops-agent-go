@@ -14,6 +14,9 @@
  * 前端**不做**业务判断：凭证状态、在线状态、错误文案（"还有 N 台关联凭证"）全部由后端下发，
  * 这里只上色和排版。
  *
+ * 表单校验（卡 t_c9024f8e）：不用 HTML5 原生必填和浏览器英文气泡，
+ * 提交前统一走 `validateForm` 的中文字段级提示；后端仍是最终裁决。
+ *
  * 客户维度（卡 t_586205e6，只影响 `single`）：
  * - 表头可选「当前客户」，默认**全部客户**；选择写进会话上下文（跨页面共享，见 lib/api）；
  * - 有多个客户时按客户分组显示，只有一个客户就平铺，不做多余的一层壳；
@@ -27,7 +30,14 @@
  * + `.primary-button` / `.ghost-button` + `.modal-overlay`。
  */
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useRouter } from "next/navigation";
 
 import {
@@ -102,6 +112,63 @@ const EMPTY_FORM: ServerForm = {
   password: "",
 };
 
+/** 字段级校验错误：键是表单字段名，值是中文提示（卡 t_c9024f8e）。 */
+type FormErrors = Partial<Record<keyof ServerForm, string>>;
+
+/**
+ * 校验顺序 = 视线顺序：焦点跳到第一个出错字段时不会乱跳。
+ * 凭证字段按当前 kind 动态出现，未渲染的字段不会命中。
+ */
+const FIELD_ORDER: (keyof ServerForm)[] = [
+  "tenant_id",
+  "name",
+  "ssh_user",
+  "host",
+  "port",
+  "private_key",
+  "password",
+];
+
+/**
+ * 提交前统一中文校验（卡 t_c9024f8e）：替代 HTML5 原生必填的英文气泡。
+ * 后端仍是最终裁决；这里只做「不发请求就能发现」的必填与格式检查。
+ */
+function validateForm(form: ServerForm, pickCustomer: boolean): FormErrors {
+  const errors: FormErrors = {};
+
+  if (pickCustomer && form.tenant_id.trim() === "") {
+    errors.tenant_id = "请选择客户";
+  }
+  if (form.name.trim() === "") {
+    errors.name = "请填写名称";
+  }
+  if (form.ssh_user.trim() === "") {
+    errors.ssh_user = "请填写 SSH 用户";
+  }
+  const host = form.host.trim();
+  if (host === "") {
+    errors.host = "请填写主机名或 IP";
+  } else if (/\s/.test(host)) {
+    errors.host = "主机名或 IP 不能包含空格";
+  }
+  const port = form.port.trim();
+  if (port === "") {
+    errors.port = "请填写端口（1–65535）";
+  } else if (!/^\d+$/.test(port)) {
+    errors.port = "端口只能是数字（1–65535）";
+  } else if (Number(port) < 1 || Number(port) > 65535) {
+    errors.port = "端口必须在 1–65535 之间";
+  }
+  // 条件必填：密码方式要密码；私钥方式要私钥，口令可选。
+  if (form.kind === "ssh_key" && form.private_key.trim() === "") {
+    errors.private_key = "请填写私钥（PEM 格式），或把认证方式改为密码";
+  }
+  if (form.kind === "password" && form.password.trim() === "") {
+    errors.password = "请填写密码，或把认证方式改为 SSH 私钥";
+  }
+  return errors;
+}
+
 function pad(value: number): string {
   return String(value).padStart(2, "0");
 }
@@ -149,6 +216,8 @@ function ServerFormModal({
       : EMPTY_FORM,
   );
   const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState<FormErrors>({});
+  const fieldRefs = useRef<Partial<Record<keyof ServerForm, HTMLElement | null>>>({});
   const toast = useToast();
   const editing = mode.mode === "edit";
 
@@ -162,11 +231,39 @@ function ServerFormModal({
 
   function patch(field: keyof ServerForm, value: string) {
     setForm((prev) => ({ ...prev, [field]: value }));
+    // 用户开始修正就撤掉该字段的旧错误；切换凭证类型时两条凭证提示一起撤。
+    setErrors((prev) => {
+      const fields: (keyof ServerForm)[] =
+        field === "kind" ? ["kind", "private_key", "password"] : [field];
+      if (!fields.some((key) => prev[key])) return prev;
+      const next = { ...prev };
+      for (const key of fields) delete next[key];
+      return next;
+    });
+  }
+
+  /** 字段级错误渲染在输入框下方，同时给控件打 aria-invalid（不发原生气泡）。 */
+  function fieldError(field: keyof ServerForm) {
+    const message = errors[field];
+    if (!message) return null;
+    return (
+      <span className="field-error" role="alert">
+        {message}
+      </span>
+    );
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
+    // 先跑统一中文校验：有错就聚焦第一个出错字段，不发请求、不弹 toast。
+    const nextErrors = validateForm(form, pickCustomer);
+    setErrors(nextErrors);
+    const firstInvalid = FIELD_ORDER.find((field) => nextErrors[field]);
+    if (firstInvalid) {
+      fieldRefs.current[firstInvalid]?.focus();
+      return;
+    }
     setBusy(true);
     try {
       await onSubmit(form);
@@ -197,13 +294,22 @@ function ServerFormModal({
           </button>
         </div>
 
-        <form id="server-form" className="modal-body" onSubmit={(event) => void handleSubmit(event)}>
+        <form
+          id="server-form"
+          className="modal-body"
+          noValidate
+          onSubmit={(event) => void handleSubmit(event)}
+        >
           {pickCustomer ? (
             <label className="field">
               <span>客户（机器挂在这个客户下面）</span>
               <select
+                aria-invalid={errors.tenant_id ? true : undefined}
+                aria-required="true"
                 className="input filter-select"
-                required
+                ref={(node) => {
+                  fieldRefs.current.tenant_id = node;
+                }}
                 value={form.tenant_id}
                 onChange={(event) => patch("tenant_id", event.target.value)}
               >
@@ -217,6 +323,7 @@ function ServerFormModal({
                   </option>
                 ))}
               </select>
+              {fieldError("tenant_id")}
               {customers.length === 0 ? (
                 <span className="section-note">
                   还没有客户：先到「客户」页建一个，再回来登记机器。
@@ -228,50 +335,64 @@ function ServerFormModal({
             <label className="field" style={{ margin: 0 }}>
               <span>名称</span>
               <input
+                aria-invalid={errors.name ? true : undefined}
                 className="input"
-                required
                 maxLength={128}
                 placeholder="生产 web-01"
+                ref={(node) => {
+                  fieldRefs.current.name = node;
+                }}
                 value={form.name}
                 onChange={(event) => patch("name", event.target.value)}
               />
+              {fieldError("name")}
             </label>
             <label className="field" style={{ margin: 0 }}>
               <span>SSH 用户</span>
               <input
+                aria-invalid={errors.ssh_user ? true : undefined}
                 className="input"
-                required
                 maxLength={64}
                 placeholder="deploy"
+                ref={(node) => {
+                  fieldRefs.current.ssh_user = node;
+                }}
                 value={form.ssh_user}
                 onChange={(event) => patch("ssh_user", event.target.value)}
               />
+              {fieldError("ssh_user")}
             </label>
           </div>
           <div className="grid" style={{ gridTemplateColumns: "2fr 1fr", gap: 12 }}>
             <label className="field" style={{ margin: 0 }}>
               <span>主机名或 IP</span>
               <input
+                aria-invalid={errors.host ? true : undefined}
                 className="input"
-                required
                 maxLength={255}
                 placeholder="web-01.example.com"
+                ref={(node) => {
+                  fieldRefs.current.host = node;
+                }}
                 value={form.host}
                 onChange={(event) => patch("host", event.target.value)}
               />
+              {fieldError("host")}
             </label>
             <label className="field" style={{ margin: 0 }}>
               <span>端口</span>
               <input
+                aria-invalid={errors.port ? true : undefined}
                 className="input"
-                required
-                type="number"
-                min={1}
-                max={65535}
+                inputMode="numeric"
                 placeholder="22"
+                ref={(node) => {
+                  fieldRefs.current.port = node;
+                }}
                 value={form.port}
                 onChange={(event) => patch("port", event.target.value)}
               />
+              {fieldError("port")}
             </label>
           </div>
 
@@ -300,12 +421,16 @@ function ServerFormModal({
                 <label className="field">
                   <span>私钥（PEM 格式）</span>
                   <textarea
+                    aria-invalid={errors.private_key ? true : undefined}
                     className="textarea"
-                    required
                     placeholder="-----BEGIN OPENSSH PRIVATE KEY-----\n…"
+                    ref={(node) => {
+                      fieldRefs.current.private_key = node;
+                    }}
                     value={form.private_key}
                     onChange={(event) => patch("private_key", event.target.value)}
                   />
+                  {fieldError("private_key")}
                 </label>
                 <label className="field">
                   <span>口令（可选）</span>
@@ -322,13 +447,17 @@ function ServerFormModal({
               <label className="field">
                 <span>密码</span>
                 <input
+                  aria-invalid={errors.password ? true : undefined}
                   className="input"
-                  required
                   type="password"
                   placeholder="SSH 登录密码"
+                  ref={(node) => {
+                    fieldRefs.current.password = node;
+                  }}
                   value={form.password}
                   onChange={(event) => patch("password", event.target.value)}
                 />
+                {fieldError("password")}
               </label>
             )}
           </div>
