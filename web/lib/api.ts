@@ -575,3 +575,137 @@ export async function deleteService(id: number): Promise<{ deleted: boolean }> {
     method: "DELETE",
   });
 }
+
+// ------------------------------------------------------------------ 知识库：SOP / 案例 / 检查
+//
+// 卡 t_3459f3e5（前端）：`/knowledge` 知识库页——三层一体（业务 / 中间件 / 系统）列表 +
+// 检索 + 录入/编辑 + 删除。数据源为 H1（卡 t_48a27a99）的知识元数据接口，全部挂在
+// `/opsapi/knowledge*` 下；字段口径由 t_48a27a99 定，这里只照抄后端下发的形状。
+//
+// 前端**不做业务判断、不自己造字段**：layer / kind 值域、chunk 数、命中高亮、错误文案
+// （422 校验 / 403 无权限）全部由后端下发，这里只上色与排版。member 账号进 `/knowledge`
+// 是**只读**——不渲染新建 / 编辑 / 删除按钮，写接口由后端 require_admin 兜底（直接调会 403）。
+//
+// 检索与列表共用 `GET /knowledge/search`（按关键字命中；q 为空即全量列表）；详情单独拉
+// `GET /knowledge/{id}`；空状态「从检查模板导入」调 H1 的 import 接口——**未就绪时
+// 返回 404/405，页面据此降级为 CLI 命令提示**（见 KnowledgeView）。
+
+/** 知识条目的层级：产品定位「三层一体」——业务层 / 中间件层 / 系统层底座。 */
+export type KnowledgeLayer = "business" | "middleware" | "system";
+
+/** 知识条目的类型：SOP 手册（playbook）/ 故障案例（case）/ 检查项（check）。 */
+export type KnowledgeKind = "playbook" | "case" | "check";
+
+/**
+ * `GET /opsapi/knowledge/search` 的一行。列表行自带元数据（title / kind / layer / tags /
+ * chunk_count / updated_at）；搜索命中时后端附 `snippet`（含命中上下文的截断正文）与
+ * `highlights`（命中的关键字片段），前端只负责高亮渲染。
+ */
+export type KnowledgeItem = {
+  id: number;
+  title: string;
+  kind: KnowledgeKind;
+  layer: KnowledgeLayer;
+  /** 多值标签（故障类型 / 组件 / 环境等），可为空数组。 */
+  tags: string[];
+  /** 这条知识拆成多少个 chunk（分块数量）。 */
+  chunk_count: number;
+  updated_at: string | null;
+  /** 搜索命中时的正文片段（含上下文）；非搜索命中可能没有。 */
+  snippet?: string | null;
+  /** 搜索命中时后端标记的命中片段；前端按这些片段高亮。 */
+  highlights?: string[] | null;
+};
+
+/** `GET /opsapi/knowledge/search` 响应。 */
+export type KnowledgeSearchResponse = {
+  query?: string;
+  items: KnowledgeItem[];
+  count: number;
+};
+
+/** `GET /opsapi/knowledge/{id}` 详情：列表行 + 正文（markdown）+ 创建信息。 */
+export type KnowledgeDetail = KnowledgeItem & {
+  /** 正文（markdown 原文，前端按现有方式渲染，不引新库）。 */
+  body: string;
+  created_at: string | null;
+  updated_by: number | null;
+};
+
+/** 新建 / 编辑请求体（与 H1 元数据模型一一对应，见 t_48a27a99 字段口径）。 */
+export type KnowledgeInput = {
+  title: string;
+  layer: KnowledgeLayer;
+  kind: KnowledgeKind;
+  tags: string[];
+  body: string;
+};
+
+/**
+ * 知识库检索 / 列表。q 为空时后端返回全量列表（不带高亮）；`tag` / `layer` / `k` 由
+ * 后端过滤——前端只透传，不做本地判断（页面显示层再做 tab / tag 的展示过滤）。
+ */
+export async function searchKnowledge(params: {
+  q?: string;
+  tag?: string;
+  layer?: string;
+  k?: number;
+}): Promise<KnowledgeSearchResponse> {
+  const query = new URLSearchParams();
+  if (params.q && params.q.trim()) query.set("q", params.q.trim());
+  if (params.tag) query.set("tag", params.tag);
+  if (params.layer) query.set("layer", params.layer);
+  if (params.k && params.k > 0) query.set("k", String(params.k));
+  const qs = query.toString();
+  return apiFetch<KnowledgeSearchResponse>(`/knowledge/search${qs ? `?${qs}` : ""}`);
+}
+
+/** 知识详情（正文 + 元数据）。 */
+export async function getKnowledge(id: number): Promise<KnowledgeDetail> {
+  const body = await apiFetch<{ item: KnowledgeDetail } | KnowledgeDetail>(
+    `/knowledge/${encodeURIComponent(id)}`,
+  );
+  // 后端可能直接回对象，也可能包一层 `{item}`——两种都读，前端不猜字段口径。
+  return body && typeof body === "object" && "item" in body && body.item
+    ? (body as { item: KnowledgeDetail }).item
+    : (body as KnowledgeDetail);
+}
+
+/** 新建知识条目。 */
+export async function createKnowledge(input: KnowledgeInput): Promise<KnowledgeDetail> {
+  const body = await apiFetch<{ item: KnowledgeDetail } | KnowledgeDetail>("/knowledge", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  return body && typeof body === "object" && "item" in body && body.item
+    ? (body as { item: KnowledgeDetail }).item
+    : (body as KnowledgeDetail);
+}
+
+/** 编辑知识条目（整体替换，后端幂等）。 */
+export async function updateKnowledge(id: number, input: KnowledgeInput): Promise<KnowledgeDetail> {
+  const body = await apiFetch<{ item: KnowledgeDetail } | KnowledgeDetail>(
+    `/knowledge/${encodeURIComponent(id)}`,
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+  return body && typeof body === "object" && "item" in body && body.item
+    ? (body as { item: KnowledgeDetail }).item
+    : (body as KnowledgeDetail);
+}
+
+/** 删除知识条目（软删）。 */
+export async function deleteKnowledge(id: number): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(`/knowledge/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/**
+ * 从检查模板导入知识（空状态引导，admin 操作）。
+ *
+ * H1 的 import 接口**可能未就绪**：未注册时后端返回 404/405，调用方（KnowledgeView）
+ * 捕获后降级为「CLI 命令提示」——不抛错给用户，也不把接口未就绪当失败。
+ */
+export async function importKnowledgeFromChecks(): Promise<{ imported: number }> {
+  return apiFetch<{ imported: number }>("/knowledge/import", { method: "POST" });
+}
