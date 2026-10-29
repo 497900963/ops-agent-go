@@ -2005,7 +2005,7 @@ class PostgresTaskRepository(TaskRepository):
         *,
         tenant_id: int,
         server_id: int | None,
-        user_id: int,
+        user_id: int | None,
         title: str,
         status: str,
         created_at: str,
@@ -2018,7 +2018,7 @@ class PostgresTaskRepository(TaskRepository):
             (
                 int(tenant_id),
                 int(server_id) if server_id is not None else None,
-                int(user_id),
+                int(user_id) if user_id is not None else None,
                 title,
                 status,
                 created_at,
@@ -2308,6 +2308,28 @@ class PostgresPatrolRunRepository(PatrolRunRepository):
         ).fetchone()
         return row is not None
 
+    def last_threshold_trigger(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        con.set_tenant(tenant_id)
+        row = con.execute(
+            "SELECT * FROM patrol_runs "
+            "WHERE tenant_id = ? AND kind = 'threshold' AND metric = ? AND rule_id = ? "
+            "AND ((server_id IS NULL AND ? IS NULL) OR server_id = ?) "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (
+                int(tenant_id), metric, int(rule_id),
+                server_id, int(server_id) if server_id is not None else None,
+            ),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
     def insert(
         self,
         con: StoreConnection,
@@ -2318,6 +2340,7 @@ class PostgresPatrolRunRepository(PatrolRunRepository):
         task_id: int | None,
         kind: str,
         status: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
         reason: str | None = None,
@@ -2329,14 +2352,15 @@ class PostgresPatrolRunRepository(PatrolRunRepository):
             con.set_tenant(tenant_id)
         cur = con.execute(
             "INSERT INTO patrol_runs "
-            "(schedule_id, tenant_id, server_id, task_id, kind, status, metric, value, "
+            "(schedule_id, tenant_id, server_id, task_id, rule_id, kind, status, metric, value, "
             "reason, summary, started_at, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
             (
                 int(schedule_id) if schedule_id is not None else None,
                 int(tenant_id) if tenant_id is not None else None,
                 int(server_id) if server_id is not None else None,
                 int(task_id) if task_id is not None else None,
+                int(rule_id) if rule_id is not None else None,
                 kind,
                 status,
                 metric,
@@ -2372,6 +2396,13 @@ class PostgresPatrolThresholdRepository(PatrolThresholdRepository):
             "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND enabled = 1 "
             "ORDER BY id ASC",
             (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all_active_cross_tenant(self, con: StoreConnection) -> list[dict[str, Any]]:
+        # 采集钩子跨租户：用 admin 通道（connect_admin），RLS 全租户策略放开，不用 set_tenant。
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE enabled = 1 ORDER BY id ASC"
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -2479,27 +2510,51 @@ class PostgresPatrolEventRepository(PatrolEventRepository):
         tenant_id: int,
         server_id: int | None,
         kind: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
+        streak_started_at: str | None = None,
         summary: str | None = None,
         created_at: str,
     ) -> int:
         con.set_tenant(tenant_id)
         cur = con.execute(
             "INSERT INTO patrol_events "
-            "(tenant_id, server_id, kind, metric, value, summary, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "(tenant_id, server_id, kind, metric, value, rule_id, streak_started_at, "
+            "summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
             (
                 int(tenant_id),
                 int(server_id) if server_id is not None else None,
                 kind,
                 metric,
                 float(value) if value is not None else None,
+                int(rule_id) if rule_id is not None else None,
+                streak_started_at,
                 summary,
                 created_at,
             ),
         )
         return int(cur.lastrowid or 0)
+
+    def latest_crossing(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        con.set_tenant(tenant_id)
+        row = con.execute(
+            "SELECT * FROM patrol_events "
+            "WHERE tenant_id = ? AND server_id = ? AND metric = ? AND rule_id = ? "
+            "AND kind = 'collection' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (int(tenant_id), int(server_id), metric, int(rule_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
 
 class PostgresTimelineRepository(TimelineRepository):

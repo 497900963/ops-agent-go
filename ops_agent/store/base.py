@@ -464,7 +464,7 @@ class TaskRepository(ABC):
         *,
         tenant_id: int,
         server_id: int | None,
-        user_id: int,
+        user_id: int | None,
         title: str,
         status: str,
         created_at: str,
@@ -474,6 +474,7 @@ class TaskRepository(ABC):
         ``server_id`` 为 ``None`` = **客户级排查**（看板卡 t_3e93b993）：任务不绑起始机器，
         由引擎用 ``list_servers()`` 自己决定去哪台查；每条步骤的实际机器记在
         ``task_steps.server_id`` 上。
+        ``user_id`` 为 ``None`` = 系统自动触发（定时巡检 / 阈值触发，没有操作人）。
         """
 
     @abstractmethod
@@ -817,6 +818,18 @@ class PatrolRunRepository(ABC):
         """同租户同机器同指标是否已有活跃阈值触发（cooldown 去重判定）。"""
 
     @abstractmethod
+    def last_threshold_trigger(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        """最近一次「同一规则触发的阈值 run」（cooldown 判定用），无则 None。"""
+
+    @abstractmethod
     def insert(
         self,
         con: StoreConnection,
@@ -827,6 +840,7 @@ class PatrolRunRepository(ABC):
         task_id: int | None,
         kind: str,
         status: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
         reason: str | None = None,
@@ -858,6 +872,10 @@ class PatrolThresholdRepository(ABC):
     @abstractmethod
     def list_active(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
         """本租户启用中的规则（``enabled=1``），阈值判定用。"""
+
+    @abstractmethod
+    def list_all_active_cross_tenant(self, con: StoreConnection) -> list[dict[str, Any]]:
+        """全部租户启用中的规则（``enabled=1``），采集钩子跨租户比对用。"""
 
     @abstractmethod
     def list_all(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
@@ -923,12 +941,26 @@ class PatrolEventRepository(ABC):
         tenant_id: int,
         server_id: int | None,
         kind: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
+        streak_started_at: str | None = None,
         summary: str | None = None,
         created_at: str,
     ) -> int:
         """追加一条事件，返回新行 id。"""
+
+    @abstractmethod
+    def latest_crossing(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        """最近一条「同一规则同机器同指标」的采集越限事件（连击判定用），无则 None。"""
 
 
 # ------------------------------------------------------------------ 时间线聚合

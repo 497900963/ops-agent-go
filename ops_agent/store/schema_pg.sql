@@ -281,6 +281,8 @@ CREATE TABLE IF NOT EXISTS public.patrol_runs(
     tenant_id   BIGINT REFERENCES public.tenants(id),
     server_id   BIGINT REFERENCES public.servers(id),
     task_id     BIGINT REFERENCES public.tasks(id),
+    -- rule_id：软引用 patrol_thresholds.id（阈值触发归属；不建外键，绕开建表顺序）
+    rule_id     BIGINT,
     kind        TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
     status      TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
     metric      TEXT,
@@ -309,14 +311,16 @@ CREATE TABLE IF NOT EXISTS public.patrol_thresholds(
 
 -- 巡检事件（采集异常时间线数据源）：每次采集后阈值比对，凡快照指标跨过阈值就追加一条。
 CREATE TABLE IF NOT EXISTS public.patrol_events(
-    id         BIGSERIAL PRIMARY KEY,
-    tenant_id  BIGINT REFERENCES public.tenants(id),
-    server_id  BIGINT REFERENCES public.servers(id),
-    kind       TEXT NOT NULL CHECK (kind IN ('collection')),
-    metric     TEXT,
-    value      DOUBLE PRECISION,
-    summary    TEXT,
-    created_at TIMESTAMPTZ
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT REFERENCES public.tenants(id),
+    server_id        BIGINT REFERENCES public.servers(id),
+    kind             TEXT NOT NULL CHECK (kind IN ('collection')),
+    metric           TEXT,
+    value            DOUBLE PRECISION,
+    rule_id          BIGINT,
+    streak_started_at TIMESTAMPTZ,
+    summary          TEXT,
+    created_at       TIMESTAMPTZ
 );
 
 

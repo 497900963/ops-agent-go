@@ -172,6 +172,8 @@ CREATE TABLE IF NOT EXISTS patrol_runs(
     tenant_id INTEGER REFERENCES tenants(id),
     server_id INTEGER REFERENCES servers(id),
     task_id INTEGER REFERENCES tasks(id),
+    -- rule_id：软引用 patrol_thresholds.id（阈值触发归属；不建外键，绕开建表顺序）
+    rule_id INTEGER,
     kind TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
     status TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
     metric TEXT,
@@ -207,6 +209,8 @@ CREATE TABLE IF NOT EXISTS patrol_events(
     kind TEXT NOT NULL CHECK (kind IN ('collection')),
     metric TEXT,
     value REAL,
+    rule_id INTEGER,
+    streak_started_at TEXT,
     summary TEXT,
     created_at TEXT
 );

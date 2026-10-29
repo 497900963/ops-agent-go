@@ -545,6 +545,15 @@ def run_collection(
         snapshot = fresh if tenant_id is None else merge_snapshots(read_snapshot(target), fresh)
         write_snapshot(snapshot, target)
 
+        # 阈值触发排查钩子（看板卡 t_b50caf96）：采集完成、快照写盘后比对规则。
+        # 钩子自身异常不影响采集结果——阈值判定失败只记日志，采集摘要照常返回。
+        try:
+            from . import patrol  # 延迟导入：避免把调度器连带拉进采集路径
+
+            patrol.evaluate_thresholds(snapshot, now=now)
+        except Exception:  # noqa: BLE001 —— 阈值判定是旁路，不能因为它把采集打挂
+            logger.exception("阈值规则比对失败（不影响本次采集结果）")
+
         _finalize(
             result,
             started,

@@ -65,6 +65,13 @@ __all__ = [
     "build_title",
     "run_patrol_round",
     "PatrolScheduler",
+    # ---- 阈值触发（看板卡 t_b50caf96）----
+    "METRIC_FIELDS",
+    "THRESHOLD_GAP_FACTOR",
+    "THRESHOLD_MAX_TRIGGERS_PER_ROUND",
+    "crosses",
+    "metric_sample_field",
+    "evaluate_thresholds",
 ]
 
 logger = logging.getLogger("ops_agent.patrol")
@@ -456,12 +463,19 @@ def run_patrol_round(
                 if triggered >= limit:
                     break
                 sid = int(schedule["id"])
+                tenant_id = int(schedule["tenant_id"])
+                # schedule 的 server_ids 是 JSON 数组；首台是任务的起始机器（可为 None = 客户级）
+                target_server_id = _json_list(schedule.get("server_ids"))
+                target_server_id = int(target_server_id[0]) if target_server_id else None
                 # 防雪崩：同一 schedule 上一轮未结束 → 跳过并记 skipped
                 if store.get_store().patrol_runs.has_active(con, schedule_id=sid):
                     store.get_store().patrol_runs.insert(
                         con,
                         schedule_id=sid,
+                        tenant_id=tenant_id,
+                        server_id=target_server_id,
                         task_id=None,
+                        kind="schedule",
                         status=RUN_SKIPPED,
                         reason=PREVIOUS_RUNNING_REASON,
                         summary=None,
@@ -475,7 +489,10 @@ def run_patrol_round(
                     store.get_store().patrol_runs.insert(
                         con,
                         schedule_id=sid,
+                        tenant_id=tenant_id,
+                        server_id=target_server_id,
                         task_id=None,
+                        kind="schedule",
                         status=RUN_SKIPPED,
                         reason=MODEL_MISSING_REASON,
                         summary=None,
@@ -489,7 +506,10 @@ def run_patrol_round(
                 run_id = store.get_store().patrol_runs.insert(
                     con,
                     schedule_id=sid,
+                    tenant_id=tenant_id,
+                    server_id=target_server_id,
                     task_id=task_id,
+                    kind="schedule",
                     status=RUN_TRIGGERED,
                     reason=None,
                     summary=f"已创建任务 #{task_id}",
@@ -595,3 +615,319 @@ class PatrolScheduler:
             else:
                 self.ticks += 1
                 self.last_summary = summary
+
+
+# ================================================================== 阈值触发排查
+#
+# 看板卡 t_b50caf96：采集完成后比对阈值规则，连续越过阈值超过 duration_seconds
+# 就触发一条排查任务（source=threshold），cooldown_seconds 内不重复。
+#
+# 口径（与采集器同一套，不引框架）：
+# - 数据源是采集快照（metrics.json），**不是** DB 表——采集语义/快照格式不动；
+# - 每次采集后由 ``metrics.run_collection`` 在快照写盘后调用 :func:`evaluate_thresholds`；
+# - 规则 ``server_id`` 为 NULL = 对本租户全部机器生效；指定 = 只对该机器生效；
+# - metric 值域 cpu / mem / disk / load，但快照只采了 cpu / mem / disk 三个字段，
+#   ``load`` 没有数据，一律跳过（不误报）；
+# - 「连续越过」的连击状态记在 ``patrol_events``（每条越限样本一条事件，
+#   ``streak_started_at`` 是本段连击起点），间隔超过一个采集周期的样本视为断连，
+#   连击重开；duration_seconds 从连击起点算起；
+# - 触发去重：同一规则 cooldown_seconds 内不重复；同租户同机器同指标已有活跃
+#   （triggered / running）阈值触发的不再触发（``has_active_threshold``）。
+
+#: 快照指标字段映射：metric 值域 → 快照样本字段名。``load`` 快照没有对应字段，
+#: 取到 None 表示「该指标无法判定」，阈值比对直接跳过。
+METRIC_FIELDS: dict[str, str | None] = {
+    "cpu": "cpu_percent",
+    "mem": "memory_percent",
+    "disk": "disk_percent",
+    "load": None,
+}
+
+#: 连击容差系数：两条越限事件间隔 > ``采集周期 × 系数`` 视为断连（中间有采样没越限，
+#: 或采集停了）。采集周期默认 300s，1.5 倍能容纳一次抖动的采集间隔，又不会把一次
+#: 中途转好又转坏的越限误当成连续。
+THRESHOLD_GAP_FACTOR = 1.5
+
+#: 每轮采集最多触发的阈值排查条数（防雪崩：一次采集别把几十条规则全打出去）。
+THRESHOLD_MAX_TRIGGERS_PER_ROUND = 3
+
+
+def _iso_parse(text: str | None) -> datetime | None:
+    """解析 ISO 时间戳；非法 / 空返回 None。"""
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(str(text))
+    except (ValueError, TypeError):
+        return None
+
+
+def _seconds_between(start_iso: str | None, end_iso: str | None) -> float:
+    """``end - start`` 的秒数；任一端解析失败返回正无穷（视为不满足连击 / 冷却）。"""
+    start = _iso_parse(start_iso)
+    end = _iso_parse(end_iso)
+    if start is None or end is None:
+        return float("inf")
+    return max(0.0, (end - start).total_seconds())
+
+
+def crosses(value: float, operator: str, threshold: float) -> bool:
+    """指标值是否跨过阈值（operator 只收 ``>`` / ``>=``；其它按不跨过处理）。"""
+    if operator == ">=":
+        return float(value) >= float(threshold)
+    if operator == ">":
+        return float(value) > float(threshold)
+    return False
+
+
+def metric_sample_field(metric: str) -> str | None:
+    """metric 值域 → 快照样本字段名；``load`` 无对应字段返回 None。"""
+    return METRIC_FIELDS.get(metric)
+
+
+def _server_map(con: store.StoreConnection) -> tuple[dict[int, list[int]], dict[int, str]]:
+    """租户 → 其服务器 id 列表，以及 server_id → name（规则 server_id=NULL 的展开用）。"""
+    rows = con.execute("SELECT id, tenant_id, name FROM servers").fetchall()
+    tenant_servers: dict[int, list[int]] = {}
+    names: dict[int, str] = {}
+    for row in rows:
+        sid = int(row["id"])
+        tenant = int(row["tenant_id"]) if row["tenant_id"] is not None else 0
+        tenant_servers.setdefault(tenant, []).append(sid)
+        names[sid] = str(row["name"] or "")
+    return tenant_servers, names
+
+
+def _build_threshold_title(rule: Mapping[str, Any], server_id: int, value: float) -> str:
+    """阈值触发任务标题，例如「阈值触发 · CPU > 80 · 服务器 #3」。"""
+    metric = str(rule.get("metric") or "")
+    label = str(rule.get("metric") or "").upper()
+    op = str(rule.get("operator") or "")
+    thr = float(rule.get("value") or 0)
+    return f"阈值触发 · {label} {op} {thr} · 服务器 #{server_id}"
+
+
+def _build_threshold_description(
+    rule: Mapping[str, Any], server_name: str, value: float, streak_start: str
+) -> str:
+    """start_investigation 的描述：携带 metric + 当前值（卡面要求）。"""
+    metric = str(rule.get("metric") or "")
+    label = str(rule.get("metric") or "").upper()
+    op = str(rule.get("operator") or "")
+    thr = float(rule.get("value") or 0)
+    where = f"服务器 {server_name}" if server_name else f"服务器 #{rule.get('server_id')}"
+    return (
+        f"阈值触发排查：{where} 的 {label} 当前 {value}%，"
+        f"已连续 {int(_seconds_between(streak_start, _iso(utc_now())))} 秒超过阈值"
+        f"（规则：{metric} {op} {thr}）"
+    )
+
+
+def _create_threshold_task(
+    con: store.StoreConnection,
+    *,
+    tenant_id: int,
+    server_id: int,
+    rule: Mapping[str, Any],
+    value: float,
+    now: datetime,
+) -> int:
+    """用现有建任务路径建一条 ``tasks``（阈值触发，单机），返回 task_id。"""
+    from . import diagnose
+
+    repo = store.get_store().tasks
+    title = _build_threshold_title(rule, server_id, value)
+    task_id = repo.insert(
+        con,
+        tenant_id=tenant_id,
+        server_id=int(server_id),
+        user_id=None,
+        title=title,
+        status=diagnose.TASK_RUNNING,
+        created_at=_iso(now),
+    )
+    return task_id
+
+
+def evaluate_thresholds(
+    snapshot: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    gap_tolerance: float | None = None,
+    max_triggers: int | None = None,
+    con: store.StoreConnection | None = None,
+) -> dict[str, Any]:
+    """比对快照与阈值规则，按需触发排查任务。
+
+    由 ``metrics.run_collection`` 在快照写盘后调用（**不改采集语义**，只挂一个钩子）。
+    也可以独立调用（测试直接喂快照）。
+
+    参数：
+    - ``snapshot``：采集快照（``samples`` 按 ``str(server_id)`` 建索引，与 metrics.json 一致）；
+    - ``now``：判定时间（默认当前 UTC）；
+    - ``gap_tolerance``：连击断连容差（秒），默认 ``THRESHOLD_GAP_FACTOR × 采集周期``；
+    - ``max_triggers``：本轮最多触发的条数，默认 ``THRESHOLD_MAX_TRIGGERS_PER_ROUND``；
+    - ``con``：注入连接（测试用），不传则自己开跨租户调度连接。
+
+    摘要字段：``status`` / ``rules`` / ``checked`` / ``crossed`` / ``triggered`` /
+    ``skipped``（duration 未到 / 冷却中 / 已有活跃触发都算 skipped）。
+    """
+    stamp = now.astimezone(timezone.utc) if now is not None else utc_now()
+    iso_now = _iso(stamp)
+    samples = snapshot.get("samples") or {}
+    limit = (
+        THRESHOLD_MAX_TRIGGERS_PER_ROUND if max_triggers is None else max(0, int(max_triggers))
+    )
+    result: dict[str, Any] = {
+        "status": "ok",
+        "rules": 0,
+        "checked": 0,
+        "crossed": 0,
+        "triggered": 0,
+        "skipped": 0,
+        "started_at": iso_now,
+    }
+    if not samples:
+        return result
+
+    if gap_tolerance is None:
+        from . import metrics
+
+        gap_tolerance = max(60.0, THRESHOLD_GAP_FACTOR * metrics.collect_interval_seconds())
+
+    owns = con is None
+    if owns:
+        try:
+            con = _connect_scheduler()
+        except FileNotFoundError:
+            result["status"] = "error"
+            result["error"] = "数据库不存在（先执行 ops-agent init-db）"
+            return result
+    try:
+        assert con is not None
+        tenant_servers, server_names = _server_map(con)
+        rules = store.get_store().patrol_thresholds.list_all_active_cross_tenant(con)
+        result["rules"] = len(rules)
+        triggered = 0
+        for rule in rules:
+            if triggered >= limit:
+                break
+            tenant_id = int(rule["tenant_id"])
+            metric = str(rule.get("metric") or "")
+            field = metric_sample_field(metric)
+            if field is None:
+                continue  # load 没有快照字段，无法判定
+            rule_id = int(rule["id"])
+            # server_id 为 NULL = 对本租户全部机器生效
+            if rule.get("server_id") is not None:
+                candidate_servers: list[int] = [int(rule["server_id"])]
+            else:
+                candidate_servers = tenant_servers.get(tenant_id, [])
+            for server_id in candidate_servers:
+                if triggered >= limit:
+                    break
+                sample = samples.get(str(server_id))
+                if not sample or not isinstance(sample, Mapping) or not sample.get("ok"):
+                    continue  # 没采到 / 采集失败，本轮不判定（连击由断连逻辑处理）
+                value = sample.get(field)
+                if value is None:
+                    continue
+                result["checked"] += 1
+                if not crosses(float(value), str(rule.get("operator") or ""), float(rule.get("value") or 0)):
+                    continue
+                result["crossed"] += 1
+                # --- 连击：上一条同规则同机同指标事件在容差内 → 连击延续；否则重开 ---
+                prev = store.get_store().patrol_events.latest_crossing(
+                    con,
+                    tenant_id=tenant_id,
+                    server_id=server_id,
+                    metric=metric,
+                    rule_id=rule_id,
+                )
+                if prev is not None and _seconds_between(prev["created_at"], iso_now) <= gap_tolerance:
+                    streak_start = prev.get("streak_started_at") or prev["created_at"]
+                else:
+                    streak_start = iso_now
+                summary = (
+                    f"{metric} {rule.get('operator')} {rule.get('value')}"
+                    f"（当前 {value}%，连续 {int(_seconds_between(streak_start, iso_now))}s）"
+                )
+                store.get_store().patrol_events.append(
+                    con,
+                    tenant_id=tenant_id,
+                    server_id=server_id,
+                    kind="collection",
+                    rule_id=rule_id,
+                    metric=metric,
+                    value=float(value),
+                    streak_started_at=streak_start,
+                    summary=summary,
+                    created_at=iso_now,
+                )
+                # --- duration：连击时长达到才算触发 ---
+                duration = float(rule.get("duration_seconds") or 0)
+                if _seconds_between(streak_start, iso_now) < duration:
+                    result["skipped"] += 1
+                    continue
+                # --- cooldown：同一规则 cooldown_seconds 内不重复 ---
+                cooldown = float(rule.get("cooldown_seconds") or 0)
+                last = store.get_store().patrol_runs.last_threshold_trigger(
+                    con,
+                    tenant_id=tenant_id,
+                    server_id=server_id,
+                    metric=metric,
+                    rule_id=rule_id,
+                )
+                if last is not None and _seconds_between(last["started_at"], iso_now) < cooldown:
+                    result["skipped"] += 1
+                    continue
+                # --- 活跃触发去重：同租户同机器同指标只保留一条活跃 ---
+                if store.get_store().patrol_runs.has_active_threshold(
+                    con, tenant_id=tenant_id, server_id=server_id, metric=metric
+                ):
+                    result["skipped"] += 1
+                    continue
+                # --- 触发：建任务 + 记 threshold run + 后台跑 start_investigation ---
+                task_id = _create_threshold_task(
+                    con,
+                    tenant_id=tenant_id,
+                    server_id=server_id,
+                    rule=rule,
+                    value=float(value),
+                    now=stamp,
+                )
+                run_id = store.get_store().patrol_runs.insert(
+                    con,
+                    schedule_id=None,
+                    tenant_id=tenant_id,
+                    server_id=server_id,
+                    task_id=task_id,
+                    kind="threshold",
+                    status=RUN_TRIGGERED,
+                    rule_id=rule_id,
+                    metric=metric,
+                    value=float(value),
+                    reason=f"rule#{rule_id}",
+                    summary=f"已创建任务 #{task_id}（{summary}）",
+                    started_at=iso_now,
+                    finished_at=None,
+                )
+                con.commit()  # 触发必须落库再起线程（后台线程会另开连接读任务）
+                result["triggered"] += 1
+                triggered += 1
+                server_name = server_names.get(server_id, "")
+                _spawn_investigation(
+                    run_id=run_id,
+                    task_id=task_id,
+                    tenant_id=tenant_id,
+                    user_id=None,
+                    description=_build_threshold_description(
+                        rule, server_name, float(value), streak_start
+                    ),
+                )
+        if owns:
+            con.commit()
+    finally:
+        if owns:
+            con.close()
+    return result

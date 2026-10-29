@@ -166,6 +166,9 @@ CREATE TABLE IF NOT EXISTS patrol_runs(
     id INTEGER PRIMARY KEY, schedule_id INTEGER REFERENCES patrol_schedules(id),
     tenant_id INTEGER REFERENCES tenants(id), server_id INTEGER REFERENCES servers(id),
     task_id INTEGER REFERENCES tasks(id),
+    -- rule_id：软引用 patrol_thresholds.id（阈值触发归属用；不建外键——
+    -- patrol_thresholds 在 patrol_runs 之后建，Postgres 要求先建被引用表，软引用绕开排序）
+    rule_id INTEGER,
     kind TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
     status TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
     metric TEXT, value REAL, reason TEXT, summary TEXT,
@@ -192,7 +195,11 @@ CREATE TABLE IF NOT EXISTS patrol_events(
     id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
     server_id INTEGER REFERENCES servers(id),
     kind TEXT NOT NULL CHECK (kind IN ('collection')),
-    metric TEXT, value REAL, summary TEXT, created_at TEXT);
+    metric TEXT, value REAL,
+    -- rule_id：软引用 patrol_thresholds.id（哪条规则触发这条采集异常）；
+    -- streak_started_at：本段「连续越过阈值」连击从哪个时刻开始（duration 判定用）
+    rule_id INTEGER, streak_started_at TEXT,
+    summary TEXT, created_at TEXT);
 
 -- 租户隔离在应用层 WHERE（docs/垂直Agent数据库-SQLite模式.md），每条业务查询都带
 -- tenant_id，所以每张多租户表都要有租户索引，否则每个请求都是全表扫：
@@ -726,7 +733,7 @@ class SqliteTaskRepository(TaskRepository):
         *,
         tenant_id: int,
         server_id: int | None,
-        user_id: int,
+        user_id: int | None,
         title: str,
         status: str,
         created_at: str,
@@ -738,7 +745,7 @@ class SqliteTaskRepository(TaskRepository):
             (
                 tenant_id,
                 int(server_id) if server_id is not None else None,
-                int(user_id),
+                int(user_id) if user_id is not None else None,
                 title,
                 status,
                 created_at,
@@ -1031,6 +1038,27 @@ class SqlitePatrolRunRepository(PatrolRunRepository):
         ).fetchone()
         return row is not None
 
+    def last_threshold_trigger(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            "SELECT * FROM patrol_runs "
+            "WHERE tenant_id = ? AND kind = 'threshold' AND metric = ? AND rule_id = ? "
+            "AND ((server_id IS NULL AND ? IS NULL) OR server_id = ?) "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (
+                int(tenant_id), metric, int(rule_id),
+                server_id, int(server_id) if server_id is not None else None,
+            ),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
     def insert(
         self,
         con: StoreConnection,
@@ -1041,6 +1069,7 @@ class SqlitePatrolRunRepository(PatrolRunRepository):
         task_id: int | None,
         kind: str,
         status: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
         reason: str | None = None,
@@ -1050,14 +1079,15 @@ class SqlitePatrolRunRepository(PatrolRunRepository):
     ) -> int:
         cur = con.execute(
             "INSERT INTO patrol_runs "
-            "(schedule_id, tenant_id, server_id, task_id, kind, status, metric, value, "
+            "(schedule_id, tenant_id, server_id, task_id, rule_id, kind, status, metric, value, "
             "reason, summary, started_at, finished_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 int(schedule_id) if schedule_id is not None else None,
                 int(tenant_id) if tenant_id is not None else None,
                 int(server_id) if server_id is not None else None,
                 int(task_id) if task_id is not None else None,
+                int(rule_id) if rule_id is not None else None,
                 kind,
                 status,
                 metric,
@@ -1092,6 +1122,12 @@ class SqlitePatrolThresholdRepository(PatrolThresholdRepository):
             "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND enabled = 1 "
             "ORDER BY id ASC",
             (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all_active_cross_tenant(self, con: StoreConnection) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE enabled = 1 ORDER BY id ASC"
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -1194,26 +1230,49 @@ class SqlitePatrolEventRepository(PatrolEventRepository):
         tenant_id: int,
         server_id: int | None,
         kind: str,
+        rule_id: int | None = None,
         metric: str | None = None,
         value: float | None = None,
+        streak_started_at: str | None = None,
         summary: str | None = None,
         created_at: str,
     ) -> int:
         cur = con.execute(
             "INSERT INTO patrol_events "
-            "(tenant_id, server_id, kind, metric, value, summary, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(tenant_id, server_id, kind, metric, value, rule_id, streak_started_at, "
+            "summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 int(tenant_id),
                 int(server_id) if server_id is not None else None,
                 kind,
                 metric,
                 float(value) if value is not None else None,
+                int(rule_id) if rule_id is not None else None,
+                streak_started_at,
                 summary,
                 created_at,
             ),
         )
         return int(cur.lastrowid or 0)
+
+    def latest_crossing(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+        metric: str,
+        rule_id: int,
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            "SELECT * FROM patrol_events "
+            "WHERE tenant_id = ? AND server_id = ? AND metric = ? AND rule_id = ? "
+            "AND kind = 'collection' "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (int(tenant_id), int(server_id), metric, int(rule_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
 
 class SqliteTimelineRepository(TimelineRepository):
