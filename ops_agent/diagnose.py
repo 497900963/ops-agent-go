@@ -23,8 +23,9 @@
    前端只渲染，不做任何结论推断。
 4. 所有读写都带 ``tenant_id``（多租户隔离），所有真实执行都写审计日志（append-only）。
 
-MVP 的「智能」是规则表（关键词 → 检查项 / 处置建议），不是 LLM：规则显式、可测、可审计；
-接入知识库 RAG / 模型后替换 :func:`build_plan` / :func:`propose_fix` 即可，调用方不用改。
+排查引擎（:mod:`ops_agent.engine`）的 planner 只有 LLM（卡 t_565ef296）；本模块的
+``start_investigation`` 是 API 兼容的 legacy 路径，检查项 / 处置建议从
+:mod:`ops_agent.engine.check_templates` 单一来源派生，不再有独立规则表。
 """
 
 from __future__ import annotations
@@ -67,11 +68,6 @@ __all__ = [
     "APPROVAL_GENERIC_REASON",
     "BLACKLIST_REASON_PREFIX",
     "classify_command",
-    "Check",
-    "Plan",
-    "build_plan",
-    "FixProposal",
-    "propose_fix",
     "ExecResult",
     "LocalExecutor",
     "UnavailableExecutor",
@@ -509,63 +505,15 @@ def classify_command(command: str) -> tuple[bool, str | None]:
 
 
 @dataclass(frozen=True)
-class Check:
-    """一条只读检查。``title`` 只用于计划文本与报告（表结构不增列）。"""
-
-    title: str
-    command: str
-
-
-#: 任何现象都先跑的基础检查（系统概况 / 内存 / 磁盘）
-BASE_CHECKS: tuple[Check, ...] = (
-    Check("系统概况", "uptime"),
-    Check("内存使用", "free -m"),
-    Check("磁盘使用", "df -h"),
-)
-
-#: 现象关键词 → 追加检查（规则表；顺序即优先级）
-KEYWORD_CHECKS: tuple[tuple[tuple[str, ...], Check], ...] = (
-    (
-        ("磁盘", "空间", "满", "no space", "inode", "写不进", "disk"),
-        Check("磁盘 inode", "df -i"),
-    ),
-    (
-        ("日志", "log", "日志大", "占空间"),
-        Check("大日志文件", "du -sh /var/log 2>/dev/null | tail -1"),
-    ),
-    (
-        ("内存", "oom", "swap", "吃满", "内存不足"),
-        Check("内存占用 TOP", "ps -eo pid,comm,%mem --sort=-%mem 2>/dev/null | head -6"),
-    ),
-    (
-        ("cpu", "负载", "卡", "慢", "load", "响应慢"),
-        Check("CPU 占用 TOP", "ps -eo pid,comm,%cpu --sort=-%cpu 2>/dev/null | head -6"),
-    ),
-    (
-        ("服务", "nginx", "mysql", "redis", "postgres", "docker", "502", "503", "挂了", "没起来"),
-        Check("失败的服务单元", "systemctl --no-pager --failed 2>/dev/null | head -20"),
-    ),
-    (
-        ("网络", "连不上", "超时", "丢包", "端口", "ping"),
-        Check("监听端口", "ss -tlnp 2>/dev/null | head -20"),
-    ),
-)
-
-#: 命令 → 检查标题（报告回放时用：库里只存 command，标题按命令反查，不加列）
-CHECK_TITLES: dict[str, str] = {
-    check.command: check.title
-    for check in (*(c for _, c in KEYWORD_CHECKS), *BASE_CHECKS)
-}
-
-
-@dataclass(frozen=True)
 class FixProposal:
-    """一条需要审批的处置建议。
+    """一条需要审批的处置建议（legacy：审批卡文案兜底用）。
 
     ``command`` 必然不在只读白名单内（:func:`classify_command` 判为需审批）。
-    ``risk`` 是审批卡上的「为什么要审批」；留空时由 :func:`build_plan` 用
+    ``risk`` 是审批卡上的「为什么要审批」；留空时由 :func:`_with_approval_reason` 用
     :func:`classify_command` 的理由兜底——命中黑名单写黑名单的具体理由，
     未命中写 :data:`APPROVAL_GENERIC_REASON`（「非只读白名单命令」）。
+    规则表已删（卡 t_565ef296），本类型只服务 :func:`_with_approval_reason` 与
+    :func:`step_title` 的标题反查。
     """
 
     title: str
@@ -573,146 +521,32 @@ class FixProposal:
     risk: str = ""
 
 
-@dataclass(frozen=True)
-class Plan:
-    """一次排查的计划：跑哪些只读检查 + 可能要做的危险处置。"""
-
-    description: str
-    checks: tuple[Check, ...]
-    matched: tuple[str, ...]
-    proposal: FixProposal | None
-
-    def as_text(self) -> str:
-        lines = ["排查计划（规则驱动，MVP）："]
-        for index, check in enumerate(self.checks, start=1):
-            lines.append(f"{index}. {check.title} — {check.command}")
-        if self.matched:
-            lines.append(f"命中关键词：{'、'.join(self.matched)}")
-        if self.proposal is not None:
-            lines.append(f"预计处置：{self.proposal.title} — {self.proposal.command}")
-            lines.append("该处置不在只读白名单内，执行前需要客户审批。")
-        else:
-            lines.append("无需危险处置，本次只做只读检查。")
-        return "\n".join(lines)
-
-
-#: 处置规则：(关键词, 处置建议)。``systemctl`` 类需要从现象里认出具体服务名。
-FIX_RULES: tuple[tuple[tuple[str, ...], FixProposal], ...] = (
-    (
-        ("磁盘", "空间", "满", "no space", "inode", "写不进"),
-        FixProposal(
-            title="清理 7 天前的压缩日志",
-            command="find /var/log -type f -name '*.gz' -mtime +7 -delete",
-            risk="删除文件不可恢复；误删可能影响审计取证",
-        ),
-    ),
-    (
-        ("内存", "oom", "swap", "吃满", "内存不足"),
-        FixProposal(
-            title="释放页缓存",
-            command="sync && echo 3 > /proc/sys/vm/drop_caches",
-            risk="清空系统缓存，短时 IO 抖动；需要 root",
-        ),
-    ),
-)
-
-#: 现象里能认出来的服务名（命中后 systemctl restart <unit>）
-KNOWN_UNITS: tuple[str, ...] = (
-    "nginx",
-    "mysql",
-    "mariadb",
-    "redis-server",
-    "redis",
-    "postgresql",
-    "docker",
-    "php-fpm",
-    "gunicorn",
-    "uvicorn",
-    "sshd",
-)
-
-#: 服务类现象关键词
-SERVICE_KEYWORDS: tuple[str, ...] = (
-    "服务",
-    "重启",
-    "挂了",
-    "没起来",
-    "502",
-    "503",
-    "down",
-    "起不来",
-)
-
-
-def build_plan(description: str) -> Plan:
-    """现象 → 排查计划（规则表）。同一命令只出现一次，最多 6 项检查。"""
-    text = (description or "").strip()
-    lowered = text.lower()
-
-    checks: list[Check] = list(BASE_CHECKS)
-    matched: list[str] = []
-    seen = {check.command for check in checks}
-
-    for keywords, check in KEYWORD_CHECKS:
-        hit = next((word for word in keywords if word in lowered), None)
-        if hit is None:
-            continue
-        if check.command in seen:
-            matched.append(hit)
-            continue
-        checks.append(check)
-        seen.add(check.command)
-        matched.append(hit)
-        if len(checks) >= 6:
-            break
-
-    return Plan(
-        description=text,
-        checks=tuple(checks[:6]),
-        matched=tuple(dict.fromkeys(matched)),
-        proposal=_with_approval_reason(propose_fix(text)),
-    )
-
-
 def _with_approval_reason(proposal: FixProposal | None) -> FixProposal | None:
     """审批卡文案兜底：``risk`` 留空时用 :func:`classify_command` 的理由。
 
     命中黑名单写黑名单的具体理由，未命中写「非只读白名单命令」的通用文案——
-    审批卡上的理由由这一处统一给，不散在各处手写。
+    审批卡上的理由由这一处统一给，不散在各处手写。规则表已删，本函数只被
+    legacy 审批路径（测试 / 老任务回放）引用。
     """
     if proposal is None or proposal.risk:
         return proposal
     return replace(proposal, risk=classify_command(proposal.command)[1] or APPROVAL_GENERIC_REASON)
 
 
-def propose_fix(description: str) -> FixProposal | None:
-    """现象 → 需要审批的处置建议（没有匹配就返回 None，只做只读检查）。"""
-    text = (description or "").strip()
-    lowered = text.lower()
-    if not lowered:
-        return None
-
-    for keywords, proposal in FIX_RULES:
-        if any(word in lowered for word in keywords):
-            return proposal
-
-    if any(word in lowered for word in SERVICE_KEYWORDS):
-        unit = next((name for name in KNOWN_UNITS if name in lowered), None)
-        if unit is not None:
-            return FixProposal(
-                title=f"重启服务 {unit}",
-                command=f"systemctl restart {unit}",
-                risk="重启服务会中断正在处理的请求",
-            )
-    return None
-
-
 def step_title(action: str, command: str | None) -> str:
-    """时间线标题：动作类型 + （已知检查命令时）检查项名称。前端直接用。"""
+    """时间线标题：动作类型 + （已知检查命令时）检查项名称。前端直接用。
+
+    检查项 / 处置标题统一查 :mod:`ops_agent.engine.check_templates`
+    （``COMMAND_TO_TEMPLATE`` / ``FIX_TEMPLATES``），规则表已删（卡 t_565ef296）。
+    """
+    from .engine import check_templates as ct
+
     label = ACTION_LABELS.get(action, action)
     command = (command or "").strip()
-    if action == STEP_CHECK and command in CHECK_TITLES:
-        return f"{label} · {CHECK_TITLES[command]}"
+    if action == STEP_CHECK and command:
+        template = ct.COMMAND_TO_TEMPLATE.get(command)
+        if template is not None and template.readonly:
+            return f"{label} · {template.title}"
     if action in (STEP_APPROVAL, STEP_FIX) and command:
         proposal = _fix_by_command(command)
         if proposal is not None:
@@ -721,9 +555,16 @@ def step_title(action: str, command: str | None) -> str:
 
 
 def _fix_by_command(command: str) -> FixProposal | None:
-    for _, proposal in FIX_RULES:
-        if proposal.command == command:
-            return proposal
+    """命令 → 处置标题（:func:`step_title` 用）。查模板，保留 systemctl 动态分支。"""
+    from .engine import check_templates as ct
+
+    template = ct.COMMAND_TO_TEMPLATE.get(command)
+    if template is not None and not template.readonly:
+        return FixProposal(
+            title=template.fix_title or template.title,
+            command=template.command,
+            risk=template.risk,
+        )
     if command.startswith("systemctl restart "):
         unit = command.split(" ", 2)[2]
         return FixProposal(title=f"重启服务 {unit}", command=command, risk="重启服务会中断正在处理的请求")
@@ -1203,6 +1044,58 @@ def _audit(con: sqlite3.Connection, *, tenant_id: int, user_id: int | None, serv
 # ------------------------------------------------------------------ 主流程
 
 
+def _legacy_plan(description: str) -> tuple[list[Any], Any | None, str]:
+    """从 ``check_templates`` 派生 legacy 路径（``start_investigation``）的检查项与处置建议。
+
+    规则表已删（卡 t_565ef296），检查项 / 处置建议不再是独立常量，而是
+    :mod:`ops_agent.engine.check_templates` 的单一来源。LLM 是唯一 planner，
+    本函数只服务 API 兼容的 ``start_investigation``（不导出）。
+
+    返回 ``(checks, proposal, plan_text)``：
+    - ``checks``：只读检查模板列表（基础检查先跑，关键词匹配追加，最多 6 项）；
+    - ``proposal``：需要审批的处置模板或 ``None``；
+    - ``plan_text``：时间线 ``plan`` 步骤的文本。
+    """
+    from .engine import check_templates as ct
+
+    text = (description or "").strip()
+    lowered = text.lower()
+
+    # 基础检查始终先跑（系统层：uptime / free -m / df -h），与旧 BASE_CHECKS 同口径
+    base_keys = ("system_uptime", "system_memory", "system_disk")
+    checks: list[Any] = [ct.CHECK_TEMPLATE_BY_KEY[key] for key in base_keys]
+    seen = {template.command for template in checks}
+
+    # 关键词匹配追加（与旧 KEYWORD_CHECKS 同口径，最多 6 项）
+    for template in ct.READONLY_TEMPLATES:
+        if template.command in seen:
+            continue
+        if any(word in lowered for word in template.keywords):
+            checks.append(template)
+            seen.add(template.command)
+            if len(checks) >= 6:
+                break
+
+    # 处置建议：FIX_TEMPLATES 关键词匹配（服务重启动态分支随 propose_fix 一并移除，
+    # 规则表只留模板里的两条；step_title 的 systemctl 动态分支仍在 _fix_by_command 里）
+    proposal: Any | None = None
+    for template in ct.FIX_TEMPLATES:
+        if any(word in lowered for word in template.keywords):
+            proposal = template
+            break
+
+    # 计划文本（与旧 Plan.as_text 同口径，规则表已删只留「规则驱动」字样）
+    lines = ["排查计划（规则驱动，MVP）："]
+    for index, check in enumerate(checks, start=1):
+        lines.append(f"{index}. {check.title} — {check.command}")
+    if proposal is not None:
+        lines.append(f"预计处置：{proposal.fix_title or proposal.title} — {proposal.command}")
+        lines.append("该处置不在只读白名单内，执行前需要客户审批。")
+    else:
+        lines.append("无需危险处置，本次只做只读检查。")
+    return checks, proposal, "\n".join(lines)
+
+
 def start_investigation(
     *,
     task_id: int,
@@ -1234,13 +1127,13 @@ def start_investigation(
             return
         # 多选机器清单（卡 t_7dd725ef）：>1 台 = 多机排查，<=1 台 = 老的单服务器 / 客户级路径
         selected_servers = load_task_servers(con, task_id, tenant_id=tenant_id)
-        plan = build_plan(description)
+        checks, proposal, plan_text = _legacy_plan(description)
 
         if len(selected_servers) > 1:
             # ---- 多机路径：check × server 展开，单台失败不中断 ----
             # 计划步骤先落（任务级，server_id 为 NULL）：多机路径里 resolve_executor 是逐台
             # 在循环里 try/except 兜底的，不会在顶部炸掉，所以计划可以先写。
-            _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
+            _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan_text)
             con.commit()
             # 每台建一个执行器，逐条检查在每台上各跑一次。机器维度的成败汇总到
             # ``machine_ok``：一台只要任一检查「没在目标上真实执行」（note 非空且非保护）
@@ -1262,7 +1155,7 @@ def start_investigation(
 
             machine_ok: dict[int, bool] = {int(srv["id"]): True for srv, _ in executors}
             check_results: list[ExecResult] = []
-            for check in plan.checks:
+            for check in checks:
                 for srv, ex in executors:
                     sid = int(srv["id"])
                     try:
@@ -1293,7 +1186,7 @@ def start_investigation(
                     if result.note is not None and not result.protected:
                         machine_ok[sid] = False
 
-            if plan.proposal is not None:
+            if proposal is not None:
                 # 危险处置：多机聚合审批——只挂一张卡（卡 t_7dd725ef）。同一条命令在 N 台上
                 # 都要跑，审批一次即授权全部；server_id 记第一台（指回起始机器），
                 # 正文写明影响台数与机器清单。
@@ -1306,10 +1199,10 @@ def start_investigation(
                     con,
                     task_id=task_id,
                     action=STEP_APPROVAL,
-                    command=plan.proposal.command,
+                    command=proposal.command,
                     output=(
-                        f"处置建议：{plan.proposal.title}\n"
-                        f"风险：{plan.proposal.risk}\n"
+                        f"处置建议：{proposal.fix_title or proposal.title}\n"
+                        f"风险：{proposal.risk}\n"
                         f"影响台数：{len(selected_servers)}（{names}）\n"
                         "状态：等待客户审批（未批准不执行，批准后在所选每台上各执行一次）"
                     ),
@@ -1347,11 +1240,11 @@ def start_investigation(
         # 计划步骤在 resolve_executor **之后**落（老语义，卡 t_bfc066db 之前就如此）：
         # 执行器初始化失败时异常在 resolve_executor 这一行就抛了，计划不该先写一条再被
         # 异常步骤盖掉——时间线上就「预检 + 一条引擎异常说明」，不出现孤儿计划。
-        _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan.as_text())
+        _insert_step(con, task_id=task_id, action=STEP_PLAN, command=None, output=plan_text)
         con.commit()
 
         check_results = []
-        for check in plan.checks:
+        for check in checks:
             result = executor.run(check.command)
             check_results.append(result)
             # check 步骤必须带 server_id（卡 t_bfc066db）：连不上时也要记是哪台，
@@ -1375,16 +1268,16 @@ def start_investigation(
             )
             con.commit()
 
-        if plan.proposal is not None:
+        if proposal is not None:
             # 危险操作：先挂起，未经审批绝不执行
             _insert_step(
                 con,
                 task_id=task_id,
                 action=STEP_APPROVAL,
-                command=plan.proposal.command,
+                command=proposal.command,
                 output=(
-                    f"处置建议：{plan.proposal.title}\n"
-                    f"风险：{plan.proposal.risk}\n"
+                    f"处置建议：{proposal.fix_title or proposal.title}\n"
+                    f"风险：{proposal.risk}\n"
                     "状态：等待客户审批（未批准不执行）"
                 ),
                 # 审批卡要能指回「哪台机器上的哪条命令」：带上 server_id（卡 t_bfc066db）
