@@ -937,14 +937,23 @@ def test_create_succeeds_when_the_audit_write_fails(env, make_client, monkeypatc
         con.close()
 
 
-def test_audit_lands_in_the_operator_tenant(env, make_client):
-    """全局配置变更记在「谁改的」那个租户名下（审计行必须有合法租户锚点）。"""
+def test_audit_lands_global_visible_to_all_tenants(env, make_client):
+    """模型池是系统级配置：变更记全局审计行（tenant_id IS NULL），所有租户都可见。
+
+    卡 t_63342de0：模型池操作不再记在「谁改的」那个租户名下，而是平台级事件。
+    审计写入显式 is_global=True，由 audit.record 把作用域归一化为 NULL；list_logs
+    默认含系统级行，所以租户 1 和租户 2 都能看到这两条（create + activate）。
+    """
     meta = create(env, make_client, name="全局")
     make_client().post(f"{API}/{meta['id']}/activate")
     con = open_db(env)
     try:
-        assert len(audit.list_logs(con, tenant_id=1)) == 2
-        assert audit.list_logs(con, tenant_id=2) == []
+        rows1 = audit.list_logs(con, tenant_id=1)
+        rows2 = audit.list_logs(con, tenant_id=2)
+        assert len(rows1) == 2
+        assert len(rows2) == 2, "系统级事件：别的租户也看得到模型池被谁改过"
+        assert {r["command"] for r in rows1} == {"model.create", "model.activate"}
+        assert all(r["tenant_id"] is None for r in rows1), "模型池操作必须是全局作用域（tenant_id IS NULL）"
     finally:
         con.close()
 

@@ -16,15 +16,20 @@
    启用/停用走单独的 activate / deactivate 接口。
 4. **admin only**：非 admin 一律 403（文案 :data:`auth.FORBIDDEN_DETAIL`），未登录 401
    （全局中间件拦截 ``/opsapi/*``）。
-5. **审计只记 name / protocol / model / 耗时 / token 用量**（command = ``model.create`` /
-   ``model.update`` / ``model.activate`` / ``model.delete`` / ``model.test``），
+5. **审计记目标标识 + name / protocol / model / 耗时 / token 用量 / 成败**
+   （command = ``model.create`` / ``model.update`` / ``model.activate`` /
+   ``model.deactivate`` / ``model.delete`` / ``model.test``），
    **不记密钥、不记 prompt 正文**。审计写在 SAVEPOINT 里：写失败不阻断配置本身，
    但显式记 WARNING，不能静默吞掉。
+6. **成功与失败都记**：状态变更成功 → ``ok=true``（在**同一条连接**里、原子于变更）；
+   失败（4xx / 5xx / 业务异常）→ ``ok=false`` + ``error_kind``，用独立连接记，
+   审计写失败绝不掩盖原始错误。
 
-审计行的 ``tenant_id`` 记 ``NULL``（卡 t_4363d4e2）：``model_configs`` 是**系统级**
-配置，不属于任何租户，所以它的操作是平台级事件，不属于任何租户。``audit_logs``
-里 ``tenant_id IS NULL`` 的行在**所有**租户的审计视图里都可见（系统级事件，
-每个租户都该看得到模型池被谁改过）。
+审计行的 ``tenant_id`` 记 ``NULL``（卡 t_4363d4e2 / t_809dd1cf）：``model_configs``
+是**系统级**配置，不属于任何租户，所以它的操作是平台级事件。这里的所有审计写入口
+都显式 ``is_global=True``，由 :func:`audit.record` 把作用域归一化为 ``NULL``——
+**不把操作者所在的租户写进去**。``audit_logs`` 里 ``tenant_id IS NULL`` 的行在
+**所有**租户的审计视图里都可见（系统级事件，每个租户都该看得到模型池被谁改过）。
 """
 
 from __future__ import annotations
@@ -310,26 +315,32 @@ def _patched_text(payload: dict[str, Any], existing: dict[str, Any], field: str,
 
 def _audit_result(
     *,
-    name: str,
-    protocol: str,
-    model: str,
+    name: str | None = None,
+    protocol: str | None = None,
+    model: str | None = None,
+    target_id: int | None = None,
     latency_ms: int | None = None,
     usage: Any = None,
     ok: bool | None = None,
     error_kind: str | None = None,
     key_submitted: bool | None = None,
 ) -> str:
-    """审计行 result：name / protocol / model / 耗时 / token 用量。
+    """审计行 result：目标标识 + name / protocol / model / 耗时 / token 用量 / 成败。
 
     **不记密钥、不记 prompt 正文**（卡面口径）。``ok`` 与 ``error_kind`` 只是给运维一个
-    「测通了没有」的信号，不带任何上游原文。
+    「测通了没有」的信号，不带任何上游原文。``target_id`` 是模型配置的主键：失败时
+    （比如 404）配置可能已经不存在，靠它仍能指认出操作对象；name / protocol / model
+    只在拿得到的时候才放，失败分支可能只有 target_id。
     """
-    payload: dict[str, Any] = {
-        "name": name,
-        "protocol": protocol,
-        "model": model,
-        "latency_ms": latency_ms,
-    }
+    payload: dict[str, Any] = {"latency_ms": latency_ms}
+    if name is not None:
+        payload["name"] = name
+    if protocol is not None:
+        payload["protocol"] = protocol
+    if model is not None:
+        payload["model"] = model
+    if target_id is not None:
+        payload["target_id"] = target_id
     if usage is not None:
         payload["tokens"] = usage
     if ok is not None:
@@ -352,16 +363,71 @@ def _record_audit(
     """写审计：写失败不阻断主流程（保存点隔离），但显式记 WARNING。
 
     这里只调 :func:`audit.record`（append-only 的唯一写路径），审计表的 SQL 不在这里拼。
+    ``is_global=True``：模型池是**系统级**配置，不属于任何租户，所以它的操作是平台级
+    事件——由 :func:`audit.record` 把作用域归一化为 ``tenant_id IS NULL``，**不把操作者
+    所在的租户写进去**（卡 t_63342de0）。``tenant_id`` 参数仍保留，只用于 WARNING 里的
+    溯源信息，不参与审计行的租户字段。
     """
     try:
         with con.savepoint("model_config_audit"):
-            audit.record(con, tenant_id=tenant_id, user_id=user.user_id, command=command, result=result)
+            audit.record(
+                con,
+                tenant_id=tenant_id,
+                user_id=user.user_id,
+                command=command,
+                result=result,
+                is_global=True,
+            )
     except store.ACCESS_ERRORS:
         logger.warning(
             "审计日志写入失败：command=%s tenant_id=%s（模型配置操作本身已生效）",
             command,
             tenant_id,
         )
+
+
+def _error_kind(exc: HTTPException) -> str:
+    """把对外状态码收敛成审计里可读的错误分类（不带上游原文）。"""
+    return {
+        400: "bad_request",
+        404: "not_found",
+        409: "conflict",
+        422: "validation",
+        503: "unavailable",
+    }.get(exc.status_code, f"http_{exc.status_code}")
+
+
+def _record_failure(
+    *,
+    user: auth.SessionUser,
+    tenant_id: int,
+    command: str,
+    target_id: int | None,
+    exc: HTTPException,
+) -> None:
+    """记录一次失败审计（独立连接）：写失败只记 WARNING，绝不掩盖原始错误。
+
+    失败分支里原始错误是``HTTPException``（4xx / 5xx / 业务异常），审计写只是补充——
+    即使库不可用也绝不能让审计写把原始错误顶掉，所以这里对连接与写入都兜底。
+    """
+    result = _audit_result(target_id=target_id, ok=False, error_kind=_error_kind(exc))
+    try:
+        con = store.connect_writable()
+    except Exception:  # noqa: BLE001 - 审计写失败绝不掩盖原始错误
+        logger.warning("审计日志写入失败：command=%s（模型配置操作已失败）", command)
+        return
+    try:
+        _record_audit(
+            con,
+            user=user,
+            tenant_id=tenant_id,
+            command=command,
+            result=result,
+        )
+    except Exception:  # noqa: BLE001 - 审计写失败绝不掩盖原始错误
+        logger.warning("审计日志写入失败：command=%s（模型配置操作已失败）", command)
+    finally:
+        con.close()
 
 
 # ------------------------------------------------------------------ 写入 / 读取
@@ -393,6 +459,7 @@ def _do_create(
                 name=meta["name"],
                 protocol=meta["protocol"],
                 model=meta["model"],
+                target_id=meta["id"],
                 latency_ms=_millis(started),
                 key_submitted=fields["api_key"] is not None,
             ),
@@ -427,6 +494,7 @@ def _do_update(
                 name=meta["name"],
                 protocol=meta["protocol"],
                 model=meta["model"],
+                target_id=meta["id"],
                 latency_ms=_millis(started),
                 key_submitted=fields["api_key"] is not None,
             ),
@@ -473,26 +541,32 @@ async def create_model(
 ) -> dict[str, Any]:
     """新增一条模型配置（admin only）。"""
     tenant_id = auth.scope_tenant_id(admin_user)
-    payload = _read_object(await request.body(), allowed=CREATE_FIELDS, action="新增模型配置")
-    api_key = _api_key_field(payload)
-    if not api_key:
-        raise HTTPException(status_code=422, detail="api_key 必填（新建配置必须给密钥）")
-    fields = {
-        "name": _text_field(payload, "name", limit=MAX_NAME_CHARS),
-        "protocol": _protocol_field(payload),
-        "base_url": _text_field(payload, "base_url", limit=MAX_URL_CHARS),
-        "model": _text_field(payload, "model", limit=MAX_MODEL_CHARS),
-        "api_key": api_key,
-        "max_tokens": _max_tokens_field(payload),
-        "temperature": _temperature_field(payload),
-    }
     try:
-        return await run_in_threadpool(_do_create, user=admin_user, tenant_id=tenant_id, fields=fields)
-    except mc.ModelConfigError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    except (crypto.IdentityMissing, crypto.CryptoUnavailable) as exc:
-        # 系统侧问题：age 密钥文件没生成 / pyrage 缺失。文案里没有请求体的值。
-        raise HTTPException(status_code=503, detail=f"age 加密密钥不可用：{exc}") from None
+        payload = _read_object(await request.body(), allowed=CREATE_FIELDS, action="新增模型配置")
+        api_key = _api_key_field(payload)
+        if not api_key:
+            raise HTTPException(status_code=422, detail="api_key 必填（新建配置必须给密钥）")
+        fields = {
+            "name": _text_field(payload, "name", limit=MAX_NAME_CHARS),
+            "protocol": _protocol_field(payload),
+            "base_url": _text_field(payload, "base_url", limit=MAX_URL_CHARS),
+            "model": _text_field(payload, "model", limit=MAX_MODEL_CHARS),
+            "api_key": api_key,
+            "max_tokens": _max_tokens_field(payload),
+            "temperature": _temperature_field(payload),
+        }
+        try:
+            return await run_in_threadpool(_do_create, user=admin_user, tenant_id=tenant_id, fields=fields)
+        except mc.ModelConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except (crypto.IdentityMissing, crypto.CryptoUnavailable) as exc:
+            # 系统侧问题：age 密钥文件没生成 / pyrage 缺失。文案里没有请求体的值。
+            raise HTTPException(status_code=503, detail=f"age 加密密钥不可用：{exc}") from None
+    except HTTPException as exc:
+        _record_failure(
+            user=admin_user, tenant_id=tenant_id, command=COMMAND_CREATE, target_id=None, exc=exc
+        )
+        raise
 
 
 @router.patch(
@@ -513,42 +587,48 @@ async def update_model(
 ) -> dict[str, Any]:
     """改一条模型配置的参数（admin only）。"""
     tenant_id = auth.scope_tenant_id(admin_user)
-    payload = _read_object(await request.body(), allowed=PATCH_FIELDS, action="修改模型配置")
-
-    with _connection() as con:
-        existing = mc.get_meta(con, config_id)
-        if existing is None:
-            raise _not_found(config_id)
-        fields = {
-            "name": _patched_text(payload, existing, "name", limit=MAX_NAME_CHARS),
-            "protocol": _protocol_field(payload) if "protocol" in payload else str(existing["protocol"]),
-            "base_url": _patched_text(payload, existing, "base_url", limit=MAX_URL_CHARS),
-            "model": _patched_text(payload, existing, "model", limit=MAX_MODEL_CHARS),
-            "max_tokens": (
-                existing["max_tokens"] if "max_tokens" not in payload else _max_tokens_field(payload)
-            ),
-            "temperature": (
-                existing["temperature"]
-                if "temperature" not in payload
-                else _temperature_field(payload)
-            ),
-            "api_key": _api_key_field(payload),
-        }
-
     try:
-        return await run_in_threadpool(
-            _do_update,
-            user=admin_user,
-            tenant_id=tenant_id,
-            config_id=config_id,
-            fields=fields,
+        payload = _read_object(await request.body(), allowed=PATCH_FIELDS, action="修改模型配置")
+
+        with _connection() as con:
+            existing = mc.get_meta(con, config_id)
+            if existing is None:
+                raise _not_found(config_id)
+            fields = {
+                "name": _patched_text(payload, existing, "name", limit=MAX_NAME_CHARS),
+                "protocol": _protocol_field(payload) if "protocol" in payload else str(existing["protocol"]),
+                "base_url": _patched_text(payload, existing, "base_url", limit=MAX_URL_CHARS),
+                "model": _patched_text(payload, existing, "model", limit=MAX_MODEL_CHARS),
+                "max_tokens": (
+                    existing["max_tokens"] if "max_tokens" not in payload else _max_tokens_field(payload)
+                ),
+                "temperature": (
+                    existing["temperature"]
+                    if "temperature" not in payload
+                    else _temperature_field(payload)
+                ),
+                "api_key": _api_key_field(payload),
+            }
+
+        try:
+            return await run_in_threadpool(
+                _do_update,
+                user=admin_user,
+                tenant_id=tenant_id,
+                config_id=config_id,
+                fields=fields,
+            )
+        except mc.ModelConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except mc.ModelConfigNotFound as exc:
+            raise _not_found(config_id) from None
+        except (crypto.IdentityMissing, crypto.CryptoUnavailable) as exc:
+            raise HTTPException(status_code=503, detail=f"age 加密密钥不可用：{exc}") from None
+    except HTTPException as exc:
+        _record_failure(
+            user=admin_user, tenant_id=tenant_id, command=COMMAND_UPDATE, target_id=config_id, exc=exc
         )
-    except mc.ModelConfigError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    except mc.ModelConfigNotFound as exc:
-        raise _not_found(config_id) from None
-    except (crypto.IdentityMissing, crypto.CryptoUnavailable) as exc:
-        raise HTTPException(status_code=503, detail=f"age 加密密钥不可用：{exc}") from None
+        raise
 
 
 @router.post(
@@ -568,34 +648,41 @@ def activate_model(
     """启用一条配置（admin only）。"""
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
-    with _connection() as con:
-        meta = mc.get_meta(con, config_id)
-        if meta is None:
-            raise _not_found(config_id)
-        try:
-            meta = mc.activate(con, config_id=config_id, updated_by=admin_user.user_id)
-        except store.ConstraintViolation:
-            # 并发启用撞了部分唯一索引。这里必须接 store 的异常而不是 HTTPException：
-            # HTTPException 要到 _connection() 退出时才由 ConstraintViolation 转出来，
-            # 那时候已经绕过了本处，客户看到的会是裸的「UNIQUE constraint failed」。
-            # 启用这个接口上唯一约束只会是这个原因（name 重复发生在 create 接口）。
-            # SQLite 后端上这条不可达（同一事务里先让位，索引里永远只有一条）；
-            # Postgres 后端可能真的撞到。
-            logger.info("启用模型配置冲突：id=%s tenant_id=%s", config_id, tenant_id)
-            raise _conflict(config_id) from None
-        _record_audit(
-            con,
-            user=admin_user,
-            tenant_id=tenant_id,
-            command=COMMAND_ACTIVATE,
-            result=_audit_result(
-                name=meta["name"],
-                protocol=meta["protocol"],
-                model=meta["model"],
-                latency_ms=_millis(started),
-            ),
+    try:
+        with _connection() as con:
+            meta = mc.get_meta(con, config_id)
+            if meta is None:
+                raise _not_found(config_id)
+            try:
+                meta = mc.activate(con, config_id=config_id, updated_by=admin_user.user_id)
+            except store.ConstraintViolation:
+                # 并发启用撞了部分唯一索引。这里必须接 store 的异常而不是 HTTPException：
+                # HTTPException 要到 _connection() 退出时才由 ConstraintViolation 转出来，
+                # 那时候已经绕过了本处，客户看到的会是裸的「UNIQUE constraint failed」。
+                # 启用这个接口上唯一约束只会是这个原因（name 重复发生在 create 接口）。
+                # SQLite 后端上这条不可达（同一事务里先让位，索引里永远只有一条）；
+                # Postgres 后端可能真的撞到。
+                logger.info("启用模型配置冲突：id=%s tenant_id=%s", config_id, tenant_id)
+                raise _conflict(config_id) from None
+            _record_audit(
+                con,
+                user=admin_user,
+                tenant_id=tenant_id,
+                command=COMMAND_ACTIVATE,
+                result=_audit_result(
+                    name=meta["name"],
+                    protocol=meta["protocol"],
+                    model=meta["model"],
+                    target_id=meta["id"],
+                    latency_ms=_millis(started),
+                ),
+            )
+        return {"model": meta}
+    except HTTPException as exc:
+        _record_failure(
+            user=admin_user, tenant_id=tenant_id, command=COMMAND_ACTIVATE, target_id=config_id, exc=exc
         )
-    return {"model": meta}
+        raise
 
 
 @router.post(
@@ -611,25 +698,32 @@ def deactivate_model(
     """停用一条配置（admin only）。"""
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
-    with _connection() as con:
-        meta = mc.get_meta(con, config_id)
-        if meta is None:
-            raise _not_found(config_id)
-        # 置 enabled=0 不会撞部分唯一索引（那行是从索引里出去的），所以这里不需要冲突处理
-        meta = mc.deactivate(con, config_id=config_id, updated_by=admin_user.user_id)
-        _record_audit(
-            con,
-            user=admin_user,
-            tenant_id=tenant_id,
-            command=COMMAND_DEACTIVATE,
-            result=_audit_result(
-                name=meta["name"],
-                protocol=meta["protocol"],
-                model=meta["model"],
-                latency_ms=_millis(started),
-            ),
+    try:
+        with _connection() as con:
+            meta = mc.get_meta(con, config_id)
+            if meta is None:
+                raise _not_found(config_id)
+            # 置 enabled=0 不会撞部分唯一索引（那行是从索引里出去的），所以这里不需要冲突处理
+            meta = mc.deactivate(con, config_id=config_id, updated_by=admin_user.user_id)
+            _record_audit(
+                con,
+                user=admin_user,
+                tenant_id=tenant_id,
+                command=COMMAND_DEACTIVATE,
+                result=_audit_result(
+                    name=meta["name"],
+                    protocol=meta["protocol"],
+                    model=meta["model"],
+                    target_id=meta["id"],
+                    latency_ms=_millis(started),
+                ),
+            )
+        return {"model": meta}
+    except HTTPException as exc:
+        _record_failure(
+            user=admin_user, tenant_id=tenant_id, command=COMMAND_DEACTIVATE, target_id=config_id, exc=exc
         )
-    return {"model": meta}
+        raise
 
 
 @router.delete(
@@ -644,26 +738,33 @@ def delete_model(
     """删除一条配置（admin only）；不存在的 id 返回 404。"""
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
-    with _connection() as con:
-        meta = mc.get_meta(con, config_id)
-        if meta is None:
-            raise _not_found(config_id)
-        if not mc.delete(con, config_id=config_id):
-            raise _not_found(config_id)  # 并发删掉了：没删成，不记审计
-        _record_audit(
-            con,
-            user=admin_user,
-            tenant_id=tenant_id,
-            command=COMMAND_DELETE,
-            result=_audit_result(
-                name=meta["name"],
-                protocol=meta["protocol"],
-                model=meta["model"],
-                latency_ms=_millis(started),
-            ),
+    try:
+        with _connection() as con:
+            meta = mc.get_meta(con, config_id)
+            if meta is None:
+                raise _not_found(config_id)
+            if not mc.delete(con, config_id=config_id):
+                raise _not_found(config_id)  # 并发删掉了：没删成，记失败审计
+            _record_audit(
+                con,
+                user=admin_user,
+                tenant_id=tenant_id,
+                command=COMMAND_DELETE,
+                result=_audit_result(
+                    name=meta["name"],
+                    protocol=meta["protocol"],
+                    model=meta["model"],
+                    target_id=meta["id"],
+                    latency_ms=_millis(started),
+                ),
+            )
+            _, active = mc.list_all(con)
+        return {"deleted": True, "id": config_id, "active": active}
+    except HTTPException as exc:
+        _record_failure(
+            user=admin_user, tenant_id=tenant_id, command=COMMAND_DELETE, target_id=config_id, exc=exc
         )
-        _, active = mc.list_all(con)
-    return {"deleted": True, "id": config_id, "active": active}
+        raise
 
 
 @router.post(
