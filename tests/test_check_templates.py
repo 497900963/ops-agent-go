@@ -175,3 +175,81 @@ def test_kb_ingest_generated_doc_and_search_hits(kb_db, tmp_path, export_module)
     assert hits, "检索必须命中"
     assert any("inode" in hit["content"] for hit in hits), "命中片段应含 inode 判读要点"
     assert all(hit["tenant_id"] == 0 for hit in hits), "知识库是共享池（tenant_id=0）"
+
+
+# ------------------------------------------------------------------- 中间件数据库（t_10b04ab7）
+
+DB_FAMILY_PREFIXES = {
+    "mysql": "middleware_mysql_",
+    "postgres": "middleware_pg_",
+    "redis": "middleware_redis_",
+}
+
+DB_DEFAULTS = {
+    "mysql": ("db1", "3306"),
+    "postgres": ("db1", "5432"),
+    "redis": ("db1", "6379"),
+}
+
+
+def _db_templates() -> list[tuple[str, ct.CheckTemplate]]:
+    """全部中间件数据库模板，按数据库家族分组（key 前缀判定）。"""
+    out: list[tuple[str, ct.CheckTemplate]] = []
+    for template in ct.CHECK_TEMPLATES:
+        for family, prefix in DB_FAMILY_PREFIXES.items():
+            if template.key.startswith(prefix):
+                out.append((family, template))
+    return out
+
+
+def test_db_middleware_template_counts_at_least_four_each():
+    """MySQL / PostgreSQL / Redis 每族至少 4 条只读模板（卡片要求）。"""
+    counts = {family: 0 for family in DB_FAMILY_PREFIXES}
+    for family, _ in _db_templates():
+        counts[family] += 1
+    assert counts["mysql"] >= 4
+    assert counts["postgres"] >= 4
+    assert counts["redis"] >= 4
+    assert all(template.readonly for _, template in _db_templates()), "数据库模板必须全部只读"
+
+
+def test_db_middleware_templates_render_readonly():
+    """渲染后每条必须免审批（psql/redis-cli 走新只读分支；mysql 走既有 SHOW 分支）。
+
+    占位替换成具体 host/port 后再判：白名单闸门不能把中间件检查自己挡住。
+    """
+    from ops_agent import diagnose
+
+    for family, template in _db_templates():
+        host, port = DB_DEFAULTS[family]
+        rendered = ct.render_template(template, host=host, port=port)
+        assert rendered == template.command.replace("{host}", host).replace("{port}", port)
+        assert diagnose.classify_command(rendered) == (False, None), (
+            f"{template.key} 渲染后仍需审批：{rendered}"
+        )
+
+
+def test_render_command_substitutes_only_known_placeholders():
+    """占位替换只认 host/port/database；别的花括号原样保留，不抛错。"""
+    assert ct.render_command("mysql -h {host} -P {port} -e 'SHOW STATUS'", host="h1", port="3306") == (
+        "mysql -h h1 -P 3306 -e 'SHOW STATUS'"
+    )
+    # 没有 {database} 占位时不报错；有则替换
+    assert ct.render_command("psql -h {host} -d {database}", host="h1", port="5432", database="app") == (
+        "psql -h h1 -d app"
+    )
+    # 未知花括号原样保留（模板命令是受控文本，不应含别的花括号）
+    assert ct.render_command("echo {literal}", host="h1", port="3306") == "echo {literal}"
+
+
+def test_db_middleware_templates_never_contain_password():
+    """数据库模板命令不得出现密码字样（口令走环境变量，命令只含 host/port/库名）。"""
+    import re
+
+    for _, template in _db_templates():
+        low = template.command.lower()
+        assert "password" not in low, f"{template.key} 命令含 password 字样：{template.command}"
+        assert "pwd" not in low, f"{template.key} 命令含 pwd 字样：{template.command}"
+        assert not re.search(r"-p\S+", template.command.replace("-p {port}", "")), (
+            f"{template.key} 疑似把口令写进 -p 参数：{template.command}"
+        )
