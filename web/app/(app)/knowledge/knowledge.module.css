@@ -1,0 +1,353 @@
+/**
+ * /knowledge 知识库页的页面级样式（卡 t_3459f3e5）。
+ *
+ * 只补 globals.css 没有的类——通用类（.panel / .page-head / .data-table / .badge /
+ * .btn / .modal-* / .field / .input / .section-* / .empty / .error-banner / .tab 等）
+ * 一律沿用上游控制台那套，不重画。这里只负责：
+ *   1. 详情抽屉（右侧滑入，遮罩 + 面板，与 /apps 同一视觉）
+ *   2. 正文 markdown 块（沿用现有 `<pre>` 等宽渲染方式，不引新库）
+ *   3. 三层 tab（业务 / 中间件 / 系统 + 全部）与 tag 过滤
+ *   4. 录入/编辑弹窗的 tags 多值输入与等宽正文 textarea
+ *   5. 搜索命中高亮
+ *   6. 窄屏（≤720px）列表转卡片
+ */
+
+/* ── 详情抽屉（右侧滑入） ─────────────────────────────────────────────────── */
+
+.drawerBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 38;
+  background: rgba(3, 6, 12, 0.6);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 39;
+  width: min(100%, 620px);
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  gap: 0;
+  border-left: 1px solid var(--border-strong);
+  background: linear-gradient(165deg, rgba(15, 24, 38, 0.98), rgba(9, 15, 24, 0.98));
+  box-shadow: -30px 0 80px rgba(0, 0, 0, 0.5);
+  animation: drawer-in 200ms ease-out;
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.drawerHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.drawerTitle {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 680;
+  letter-spacing: -0.01em;
+}
+
+.drawerSub {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.drawerBody {
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px 28px;
+  display: grid;
+  gap: 18px;
+  align-content: start;
+}
+
+/* ── 详情里的字段行 ─────────────────────────────────────────────────────── */
+
+.detailRow {
+  display: grid;
+  gap: 5px;
+}
+
+.detailLabel {
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.detailValue {
+  color: var(--text-soft);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.mono {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+/* ── 正文 markdown 块（沿用现有 `<pre>` 渲染方式，不引新库） ──────────────── */
+
+.bodyBlock {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  border-radius: 11px;
+  background: rgba(6, 10, 17, 0.78);
+  color: #cfe8ff;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── tags 徽标行 / 层级徽标 ──────────────────────────────────────────────── */
+
+.tagList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.tagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(10, 16, 26, 0.55);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.tagChip .tagRemove {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  padding: 0;
+}
+
+.tagChip .tagRemove:hover {
+  color: #ffc9d2;
+  background: rgba(251, 113, 133, 0.14);
+}
+
+/* tag 过滤下拉/按钮组里的可选标签 */
+.tagFilterRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.tagFilterChip {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+.tagFilterChip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-soft);
+}
+
+.tagFilterChipActive {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--cyan);
+}
+
+/* ── 三层 tab（页内 tab 按钮） ───────────────────────────────────────────── */
+
+.layerTabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(9, 15, 24, 0.5);
+  width: fit-content;
+}
+
+.layerTab {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.layerTab:hover {
+  color: var(--text-soft);
+}
+
+.layerTabActive {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--cyan);
+}
+
+/* ── 列表行里的 snippet / 命中高亮 ───────────────────────────────────────── */
+
+.snippet {
+  margin: 4px 0 0;
+  color: var(--faint);
+  font-size: 10.5px;
+  line-height: 1.55;
+  max-width: 560px;
+}
+
+.hl {
+  background: rgba(250, 204, 21, 0.22);
+  color: #fde68a;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+/* ── 录入/编辑弹窗：正文 textarea 与 tags 多值输入 ───────────────────────── */
+
+.modalWide {
+  width: min(100%, 720px);
+  max-height: min(100vh - 40px, 820px);
+}
+
+.bodyTextarea {
+  width: 100%;
+  min-height: 220px;
+  resize: vertical;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #cfe8ff;
+  background: rgba(6, 10, 17, 0.78);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 12px;
+}
+
+.bodyTextarea:focus {
+  border-color: rgba(56, 189, 248, 0.45);
+  outline: none;
+}
+
+/* tags 多值输入：已加 chips + 行内输入 */
+.tagInputWrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(6, 10, 17, 0.7);
+}
+
+.tagInputWrap:focus-within {
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.tagInputField {
+  flex: 1 1 120px;
+  min-width: 90px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  padding: 3px 2px;
+}
+
+.tagInputField:focus {
+  outline: none;
+}
+
+/* ── 宽窄屏切换：宽屏表格 / 窄屏卡片（同一份数据两种画法） ────────────────── */
+
+.desktopTable {
+  display: block;
+}
+
+.mobileCards {
+  display: none;
+}
+
+/* ── 窄屏：列表转卡片 ─────────────────────────────────────────────────────── */
+
+@media (max-width: 720px) {
+  .drawer {
+    width: 100%;
+    border-left: 0;
+  }
+
+  .desktopTable {
+    display: none;
+  }
+
+  .mobileCards {
+    display: grid;
+    gap: 10px;
+  }
+
+  .drawerHead {
+    padding: 16px 16px 12px;
+  }
+
+  .drawerBody {
+    padding: 14px 16px 24px;
+  }
+
+  .modalWide {
+    width: 100%;
+  }
+
+  .layerTabs {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .layerTab {
+    flex: 1 1 0;
+    text-align: center;
+  }
+}

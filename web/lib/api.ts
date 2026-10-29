@@ -657,7 +657,12 @@ export async function searchKnowledge(params: {
   if (params.layer) query.set("layer", params.layer);
   if (params.k && params.k > 0) query.set("k", String(params.k));
   const qs = query.toString();
-  return apiFetch<KnowledgeSearchResponse>(`/knowledge/search${qs ? `?${qs}` : ""}`);
+  const body = await apiFetch<KnowledgeSearchResponse & { hits?: KnowledgeItem[] }>(
+    `/knowledge/search${qs ? `?${qs}` : ""}`,
+  );
+  // H1 口径可能用 `items`（列表元数据）或 `hits`（检索命中）——两种都读，前端不猜字段名。
+  const items = Array.isArray(body?.items) ? body.items : Array.isArray(body?.hits) ? body.hits : [];
+  return { query: body?.query, items, count: body?.count ?? items.length };
 }
 
 /** 知识详情（正文 + 元数据）。 */
