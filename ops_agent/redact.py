@@ -428,6 +428,15 @@ def describe(rules: RuleSet | None = None) -> str:
 _announced = False
 
 
+def is_disabled() -> bool:
+    """当前是不是 ``OPS_AGENT_REDACT_RULES=off``（**只允许测试用**）。
+
+    ``llm_call`` 步骤与启动日志都要靠它标注 ``redact=off``——关掉脱敏必须留痕，
+    不能让人以为「没命中」和「根本没脱」是一回事。
+    """
+    return load_rules().mode == config.REDACT_MODE_OFF
+
+
 def announce_startup(*, force: bool = False) -> str:
     """把当前脱敏配置写进启动日志，返回这段文案（测试可用 ``force=True`` 重取）。
 
