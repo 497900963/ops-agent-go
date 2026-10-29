@@ -34,7 +34,9 @@ __all__ = [
 ]
 
 #: 输出格式里允许的动作（文案与 :data:`ops_agent.engine.planner_llm.ALLOWED_ACTIONS` 同一口径）
-ACTIONS_DOC = "run_readonly / read_file / kb_search / propose_fix / finish / list_servers"
+ACTIONS_DOC = (
+    "run_readonly / read_file / kb_search / propose_fix / finish / list_servers / append_steps"
+)
 
 #: 第 1 段：角色
 ROLE_SECTION = """# 角色
@@ -55,6 +57,11 @@ OUTPUT_FORMAT_SECTION = f"""# 输出格式
 - ``args`` 只放该动作需要的参数：run_readonly 用 ``command``；read_file 用 ``path``（+ 可选 ``lines``）；
   kb_search 用 ``query``；propose_fix 用 ``command``（+ 可选 ``risk``）；finish 用 ``report``；
   list_servers 不需要参数（传空对象）；机器可用 ``server_id`` 点名，不写就用任务绑定的起始机器；
+- ``append_steps`` 用 ``args.steps``（1..5 条，每条 ``{{"title", "command", "kind"}}``，
+  ``kind`` 取 ``check``=跑 shell 命令 / ``read``=读文件尾巴，可选 ``args.server_id``）：
+  证据指向新的检查方向、现有步骤只靠一条条现敲跟不上时，用它在**当前计划上追加步骤**，
+  一次最多 5 步、总量仍受循环上限约束，超限会被拒绝；追加的危险命令照样转 ``propose_fix``
+  审批，未批准不会执行；
 - ``reason`` 是**一句话**依据：写「为什么要跑这一步」，不是结论；
 - 一次只给一个 action，不要在一轮里给多个步骤。"""
 
@@ -68,7 +75,9 @@ FORBIDDEN_SECTION = """# 禁止事项
    你无法直接执行任何命令，也不要用 run_readonly 去试探危险命令。
 4. 不要重复执行已经跑过的检查；输出是截断的（总行数写在步骤末尾），
    要看更多细节用 read_file 定向取，不要靠猜。
-5. 除了那个 JSON 对象不要输出任何内容，不要输出多轮、不要输出解释。"""
+5. 下钻用 append_steps 一次追加多条相关检查（同一次下钻的多步一起追加，别一条条现敲）；
+   证据已经查清、没有新的检查方向就用 finish 收尾，不要为凑步数追加无关步骤。
+6. 除了那个 JSON 对象不要输出任何内容，不要输出多轮、不要输出解释。"""
 
 
 def tools_section(tool_catalog: Sequence[tuple[str, str, str]] = TOOLS) -> str:
