@@ -85,6 +85,8 @@ def luhn_ok(digits: str) -> bool:
     16~19 位纯数字在日志里到处都是（订单号、流水号、毫秒时间戳拼起来的串），
     不看校验位就脱会大面积误伤；校验位能挡住绝大多数随机数字串。
     """
+    if not digits:
+        return False
     total = 0
     for index, char in enumerate(reversed(digits)):
         value = ord(char) - 48
@@ -109,7 +111,10 @@ _PRIVATE_KEY_RE = re.compile(
     re.DOTALL,
 )
 
-_CONNECTION_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^\s/@:]+):([^\s/@]+)@")
+#: 形如 ``scheme://user:pass@host`` 的连接串。userinfo 里出现 ``<`` / ``>`` 就说明
+#: 这一段已经是掩码占位了（``mysql://<redacted:connection_string>@host``）——
+#: 排除它们，掩码才不会被当成新凭证再命中一次（脱敏稳定性不变量）。
+_CONNECTION_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^<>\s/@:]+):([^<>\s/@]+)@")
 
 #: 键名清单（卡片要求）：api_key / apikey / token / secret / password / passwd / pwd。
 #: 前缀 ``[\w.\-]*`` 让 ``db_password`` / ``session_token`` 这类带前缀的键也能命中；
@@ -118,7 +123,10 @@ _SECRET_KEY_RE = re.compile(
     r"(?i)(\"?(?:[\w.\-]*(?:api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token|secret"
     r"|password|passwd|pwd|private[_-]?key)[\w.\-]*)\"?)"
     r"(\s*[:=]\s*)"
-    r"(\"[^\"]*\"|'[^']*'|[^\s,;}\]&]+)"
+    # ``(?!<redacted:)``：已经掩掉的值不能再被当成新值命中一次。
+    # 没有它，``password=<redacted:password>`` 再过一遍规则会变成 ``password=<redacted:secret>``，
+    # 出境断言（脱敏稳定性）就会误报漏脱。
+    r"(?!<redacted:)(\"[^\"]*\"|'[^']*'|[^\s,;}\]&]+)"
 )
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
@@ -143,20 +151,23 @@ def _connection_repl(match: re.Match[str]) -> str:
     return f"{match.group(1)}{_placeholder('connection_string')}@"
 
 
+def _label_for(kind: str) -> str:
+    """按键名（已去引号、小写）定掩码标签：``db_password`` → ``password``。"""
+    if "private" in kind:
+        return "private_key"
+    if "password" in kind or "passwd" in kind or "pwd" in kind:
+        return "password"
+    if "key" in kind:
+        return "api_key"
+    if "token" in kind:
+        return "token"
+    return "secret"
+
+
 def _key_value_repl(match: re.Match[str]) -> str:
     """``password=hunter2`` → ``password=<redacted:password>``（键名与分隔符原样保留）。"""
     kind = match.group(1).strip('"\'').lower()
-    if "private" in kind:
-        label = "private_key"
-    elif "password" in kind or "passwd" in kind or "pwd" in kind:
-        label = "password"
-    elif "key" in kind:
-        label = "api_key"
-    elif "token" in kind:
-        label = "token"
-    else:
-        label = "secret"
-    return f"{match.group(1)}{match.group(2)}{_placeholder(label)}"
+    return f"{match.group(1)}{match.group(2)}{_placeholder(_label_for(kind))}"
 
 
 def _bank_card_keep(match: re.Match[str]) -> bool:
@@ -326,6 +337,21 @@ def load_rules(mode: str | None = None) -> RuleSet:
 # ------------------------------------------------------------------ 对外接口
 
 
+#: 键名本身就是敏感键时，值整段掩掉（``{"password": "..."}`` 这种**解析后**的 JSON
+#: 文本规则看不到键名，只能靠这条堵）。口径与 :data:`_SECRET_KEY_RE` 一致：
+#: 允许前缀（``db_password`` / ``session_token``），结尾必须落在敏感词之后。
+_SECRET_NAME_RE = re.compile(
+    r"(?i)^[\w.\-]*?(api[_-]?key|apikey|access[_-]?key|auth[_-]?token|token|secret"
+    r"|password|passwd|pwd|private[_-]?key)[\w.\-]*$"
+)
+
+
+def _key_is_secret(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    return _SECRET_NAME_RE.match(key) is not None
+
+
 def redact_text(text: str | None, *, rules: RuleSet | None = None) -> tuple[str, dict[str, int]]:
     """把一段文本脱敏成「可发给模型」的副本，返回 ``(masked, counts)``。
 
@@ -352,6 +378,12 @@ def redact_value(value: Any, *, rules: RuleSet | None = None) -> tuple[Any, dict
         out: dict[Any, Any] = {}
         counts: dict[str, int] = {}
         for key, item in value.items():
+            if _key_is_secret(key):
+                # 解析后的 JSON 也是「JSON 形式」：文本规则看不到键名，
+                # 键名本身是敏感键就把整个值掩掉，并照文本规则的口径计入 secret_key。
+                out[key] = _placeholder(_label_for(str(key).strip("\"'").lower()))
+                counts["secret_key"] = counts.get("secret_key", 0) + 1
+                continue
             masked, hit = redact_value(item, rules=ruleset)
             out[key] = masked
             for kind, number in hit.items():
@@ -404,7 +436,7 @@ def assert_redacted(
     return body
 
 
-def counts_text(counts: Mapping[str, int]) -> str:
+def counts_text(counts: Mapping[str, int] | None) -> str:
     """计数落 ``llm_call`` 步骤的文案：只记「按类型几个」，**不记原文**。"""
     total = sum(int(v) for v in (counts or {}).values())
     if not total:
