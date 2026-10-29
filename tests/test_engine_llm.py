@@ -1176,3 +1176,91 @@ def test_finish_report_from_the_model_lands_in_the_report_step(env):
     assert report.startswith("# 排查报告")
     assert "uptime 正常，未发现异常" in report
     assert executor.calls == ["uptime"]
+
+
+# ============================================================ 计划可生长（t_c88e8c8d）
+
+NGINX_502 = "127.0.0.1 - - [29/Oct/2026:10:00:00] \"GET / HTTP/1.1\" 502 582 \"-\" \"curl/8.0\""
+
+
+def _append(steps, *, reason="证据指向下钻，追加相关检查", server_id=None, **extra):
+    """一条录制好的 append_steps 输出（steps 是 [[title, command, kind], ...]）。"""
+    args = {
+        "steps": [{"title": t, "command": c, "kind": k} for t, c, k in steps],
+        **extra,
+    }
+    if server_id is not None:
+        args["server_id"] = server_id
+    return json.dumps({"action": "append_steps", "args": args, "reason": reason}, ensure_ascii=False)
+
+
+def _actions(snapshot):
+    """时间线里 check / plan_update 两类步骤的 (action, command) 序列。"""
+    return [(s["action"], s["command"]) for s in snapshot["steps"] if s["action"] in ("check", "plan_update")]
+
+
+def test_append_steps_runs_the_appended_steps_in_order(env):
+    """nginx 502 → append_steps 追加 2 步并立即按序执行。
+
+    时间线顺序为 check（502 证据）→ plan_update（追加事件）→ check → check。
+    """
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("upstream 错误日志", "/var/log/nginx/error.log", "read"),
+            ("后端服务状态", "systemctl status backend", "check"),
+        ], reason="502 指向 upstream 超时，下钻上游与后端"),
+        _decision("finish", report="nginx 502 来自 upstream 超时"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("nginx 返回 502，客户访问超时")
+    engine.close()
+
+    assert snapshot["status"] == diagnose.TASK_DONE
+    assert [cmd for _, cmd in _actions(snapshot)] == [
+        "tail -n 200 /var/log/nginx/access.log",
+        None,                                     # plan_update（command 为空）
+        "tail -n 200 /var/log/nginx/error.log",
+        "systemctl status backend",
+    ]
+    assert [action for action, _ in _actions(snapshot)] == [
+        "check", "plan_update", "check", "check",
+    ]
+    assert executor.calls == [
+        "tail -n 200 /var/log/nginx/access.log",
+        "tail -n 200 /var/log/nginx/error.log",
+        "systemctl status backend",
+    ]
+
+
+def test_plan_update_step_records_source_step_id_and_reason_not_output(env):
+    """plan_update 步骤含来源 step_id 与原因，且**不含**完整命令输出。"""
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("upstream 错误日志", "/var/log/nginx/error.log", "read"),
+            ("后端服务状态", "systemctl status backend", "check"),
+        ], reason="502 指向 upstream 超时，下钻上游与后端"),
+        _decision("finish", report="nginx 502 来自 upstream 超时"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("nginx 返回 502，客户访问超时")
+    engine.close()
+
+    plan_update = next(s for s in snapshot["steps"] if s["action"] == "plan_update")
+    source = next(s for s in snapshot["steps"] if s["action"] == "check" and s["command"] == "tail -n 200 /var/log/nginx/access.log")
+    assert plan_update["server_id"] is None
+    assert f"来源步骤：step_id={source['id']}" in plan_update["output"]
+    assert "502 指向 upstream 超时，下钻上游与后端" in plan_update["output"]
+    assert "追加步骤（按序执行）" in plan_update["output"]
+    assert "[read] upstream 错误日志：/var/log/nginx/error.log" in plan_update["output"]
+    assert "[check] 后端服务状态：systemctl status backend" in plan_update["output"]
+    # 不含完整命令输出：来源步骤的工具输出（502 证据）与命令回显都不进 plan_update
+    assert NGINX_502 not in plan_update["output"]
+    assert "ok: " not in plan_update["output"]

@@ -990,10 +990,14 @@ class LlmPlanner(StepwisePlanner):
         for step in steps:
             command = str(step.get("command") or "").strip()
             entry = dict(step)
-            dangerous, risk = diagnose.classify_command(command)
-            if dangerous:
-                entry["rewritten"] = "propose_fix"
-                entry["risk"] = risk or "该命令属于危险操作"
+            # kind=read 的 command 是文件路径，工具层会拼成 ``tail -n``（只读）；只有
+            # kind=check 的 command 才是 shell 命令，才需要过 classify_command 的闸门。
+            # 否则裸路径会被判成「非只读白名单命令」，误把读日志改写成审批卡。
+            if str(step.get("kind") or "check") == "check":
+                dangerous, risk = diagnose.classify_command(command)
+                if dangerous:
+                    entry["rewritten"] = "propose_fix"
+                    entry["risk"] = risk or "该命令属于危险操作"
             normalized.append(entry)
         return normalized, None
 
