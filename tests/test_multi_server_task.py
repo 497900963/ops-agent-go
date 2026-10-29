@@ -22,6 +22,7 @@ from typing import Mapping
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose
 from ops_agent.app import create_app
 from ops_agent.engine import graph, planner_rules, tools
@@ -57,6 +58,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     db.init_db(db_file)
     _seed(str(db_file))
+    # 建任务前置拦截（卡 t_929bcaf6）要求有启用模型：跨服务器任务用例要建任务，先种一条。
+    seed_enabled_model(db_file)
     return db_file
 
 

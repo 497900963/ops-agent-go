@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose
+from ops_agent.api.tasks import MODEL_REQUIRED_DETAIL
 from ops_agent.app import create_app
 
 PASSWORD = "correct horse battery staple"
@@ -25,8 +27,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-@pytest.fixture()
-def app_env(tmp_path, monkeypatch):
+def _make_app_env(tmp_path, monkeypatch, *, seed_model: bool) -> dict[str, object]:
+    """建库 + 租户 + 用户 + 服务器 + 角色授权；``seed_model=True`` 时播种一条启用模型。
+
+    卡 t_929bcaf6 的建任务前置拦截要求「有启用模型」才能发起排查：绝大多数用例要建任务，
+    默认 ``app_env`` 播种；「无模型 → 409」用例用 ``bare_app_env``（不播种）。
+    模型池全局一份（``model_configs`` 无 ``tenant_id``），播种不区分租户。
+    """
     db_file = tmp_path / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
     monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
@@ -65,13 +72,38 @@ def app_env(tmp_path, monkeypatch):
     finally:
         con.close()
 
+    if seed_model:
+        seed_enabled_model(db_file)
+    return {"db": db_file}
+
+
+@pytest.fixture()
+def app_env(tmp_path, monkeypatch):
+    """默认环境：播种一条启用模型（建任务前置拦截要求有启用模型，绝大多数用例要建任务）。"""
+    env = _make_app_env(tmp_path, monkeypatch, seed_model=True)
     auth.reset_caches()
-    yield {"db": db_file}
+    yield env
+    auth.reset_caches()
+
+
+@pytest.fixture()
+def bare_app_env(tmp_path, monkeypatch):
+    """裸环境（不播种模型）：给「无模型 → 409」用例（卡 t_929bcaf6）用。"""
+    env = _make_app_env(tmp_path, monkeypatch, seed_model=False)
+    auth.reset_caches()
+    yield env
     auth.reset_caches()
 
 
 @pytest.fixture()
 def client(app_env):
+    with TestClient(create_app()) as c:
+        yield c
+
+
+@pytest.fixture()
+def bare_client(bare_app_env):
+    """无模型的客户端：给「无模型 → 409」用例（卡 t_929bcaf6）用。"""
     with TestClient(create_app()) as c:
         yield c
 
@@ -523,3 +555,79 @@ def test_single_server_id_backward_compat_writes_task_servers(client, monkeypatc
     task = resp.json()["task"]
     # servers 字段从 task_servers 读出，就一台
     assert [s["id"] for s in task["servers"]] == [1]
+
+
+# ------------------------------------- 建任务前置拦截：没有启用模型（卡 t_929bcaf6）
+
+
+def _count_rows(db_file, table: str) -> int:
+    """表行数（SQL 计数，供「零副作用」断言用）。"""
+    con = sqlite3.connect(db_file)
+    try:
+        return con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        con.close()
+
+
+def test_create_task_without_enabled_model_returns_409_zero_side_effects(bare_client, bare_app_env, monkeypatch):
+    """卡 t_929bcaf6：没启用模型 → 409，detail 原文，**零副作用**。
+
+    建任务前置拦截必须发生在连通性预检**之前**：不建 tasks、不写 task_steps、
+    不写 task_servers、不跑 SSH 预检、不冒 500。前后用 SQL 计数断言行数不变。
+    """
+    _login(bare_client)
+
+    # 预检解析器不该被触到：409 在 _preflight 之前就拦下，走了就是拦截点放错了
+    preflight_calls: list[bool] = []
+
+    def _spy(*args, **kwargs):  # noqa: ANN002, ANN003
+        preflight_calls.append(True)
+        return _PreflightStub("ok")
+
+    monkeypatch.setattr(diagnose, "preflight_executor_resolver", _spy)
+
+    before = {
+        "tasks": _count_rows(bare_app_env["db"], "tasks"),
+        "task_steps": _count_rows(bare_app_env["db"], "task_steps"),
+        "task_servers": _count_rows(bare_app_env["db"], "task_servers"),
+    }
+
+    resp = bare_client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满了"})
+
+    # 409 + detail 是 A2 前端要直接展示的原文（不是 {"error": ...} 包装）
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"] == MODEL_REQUIRED_DETAIL
+    assert "请先配置模型" in resp.json()["detail"]
+
+    assert preflight_calls == [], "无模型 409 路径不应触发连通性预检"
+
+    after = {
+        "tasks": _count_rows(bare_app_env["db"], "tasks"),
+        "task_steps": _count_rows(bare_app_env["db"], "task_steps"),
+        "task_servers": _count_rows(bare_app_env["db"], "task_servers"),
+    }
+    assert after == before == {
+        "tasks": 0,
+        "task_steps": 0,
+        "task_servers": 0,
+    }, f"409 路径零副作用被打破：before={before} after={after}"
+
+
+def test_create_task_with_enabled_model_returns_201_and_enters_timeline(bare_client, bare_app_env, monkeypatch):
+    """卡 t_929bcaf6：启用一套模型后**同一请求** → 201，任务正常进时间线（正常路径不变）。"""
+    _stub_preflight(monkeypatch, {1: "ok"})
+    # 与 409 用例同一个裸环境，只是补种一条启用模型——证明拦截点只看「有没有启用模型」
+    seed_enabled_model(bare_app_env["db"])
+    _login(bare_client)
+
+    resp = bare_client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满了"})
+    assert resp.status_code == 201, resp.text
+    task = resp.json()["task"]
+    task_id = task["id"]
+
+    done = _wait_task(bare_client, task_id, until=("done", "failed", "pending_approval"))
+    assert done["status"] in ("done", "failed", "pending_approval")
+    # 时间线正常：有 preflight 步骤且已通过
+    steps = bare_client.get(f"/opsapi/tasks/{task_id}").json()["task"]["steps"]
+    preflight = next(s for s in steps if s["action"] == "preflight")
+    assert "连通性预检通过" in preflight["output"]

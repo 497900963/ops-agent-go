@@ -32,13 +32,14 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from ops_agent import audit
+from ops_agent import audit, crypto, model_config
 from ops_agent.config import MODE_ENV
 from ops_agent.store import base
 
@@ -132,6 +133,42 @@ def seed_parent_tables(con: base.StoreConnection) -> None:
     )
     if cross_tenant:
         con.set_tenant(SEED_TENANTS[0][0])
+
+
+def seed_enabled_model(db_file: str | Path) -> None:
+    """给测试库插一条「启用中」的模型配置（看板卡 t_929bcaf6：建任务要求有启用模型）。
+
+    建任务前置拦截走 ``model_config.active_config`` → ``row_to_config`` 会**解密**
+    ``api_key_blob``：密文坏了 / 解不开会被当成「没有可用模型」→ 建任务 409，所以
+    这里必须写一条真 age 密文（不是占位字节），不能图省事填 ``b"x"``。
+
+    只在用到「建任务」的用例 fixture 里**显式调用**，不做 autouse——模型池 CRUD 用例
+    （``test_api_models`` / ``test_model_config``）断言的是「没有配置 / 指定数量 / 没有启用」
+    的初始状态，全局自动播种会打破它们的计数断言。模型池全局一份（``model_configs``
+    没有 ``tenant_id``），播种时不区分租户。
+    """
+    crypto.ensure_identity()  # 在 OPS_AGENT_DATA_DIR 下生成 age 身份（幂等）
+    blob = model_config.encrypt_api_key("sk-test-model-key-929bcaf6")
+    stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    con = sqlite3.connect(db_file)
+    try:
+        con.execute(
+            "INSERT INTO model_configs (name, protocol, base_url, model, api_key_blob, "
+            "max_tokens, temperature, enabled, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?)",
+            (
+                "test-model-929bcaf6",
+                "openai",
+                "http://127.0.0.1:1/v1",
+                "test-model",
+                blob,
+                stamp,
+                stamp,
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
 
 
 # ================================================================ SQLite 夹具

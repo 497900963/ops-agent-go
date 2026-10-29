@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose, ssh
 from ops_agent.app import create_app
 
@@ -66,6 +67,9 @@ def app_env(tmp_path, monkeypatch):
         con.commit()
     finally:
         con.close()
+
+    # 建任务前置拦截（卡 t_929bcaf6）要求有启用模型：审批闸门用例要建任务，先种一条。
+    seed_enabled_model(db_file)
 
     auth.reset_caches()
     yield {"db": db_file}
