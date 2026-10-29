@@ -992,6 +992,10 @@ class LlmPlanner(StepwisePlanner):
         for step in steps:
             command = str(step.get("command") or "").strip()
             entry = dict(step)
+            # 带 server_id 的追加：把目标机器写进每一步，执行时才会落在指定机器上
+            # （t_7dd725ef 多选口径），task_steps.server_id 才能写成实际机器（t_bfc066db）。
+            if server_id is not None:
+                entry["server_id"] = int(server_id)
             # kind=read 的 command 是文件路径，工具层会拼成 ``tail -n``（只读）；只有
             # kind=check 的 command 才是 shell 命令，才需要过 classify_command 的闸门。
             # 否则裸路径会被判成「非只读白名单命令」，误把读日志改写成审批卡。
@@ -1102,6 +1106,8 @@ class LlmPlanner(StepwisePlanner):
                 title = str(step.get("title") or "").strip()
                 command = str(step.get("command") or "").strip()
                 line = f"{index}. [{kind}] {title}：{command}"
+                if step.get("server_id") is not None:
+                    line += f"（机器 id={int(step['server_id'])}）"
                 if step.get("rewritten") == "propose_fix":
                     line += f"（命中危险规则，已转 propose_fix 审批：{step.get('risk') or '危险操作'}）"
                 lines.append(line)
