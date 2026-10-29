@@ -105,11 +105,16 @@ from .base import (
     Dialect,
     ModelConfigRepository,
     Params,
+    PatrolEventRepository,
+    PatrolRunRepository,
+    PatrolScheduleRepository,
+    PatrolThresholdRepository,
     POSTGRES_NAME,
     Store,
     StoreConnection,
     StoreError,
     TaskRepository,
+    TimelineRepository,
     Unavailable,
     parse_db_url,
     validate_tenant_id,
@@ -1683,6 +1688,26 @@ class PostgresStore(Store):
     def model_configs(self) -> ModelConfigRepository:
         return PostgresModelConfigRepository()
 
+    @property
+    def patrol_schedules(self) -> PatrolScheduleRepository:
+        return PostgresPatrolScheduleRepository()
+
+    @property
+    def patrol_runs(self) -> PatrolRunRepository:
+        return PostgresPatrolRunRepository()
+
+    @property
+    def patrol_thresholds(self) -> PatrolThresholdRepository:
+        return PostgresPatrolThresholdRepository()
+
+    @property
+    def patrol_events(self) -> PatrolEventRepository:
+        return PostgresPatrolEventRepository()
+
+    @property
+    def timeline(self) -> TimelineRepository:
+        return PostgresTimelineRepository()
+
 
 def _lease(url: str, *, readonly: bool, role: str, config: PostgresConfig) -> Any:
     """断线重连用：从池里拿一条新的连接并做会话准备。"""
@@ -2223,6 +2248,266 @@ class PostgresModelConfigRepository(ModelConfigRepository):
     def active_id(self, con: StoreConnection) -> int | None:
         row = con.execute("SELECT id FROM model_configs WHERE enabled = 1").fetchone()
         return int(row[0]) if row is not None else None
+
+
+class PostgresPatrolScheduleRepository(PatrolScheduleRepository):
+    """定时巡检计划仓储（Postgres）。
+
+    ``list_due`` 是**跨租户**读（调度器要巡检所有租户的 schedule），走 admin 角色
+    （``connect_admin`` 连接），不设会话租户——与 :meth:`TaskRepository.last_per_tenant` 同口径。
+    """
+
+    def list_due(self, con: StoreConnection, *, now: str) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT * FROM patrol_schedules "
+            "WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?) "
+            "ORDER BY next_run_at ASC, id ASC",
+            (now,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_ran(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int,
+        last_run_at: str,
+        next_run_at: str,
+    ) -> None:
+        con.execute(
+            "UPDATE patrol_schedules SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+            (last_run_at, next_run_at, int(schedule_id)),
+        )
+
+
+class PostgresPatrolRunRepository(PatrolRunRepository):
+    """定时巡检运行记录仓储（Postgres）。"""
+
+    def has_active(self, con: StoreConnection, *, schedule_id: int) -> bool:
+        row = con.execute(
+            "SELECT 1 FROM patrol_runs WHERE schedule_id = ? AND status IN ('triggered', 'running')",
+            (int(schedule_id),),
+        ).fetchone()
+        return row is not None
+
+    def has_active_threshold(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+    ) -> bool:
+        con.set_tenant(tenant_id)
+        row = con.execute(
+            "SELECT 1 FROM patrol_runs "
+            "WHERE tenant_id = ? AND kind = 'threshold' AND metric = ? "
+            "AND status IN ('triggered', 'running') "
+            "AND ((server_id IS NULL AND ? IS NULL) OR server_id = ?)",
+            (int(tenant_id), metric, server_id, int(server_id) if server_id is not None else None),
+        ).fetchone()
+        return row is not None
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int | None,
+        tenant_id: int | None,
+        server_id: int | None,
+        task_id: int | None,
+        kind: str,
+        status: str,
+        metric: str | None = None,
+        value: float | None = None,
+        reason: str | None = None,
+        summary: str | None = None,
+        started_at: str,
+        finished_at: str | None = None,
+    ) -> int:
+        if tenant_id is not None:
+            con.set_tenant(tenant_id)
+        cur = con.execute(
+            "INSERT INTO patrol_runs "
+            "(schedule_id, tenant_id, server_id, task_id, kind, status, metric, value, "
+            "reason, summary, started_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (
+                int(schedule_id) if schedule_id is not None else None,
+                int(tenant_id) if tenant_id is not None else None,
+                int(server_id) if server_id is not None else None,
+                int(task_id) if task_id is not None else None,
+                kind,
+                status,
+                metric,
+                float(value) if value is not None else None,
+                reason,
+                summary,
+                started_at,
+                finished_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def finish(
+        self,
+        con: StoreConnection,
+        *,
+        run_id: int,
+        status: str,
+        finished_at: str,
+    ) -> None:
+        con.execute(
+            "UPDATE patrol_runs SET status = ?, finished_at = ? WHERE id = ?",
+            (status, finished_at, int(run_id)),
+        )
+
+
+class PostgresPatrolThresholdRepository(PatrolThresholdRepository):
+    """阈值规则仓储（Postgres）：全部查询带 ``tenant_id`` + 会话租户。"""
+
+    def list_active(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        con.set_tenant(tenant_id)
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND enabled = 1 "
+            "ORDER BY id ASC",
+            (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        con.set_tenant(tenant_id)
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? ORDER BY id ASC",
+            (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, threshold_id: int
+    ) -> dict[str, Any] | None:
+        con.set_tenant(tenant_id)
+        row = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(threshold_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def create(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+        created_at: str,
+    ) -> int:
+        con.set_tenant(tenant_id)
+        cur = con.execute(
+            "INSERT INTO patrol_thresholds "
+            "(tenant_id, server_id, metric, operator, value, duration_seconds, "
+            "cooldown_seconds, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (
+                int(tenant_id),
+                int(server_id) if server_id is not None else None,
+                metric,
+                operator,
+                float(value),
+                int(duration_seconds),
+                int(cooldown_seconds),
+                1 if enabled else 0,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        threshold_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+    ) -> bool:
+        con.set_tenant(tenant_id)
+        cur = con.execute(
+            "UPDATE patrol_thresholds SET server_id = ?, metric = ?, operator = ?, value = ?, "
+            "duration_seconds = ?, cooldown_seconds = ?, enabled = ? "
+            "WHERE tenant_id = ? AND id = ?",
+            (
+                int(server_id) if server_id is not None else None,
+                metric,
+                operator,
+                float(value),
+                int(duration_seconds),
+                int(cooldown_seconds),
+                1 if enabled else 0,
+                int(tenant_id),
+                int(threshold_id),
+            ),
+        )
+        return cur.rowcount > 0
+
+    def delete(self, con: StoreConnection, *, tenant_id: int, threshold_id: int) -> bool:
+        con.set_tenant(tenant_id)
+        cur = con.execute(
+            "DELETE FROM patrol_thresholds WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(threshold_id)),
+        )
+        return cur.rowcount > 0
+
+
+class PostgresPatrolEventRepository(PatrolEventRepository):
+    """巡检事件仓储（Postgres）：append-only，只 INSERT。"""
+
+    def append(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        kind: str,
+        metric: str | None = None,
+        value: float | None = None,
+        summary: str | None = None,
+        created_at: str,
+    ) -> int:
+        con.set_tenant(tenant_id)
+        cur = con.execute(
+            "INSERT INTO patrol_events "
+            "(tenant_id, server_id, kind, metric, value, summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (
+                int(tenant_id),
+                int(server_id) if server_id is not None else None,
+                kind,
+                metric,
+                float(value) if value is not None else None,
+                summary,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+
+class PostgresTimelineRepository(TimelineRepository):
+    """全天时间线聚合（Postgres）：继承抽象层的 UNION ALL 实现。
+
+    :meth:`TimelineRepository.for_day` 内部调 ``con.set_tenant(tenant_id)``，
+    RLS 对 audit_logs / patrol_runs / patrol_events / task_steps 的可见性由会话租户决定。
+    """
 
 
 # ================================================================ 向量（pgvector）

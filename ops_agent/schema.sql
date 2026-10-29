@@ -144,6 +144,73 @@ CREATE TABLE IF NOT EXISTS task_servers(
     PRIMARY KEY (task_id, server_id)
 );
 
+-- 定时巡检计划（看板卡 t_79a9c7be：每天自动巡一遍、出结论）
+-- scope 值域：system / middleware / business（三层一体）；server_ids 是 JSON 数组
+-- （多选机器）；next_run_at NULL = 从未跑过，首轮立即触发。
+CREATE TABLE IF NOT EXISTS patrol_schedules(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT,
+    scope TEXT CHECK (scope IN ('system', 'middleware', 'business')),
+    server_ids TEXT,
+    interval_seconds INTEGER,
+    daily_at TEXT,
+    next_run_at TEXT,
+    last_run_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_by INTEGER,
+    created_at TEXT
+);
+
+-- 定时巡检运行记录（看板卡 t_79a9c7be / t_b50caf96）
+-- kind：schedule = 定时巡检触发；threshold = 阈值触发排查。
+-- schedule_id 对阈值触发为 NULL；阈值触发的 server_id / metric / value 记录
+-- 「哪台机器哪个指标超限」（同机同指标只保留一条活跃触发的去重判定用）。
+CREATE TABLE IF NOT EXISTS patrol_runs(
+    id INTEGER PRIMARY KEY,
+    schedule_id INTEGER REFERENCES patrol_schedules(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    task_id INTEGER REFERENCES tasks(id),
+    kind TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
+    status TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
+    metric TEXT,
+    value REAL,
+    reason TEXT,
+    summary TEXT,
+    started_at TEXT,
+    finished_at TEXT
+);
+
+-- 阈值规则（看板卡 t_b50caf96）：采集指标跨过阈值 → 自动触发排查。
+-- server_id 为 NULL = 规则对本租户全部机器生效；metric / operator 值域由 CHECK 兜住；
+-- duration_seconds = 连续满足多久才算触发；cooldown_seconds = 触发后多久内不重复。
+CREATE TABLE IF NOT EXISTS patrol_thresholds(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    metric TEXT NOT NULL CHECK (metric IN ('cpu', 'mem', 'disk', 'load')),
+    operator TEXT NOT NULL CHECK (operator IN ('>', '>=')),
+    value REAL NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 60,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 300,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at TEXT
+);
+
+-- 巡检事件（看板卡 t_b50caf96 的「采集异常」时间线数据源）。
+-- 每次采集后阈值比对，凡快照指标跨过阈值就追加一条 kind='collection'。
+CREATE TABLE IF NOT EXISTS patrol_events(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    kind TEXT NOT NULL CHECK (kind IN ('collection')),
+    metric TEXT,
+    value REAL,
+    summary TEXT,
+    created_at TEXT
+);
+
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
 -- 文档 §表结构 原文：CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
 -- vec0 是扩展模块，必须先在连接上装载 sqlite-vec，所以这句不在本文件里执行：
@@ -158,3 +225,8 @@ CREATE INDEX IF NOT EXISTS idx_task_servers_task ON task_servers(task_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant_created ON audit_logs(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time ON audit_logs(server_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_patrol_schedules_tenant ON patrol_schedules(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_tenant_kind_started ON patrol_runs(tenant_id, kind, started_at);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_schedule ON patrol_runs(schedule_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_thresholds_tenant ON patrol_thresholds(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_events_tenant_created ON patrol_events(tenant_id, created_at);

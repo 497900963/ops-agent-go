@@ -76,6 +76,60 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
         "updated_at",
         "updated_by",
     ],
+    # 定时巡检（看板卡 t_79a9c7be / t_b50caf96）：三张多租户表 + 一张事件表。
+    # patrol_runs / patrol_thresholds / patrol_events 都带 tenant_id（挂 RLS）；
+    # patrol_schedules 也带 tenant_id（调度器跨租户读）。
+    "patrol_schedules": [
+        "id",
+        "tenant_id",
+        "name",
+        "scope",
+        "server_ids",
+        "interval_seconds",
+        "daily_at",
+        "next_run_at",
+        "last_run_at",
+        "enabled",
+        "created_by",
+        "created_at",
+    ],
+    "patrol_runs": [
+        "id",
+        "schedule_id",
+        "tenant_id",
+        "server_id",
+        "task_id",
+        "kind",
+        "status",
+        "metric",
+        "value",
+        "reason",
+        "summary",
+        "started_at",
+        "finished_at",
+    ],
+    "patrol_thresholds": [
+        "id",
+        "tenant_id",
+        "server_id",
+        "metric",
+        "operator",
+        "value",
+        "duration_seconds",
+        "cooldown_seconds",
+        "enabled",
+        "created_at",
+    ],
+    "patrol_events": [
+        "id",
+        "tenant_id",
+        "server_id",
+        "kind",
+        "metric",
+        "value",
+        "summary",
+        "created_at",
+    ],
 }
 
 # 文档 §表结构 —— 外键：(子表, 子表列, 父表)
@@ -93,6 +147,16 @@ EXPECTED_FOREIGN_KEYS: list[tuple[str, str, str]] = [
     ("role_servers", "server_id", "servers"),
     ("task_servers", "task_id", "tasks"),
     ("task_servers", "server_id", "servers"),
+    # 巡检（看板卡 t_79a9c7be / t_b50caf96）
+    ("patrol_schedules", "tenant_id", "tenants"),
+    ("patrol_runs", "schedule_id", "patrol_schedules"),
+    ("patrol_runs", "tenant_id", "tenants"),
+    ("patrol_runs", "server_id", "servers"),
+    ("patrol_runs", "task_id", "tasks"),
+    ("patrol_thresholds", "tenant_id", "tenants"),
+    ("patrol_thresholds", "server_id", "servers"),
+    ("patrol_events", "tenant_id", "tenants"),
+    ("patrol_events", "server_id", "servers"),
 ]
 
 EXE = Path(sys.executable).parent / "ops-agent"
@@ -565,7 +629,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "表（12）" in out.stdout  # 表（12）：11 张业务表（含 task_servers）+ kb_chunks
+    assert "表（16）" in out.stdout  # 表（16）：15 张业务表（含 task_servers + 4 张巡检表）+ kb_chunks
 
     con = _connect(target)
     try:

@@ -250,6 +250,76 @@ CREATE TABLE IF NOT EXISTS public.task_servers(
 );
 
 
+-- ================================================================ 4b. 定时巡检（看板卡 t_79a9c7be / t_b50caf96）
+-- 三张多租户表（patrol_schedules / patrol_runs / patrol_thresholds / patrol_events）
+-- 都带 tenant_id，必须挂 RLS（§8）；列名 / 列序 / 可空性 / CHECK 与 SQLite 侧逐列一致。
+-- 表结构与 SQLite 侧对齐：INTEGER→BIGSERIAL / BIGINT，TEXT 时间列→TIMESTAMPTZ。
+
+-- 定时巡检计划：每天自动巡一遍。scope 值域 system / middleware / business；
+-- server_ids 是 JSON 数组（多选机器），由调度器反序列化；next_run_at NULL = 首轮立即触发。
+CREATE TABLE IF NOT EXISTS public.patrol_schedules(
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       BIGINT REFERENCES public.tenants(id),
+    name            TEXT,
+    scope           TEXT CHECK (scope IN ('system', 'middleware', 'business')),
+    server_ids      TEXT,
+    interval_seconds BIGINT,
+    daily_at        TEXT,
+    next_run_at     TIMESTAMPTZ,
+    last_run_at     TIMESTAMPTZ,
+    enabled         INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_by      BIGINT,
+    created_at      TIMESTAMPTZ
+);
+
+-- 定时巡检运行记录。kind：schedule = 定时巡检触发；threshold = 阈值触发排查。
+-- schedule_id 对阈值触发为 NULL；阈值触发的 server_id / metric / value 记录
+-- 「哪台机器哪个指标超限」（同机同指标只保留一条活跃触发的去重判定用）。
+CREATE TABLE IF NOT EXISTS public.patrol_runs(
+    id          BIGSERIAL PRIMARY KEY,
+    schedule_id BIGINT REFERENCES public.patrol_schedules(id),
+    tenant_id   BIGINT REFERENCES public.tenants(id),
+    server_id   BIGINT REFERENCES public.servers(id),
+    task_id     BIGINT REFERENCES public.tasks(id),
+    kind        TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
+    status      TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
+    metric      TEXT,
+    value       DOUBLE PRECISION,
+    reason      TEXT,
+    summary     TEXT,
+    started_at  TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ
+);
+
+-- 阈值规则：采集指标跨过阈值 → 自动触发排查。
+-- server_id 为 NULL = 规则对本租户全部机器生效；metric / operator 值域由 CHECK 兜住；
+-- duration_seconds = 连续满足多久才算触发；cooldown_seconds = 触发后多久内不重复。
+CREATE TABLE IF NOT EXISTS public.patrol_thresholds(
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        BIGINT REFERENCES public.tenants(id),
+    server_id        BIGINT REFERENCES public.servers(id),
+    metric           TEXT NOT NULL CHECK (metric IN ('cpu', 'mem', 'disk', 'load')),
+    operator         TEXT NOT NULL CHECK (operator IN ('>', '>=')),
+    value            DOUBLE PRECISION NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 60,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 300,
+    enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at       TIMESTAMPTZ
+);
+
+-- 巡检事件（采集异常时间线数据源）：每次采集后阈值比对，凡快照指标跨过阈值就追加一条。
+CREATE TABLE IF NOT EXISTS public.patrol_events(
+    id         BIGSERIAL PRIMARY KEY,
+    tenant_id  BIGINT REFERENCES public.tenants(id),
+    server_id  BIGINT REFERENCES public.servers(id),
+    kind       TEXT NOT NULL CHECK (kind IN ('collection')),
+    metric     TEXT,
+    value      DOUBLE PRECISION,
+    summary    TEXT,
+    created_at TIMESTAMPTZ
+);
+
+
 -- ================================================================ 5. 知识库向量表
 -- pgvector：vector(768) + HNSW。维度与 SQLite 侧的 embedding FLOAT[768] 硬绑定
 -- （ops_agent.kb.EMBEDDING_DIM = 768 = ops_agent.store.postgres.EMBEDDING_DIM）。
@@ -364,6 +434,15 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON public.audit_logs(created_at);
 CREATE INDEX IF NOT EXISTS idx_users_tenant ON public.users(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_users_username ON public.users(username);
 -- tenant_models 的 tenant_id 是主键（自带索引），不另建。
+-- 巡检三张多租户表：租户过滤 + 时间排序（时间线聚合按天扫，都要租户索引）。
+-- patrol_runs 额外按 kind / started_at 走（时间线「巡检任务」与「阈值触发」两个类目）。
+CREATE INDEX IF NOT EXISTS idx_patrol_schedules_tenant ON public.patrol_schedules(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_tenant_kind_started
+    ON public.patrol_runs(tenant_id, kind, started_at);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_schedule ON public.patrol_runs(schedule_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_thresholds_tenant ON public.patrol_thresholds(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_events_tenant_created
+    ON public.patrol_events(tenant_id, created_at);
 
 
 -- ================================================================ 7. task_steps 的租户判定
@@ -403,7 +482,9 @@ DECLARE
 BEGIN
     FOREACH t IN ARRAY ARRAY['tenants','users','servers','credentials',
                              'tasks','task_steps','audit_logs','kb_chunks',
-                             'tenant_models']
+                             'tenant_models',
+                             'patrol_schedules','patrol_runs','patrol_thresholds',
+                             'patrol_events']
     LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE public.%I FORCE  ROW LEVEL SECURITY', t);
@@ -419,7 +500,9 @@ DECLARE
 BEGIN
     -- users / servers / credentials / tasks / kb_chunks / tenant_models：标准 tenant_id 谓词
     FOREACH t IN ARRAY ARRAY['users','servers','credentials',
-                             'tasks','kb_chunks','tenant_models']
+                             'tasks','kb_chunks','tenant_models',
+                             'patrol_schedules','patrol_runs','patrol_thresholds',
+                             'patrol_events']
     LOOP
         pred := format('%I.tenant_id = public.current_tenant_id()', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation  ON public.%I', t);

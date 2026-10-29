@@ -30,10 +30,15 @@ from .base import (
     Dialect,
     ModelConfigRepository,
     Params,
+    PatrolEventRepository,
+    PatrolRunRepository,
+    PatrolScheduleRepository,
+    PatrolThresholdRepository,
     SQLITE_DIALECT,
     Store,
     StoreConnection,
     TaskRepository,
+    TimelineRepository,
     Unavailable,
 )
 
@@ -140,6 +145,55 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_model_configs_enabled
 -- （tenant_id → name + enabled），回填得给每行编个名字、还得猜该启用哪条，
 -- 那是静默替客户换模型，比留着一张没人读的表危险。
 
+-- 定时巡检计划（看板卡 t_79a9c7be：每天自动巡一遍、出结论）。
+-- scope 值域：system / middleware / business（三层一体）；server_ids 是 JSON 数组
+-- （多选机器），由调度器反序列化；next_run_at NULL = 从未跑过，首轮立即触发。
+-- enabled 由调度器 list_due 过滤（停用不跑，不删）。
+CREATE TABLE IF NOT EXISTS patrol_schedules(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT, scope TEXT CHECK (scope IN ('system', 'middleware', 'business')),
+    server_ids TEXT, interval_seconds INTEGER, daily_at TEXT,
+    next_run_at TEXT, last_run_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_by INTEGER, created_at TEXT);
+
+-- 定时巡检运行记录（看板卡 t_79a9c7be / t_b50caf96）。
+-- kind：schedule = I1 定时巡检触发；threshold = 阈值触发排查。
+-- schedule_id 对阈值触发为 NULL；阈值触发的 server_id / metric / value 记录
+-- 「哪台机器哪个指标超限」（同机同指标只保留一条活跃触发的去重判定用）。
+-- status 值域：triggered / running / done / failed / skipped。
+CREATE TABLE IF NOT EXISTS patrol_runs(
+    id INTEGER PRIMARY KEY, schedule_id INTEGER REFERENCES patrol_schedules(id),
+    tenant_id INTEGER REFERENCES tenants(id), server_id INTEGER REFERENCES servers(id),
+    task_id INTEGER REFERENCES tasks(id),
+    kind TEXT NOT NULL DEFAULT 'schedule' CHECK (kind IN ('schedule', 'threshold')),
+    status TEXT NOT NULL CHECK (status IN ('triggered', 'running', 'done', 'failed', 'skipped')),
+    metric TEXT, value REAL, reason TEXT, summary TEXT,
+    started_at TEXT, finished_at TEXT);
+
+-- 阈值规则（看板卡 t_b50caf96）：采集指标跨过阈值 → 自动触发排查。
+-- server_id 为 NULL = 规则对本租户全部机器生效；metric 值域由 CHECK 兜住；
+-- operator 只收 > / >=；duration_seconds = 连续满足多久才算触发；
+-- cooldown_seconds = 触发后多久内不重复。
+CREATE TABLE IF NOT EXISTS patrol_thresholds(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    metric TEXT NOT NULL CHECK (metric IN ('cpu', 'mem', 'disk', 'load')),
+    operator TEXT NOT NULL CHECK (operator IN ('>', '>=')),
+    value REAL NOT NULL,
+    duration_seconds INTEGER NOT NULL DEFAULT 60,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 300,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    created_at TEXT);
+
+-- 巡检事件（看板卡 t_b50caf96 的「采集异常」时间线数据源）。
+-- 每次采集后阈值比对，凡快照指标跨过阈值就追加一条 kind='collection'。
+CREATE TABLE IF NOT EXISTS patrol_events(
+    id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
+    server_id INTEGER REFERENCES servers(id),
+    kind TEXT NOT NULL CHECK (kind IN ('collection')),
+    metric TEXT, value REAL, summary TEXT, created_at TEXT);
+
 -- 租户隔离在应用层 WHERE（docs/垂直Agent数据库-SQLite模式.md），每条业务查询都带
 -- tenant_id，所以每张多租户表都要有租户索引，否则每个请求都是全表扫：
 -- servers / tasks 按租户过滤，tasks / credentials 再叠 server_id。
@@ -159,6 +213,19 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_server_time
     ON audit_logs(server_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_time
     ON audit_logs(created_at);
+
+-- 巡检三张多租户表：租户过滤 + 时间排序（时间线聚合按天扫，都要租户索引）。
+-- patrol_runs 额外按 kind / started_at 走（时间线「巡检任务」与「阈值触发」两个类目）。
+CREATE INDEX IF NOT EXISTS idx_patrol_schedules_tenant
+    ON patrol_schedules(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_tenant_kind_started
+    ON patrol_runs(tenant_id, kind, started_at);
+CREATE INDEX IF NOT EXISTS idx_patrol_runs_schedule
+    ON patrol_runs(schedule_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_thresholds_tenant
+    ON patrol_thresholds(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_patrol_events_tenant_created
+    ON patrol_events(tenant_id, created_at);
 """
 
 
@@ -445,6 +512,26 @@ class SqliteStore(Store):
     @property
     def model_configs(self) -> ModelConfigRepository:
         return SqliteModelConfigRepository()
+
+    @property
+    def patrol_schedules(self) -> PatrolScheduleRepository:
+        return SqlitePatrolScheduleRepository()
+
+    @property
+    def patrol_runs(self) -> PatrolRunRepository:
+        return SqlitePatrolRunRepository()
+
+    @property
+    def patrol_thresholds(self) -> PatrolThresholdRepository:
+        return SqlitePatrolThresholdRepository()
+
+    @property
+    def patrol_events(self) -> PatrolEventRepository:
+        return SqlitePatrolEventRepository()
+
+    @property
+    def timeline(self) -> TimelineRepository:
+        return SqliteTimelineRepository()
 
 
 # ------------------------------------------------------------------------ 仓储
@@ -888,3 +975,246 @@ class SqliteModelConfigRepository(ModelConfigRepository):
     def active_id(self, con: StoreConnection) -> int | None:
         row = con.execute("SELECT id FROM model_configs WHERE enabled = 1").fetchone()
         return int(row[0]) if row is not None else None
+
+
+class SqlitePatrolScheduleRepository(PatrolScheduleRepository):
+    """定时巡检计划仓储（SQLite）。"""
+
+    def list_due(self, con: StoreConnection, *, now: str) -> list[dict[str, Any]]:
+        """取 ``next_run_at`` 已到（或 NULL）且启用的计划，按到期时间升序。"""
+        rows = con.execute(
+            "SELECT * FROM patrol_schedules "
+            "WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?) "
+            "ORDER BY next_run_at ASC, id ASC",
+            (now,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_ran(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int,
+        last_run_at: str,
+        next_run_at: str,
+    ) -> None:
+        con.execute(
+            "UPDATE patrol_schedules SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+            (last_run_at, next_run_at, int(schedule_id)),
+        )
+
+
+class SqlitePatrolRunRepository(PatrolRunRepository):
+    """定时巡检运行记录仓储（SQLite）。"""
+
+    def has_active(self, con: StoreConnection, *, schedule_id: int) -> bool:
+        row = con.execute(
+            "SELECT 1 FROM patrol_runs WHERE schedule_id = ? AND status IN ('triggered', 'running')",
+            (int(schedule_id),),
+        ).fetchone()
+        return row is not None
+
+    def has_active_threshold(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+    ) -> bool:
+        row = con.execute(
+            "SELECT 1 FROM patrol_runs "
+            "WHERE tenant_id = ? AND kind = 'threshold' AND metric = ? "
+            "AND status IN ('triggered', 'running') "
+            "AND ((server_id IS NULL AND ? IS NULL) OR server_id = ?)",
+            (int(tenant_id), metric, server_id, int(server_id) if server_id is not None else None),
+        ).fetchone()
+        return row is not None
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int | None,
+        tenant_id: int | None,
+        server_id: int | None,
+        task_id: int | None,
+        kind: str,
+        status: str,
+        metric: str | None = None,
+        value: float | None = None,
+        reason: str | None = None,
+        summary: str | None = None,
+        started_at: str,
+        finished_at: str | None = None,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO patrol_runs "
+            "(schedule_id, tenant_id, server_id, task_id, kind, status, metric, value, "
+            "reason, summary, started_at, finished_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(schedule_id) if schedule_id is not None else None,
+                int(tenant_id) if tenant_id is not None else None,
+                int(server_id) if server_id is not None else None,
+                int(task_id) if task_id is not None else None,
+                kind,
+                status,
+                metric,
+                float(value) if value is not None else None,
+                reason,
+                summary,
+                started_at,
+                finished_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def finish(
+        self,
+        con: StoreConnection,
+        *,
+        run_id: int,
+        status: str,
+        finished_at: str,
+    ) -> None:
+        con.execute(
+            "UPDATE patrol_runs SET status = ?, finished_at = ? WHERE id = ?",
+            (status, finished_at, int(run_id)),
+        )
+
+
+class SqlitePatrolThresholdRepository(PatrolThresholdRepository):
+    """阈值规则仓储（SQLite）：全部查询带 ``tenant_id``。"""
+
+    def list_active(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND enabled = 1 "
+            "ORDER BY id ASC",
+            (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_all(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? ORDER BY id ASC",
+            (int(tenant_id),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, threshold_id: int
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            "SELECT * FROM patrol_thresholds WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(threshold_id)),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def create(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO patrol_thresholds "
+            "(tenant_id, server_id, metric, operator, value, duration_seconds, "
+            "cooldown_seconds, enabled, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(tenant_id),
+                int(server_id) if server_id is not None else None,
+                metric,
+                operator,
+                float(value),
+                int(duration_seconds),
+                int(cooldown_seconds),
+                1 if enabled else 0,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        threshold_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+    ) -> bool:
+        cur = con.execute(
+            "UPDATE patrol_thresholds SET server_id = ?, metric = ?, operator = ?, value = ?, "
+            "duration_seconds = ?, cooldown_seconds = ?, enabled = ? "
+            "WHERE tenant_id = ? AND id = ?",
+            (
+                int(server_id) if server_id is not None else None,
+                metric,
+                operator,
+                float(value),
+                int(duration_seconds),
+                int(cooldown_seconds),
+                1 if enabled else 0,
+                int(tenant_id),
+                int(threshold_id),
+            ),
+        )
+        return cur.rowcount > 0
+
+    def delete(self, con: StoreConnection, *, tenant_id: int, threshold_id: int) -> bool:
+        cur = con.execute(
+            "DELETE FROM patrol_thresholds WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(threshold_id)),
+        )
+        return cur.rowcount > 0
+
+
+class SqlitePatrolEventRepository(PatrolEventRepository):
+    """巡检事件仓储（SQLite）：append-only，只 INSERT。"""
+
+    def append(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        kind: str,
+        metric: str | None = None,
+        value: float | None = None,
+        summary: str | None = None,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO patrol_events "
+            "(tenant_id, server_id, kind, metric, value, summary, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(tenant_id),
+                int(server_id) if server_id is not None else None,
+                kind,
+                metric,
+                float(value) if value is not None else None,
+                summary,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+
+class SqliteTimelineRepository(TimelineRepository):
+    """全天时间线聚合（SQLite）：继承抽象层的 UNION ALL 实现。"""

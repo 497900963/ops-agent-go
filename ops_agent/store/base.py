@@ -765,6 +765,246 @@ class ModelConfigRepository(ABC):
         """当前生效中那条的 id；没有生效任何模型时返回 None（合法状态）。"""
 
 
+class PatrolScheduleRepository(ABC):
+    """定时巡检计划仓储（看板卡 t_79a9c7be / t_b50caf96）。
+
+    ``patrol_schedules`` 是**跨租户**读的表——定时调度器要巡检所有租户的 schedule
+    （调度器用 ``connect_admin`` 连接，见 :func:`ops_agent.patrol._connect_scheduler`）。
+    业务侧（阈值规则）不碰这张表；只有调度器与后续的 schedule 管理接口读写它。
+    """
+
+    @abstractmethod
+    def list_due(self, con: StoreConnection, *, now: str) -> list[dict[str, Any]]:
+        """取 ``next_run_at`` 已到（或为 NULL）且 ``enabled=1`` 的 schedule 列表。
+
+        ``next_run_at`` 为 NULL = 从未跑过，立即触发（首轮）。按 ``next_run_at`` 升序。
+        返回行带完整字段（含 JSON 数组列 ``server_ids``），由调度器反序列化。
+        """
+
+    @abstractmethod
+    def mark_ran(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int,
+        last_run_at: str,
+        next_run_at: str,
+    ) -> None:
+        """记一轮已触发：更新 ``last_run_at`` / ``next_run_at``。"""
+
+
+class PatrolRunRepository(ABC):
+    """定时巡检运行记录仓储（看板卡 t_79a9c7be / t_b50caf96）。
+
+    ``patrol_runs`` 既记 I1 的 schedule 巡检（``kind='schedule'``），也记阈值触发的
+    排查（``kind='threshold'``）。``schedule_id`` 对阈值触发为 NULL；阈值触发的
+    ``server_id`` / ``metric`` / ``value`` 记录「哪台机器哪个指标超限」。
+    """
+
+    @abstractmethod
+    def has_active(self, con: StoreConnection, *, schedule_id: int) -> bool:
+        """该 schedule 是否有未结束的 run（``triggered`` / ``running``）。防雪崩判定。"""
+
+    @abstractmethod
+    def has_active_threshold(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+    ) -> bool:
+        """同租户同机器同指标是否已有活跃阈值触发（cooldown 去重判定）。"""
+
+    @abstractmethod
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        schedule_id: int | None,
+        tenant_id: int | None,
+        server_id: int | None,
+        task_id: int | None,
+        kind: str,
+        status: str,
+        metric: str | None = None,
+        value: float | None = None,
+        reason: str | None = None,
+        summary: str | None = None,
+        started_at: str,
+        finished_at: str | None = None,
+    ) -> int:
+        """插一条运行记录，返回新行 id。"""
+
+    @abstractmethod
+    def finish(
+        self,
+        con: StoreConnection,
+        *,
+        run_id: int,
+        status: str,
+        finished_at: str,
+    ) -> None:
+        """收尾：置 ``status`` / ``finished_at``。"""
+
+
+class PatrolThresholdRepository(ABC):
+    """阈值规则仓储（看板卡 t_b50caf96）。
+
+    ``patrol_thresholds`` 有 ``tenant_id``（多租户表，挂 RLS）；``server_id`` 为 NULL
+    = 规则对本租户全部机器生效。全部查询带租户条件。
+    """
+
+    @abstractmethod
+    def list_active(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        """本租户启用中的规则（``enabled=1``），阈值判定用。"""
+
+    @abstractmethod
+    def list_all(self, con: StoreConnection, *, tenant_id: int) -> list[dict[str, Any]]:
+        """本租户全部规则（含停用），管理接口用，按 id 升序。"""
+
+    @abstractmethod
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, threshold_id: int
+    ) -> dict[str, Any] | None:
+        """按 id 取一行（带租户过滤）；跨租户 / 不存在返回 None。"""
+
+    @abstractmethod
+    def create(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+        created_at: str,
+    ) -> int:
+        """建一条规则，返回新行 id。"""
+
+    @abstractmethod
+    def update(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        threshold_id: int,
+        server_id: int | None,
+        metric: str,
+        operator: str,
+        value: float,
+        duration_seconds: int,
+        cooldown_seconds: int,
+        enabled: bool,
+    ) -> bool:
+        """改一条规则（带租户过滤），返回是否真的改了一行。"""
+
+    @abstractmethod
+    def delete(self, con: StoreConnection, *, tenant_id: int, threshold_id: int) -> bool:
+        """删一条规则（带租户过滤），返回是否真的删了一行。"""
+
+
+class PatrolEventRepository(ABC):
+    """巡检事件仓储（看板卡 t_b50caf96 的「采集异常」时间线数据源）。
+
+    每次采集后阈值比对，凡快照指标跨过阈值就追加一条 ``patrol_events``
+    （``kind='collection'``），供全天时间线的「采集异常」类目。append-only。
+    """
+
+    @abstractmethod
+    def append(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int | None,
+        kind: str,
+        metric: str | None = None,
+        value: float | None = None,
+        summary: str | None = None,
+        created_at: str,
+    ) -> int:
+        """追加一条事件，返回新行 id。"""
+
+
+# ------------------------------------------------------------------ 时间线聚合
+#
+# 全天时间线（看板卡 t_b50caf96）：合并五类事件并排序。SQL 两端一致（占位符由
+# :meth:`Dialect.rewrite_placeholders` 统一重写），所以实现在抽象层这一份，
+# SQLite / Postgres 的仓储类继承即可，不需要各写一遍。
+
+
+class TimelineRepository(ABC):
+    """全天时间线聚合（看板卡 t_b50caf96）。
+
+    用一条 UNION ALL 把五类事件按时间合并，不把整天数据拉到内存里拼。
+    字段：``time / kind / tenant / server_id / service / summary / task_id``。
+    """
+
+    def for_day(
+        self, con: StoreConnection, *, tenant_id: int, day_start: str, day_end: str
+    ) -> list[dict[str, Any]]:
+        """合并 ``[day_start, day_end]`` 时间窗内五类事件，按 ``time`` 升序、``kind`` 升序。
+
+        五类：
+        - ``collection`` —— 采集异常（快照跨阈值，``patrol_events``）；
+        - ``patrol``     —— 定时巡检任务（``patrol_runs`` kind=schedule）；
+        - ``threshold``  —— 阈值触发排查（``patrol_runs`` kind=threshold）；
+        - ``approval``   —— 审批执行（``task_steps`` action=approval，JOIN tasks 带租户）；
+        - ``audit``      —— 审计写操作（``audit_logs``，含系统级 NULL 事件）。
+
+        聚合用 SQL（UNION ALL + ORDER BY），不把整天数据拉到 Python 里拼。
+        """
+        con.set_tenant(tenant_id)  # SQLite 空操作；Postgres 设会话租户供 RLS
+        rows = con.execute(
+            """
+            SELECT time, kind, tenant, server_id, service, summary, task_id FROM (
+                SELECT created_at AS time, 'audit' AS kind, tenant_id AS tenant,
+                       server_id, NULL AS service, command AS summary, NULL AS task_id
+                FROM audit_logs
+                WHERE (tenant_id = ? OR tenant_id IS NULL)
+                  AND created_at >= ? AND created_at <= ?
+                UNION ALL
+                SELECT ts.created_at AS time, 'approval' AS kind, t.tenant_id AS tenant,
+                       ts.server_id, NULL AS service, ts.command AS summary, ts.task_id
+                FROM task_steps ts JOIN tasks t ON t.id = ts.task_id
+                WHERE t.tenant_id = ? AND ts.action = 'approval'
+                  AND ts.created_at >= ? AND ts.created_at <= ?
+                UNION ALL
+                SELECT started_at AS time, 'patrol' AS kind, tenant_id AS tenant,
+                       server_id, NULL AS service, summary, task_id
+                FROM patrol_runs
+                WHERE tenant_id = ? AND kind = 'schedule'
+                  AND started_at >= ? AND started_at <= ?
+                UNION ALL
+                SELECT started_at AS time, 'threshold' AS kind, tenant_id AS tenant,
+                       server_id, NULL AS service, summary, task_id
+                FROM patrol_runs
+                WHERE tenant_id = ? AND kind = 'threshold'
+                  AND started_at >= ? AND started_at <= ?
+                UNION ALL
+                SELECT created_at AS time, 'collection' AS kind, tenant_id AS tenant,
+                       server_id, NULL AS service, summary, NULL AS task_id
+                FROM patrol_events
+                WHERE tenant_id = ? AND created_at >= ? AND created_at <= ?
+            ) merged
+            ORDER BY time ASC, kind ASC
+            """,
+            (
+                int(tenant_id), day_start, day_end,
+                int(tenant_id), day_start, day_end,
+                int(tenant_id), day_start, day_end,
+                int(tenant_id), day_start, day_end,
+                int(tenant_id), day_start, day_end,
+            ),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 # ----
 # ------------------------------------------------------------------------ 后端接口
 
@@ -829,6 +1069,26 @@ class Store(ABC):
     @property
     @abstractmethod
     def model_configs(self) -> ModelConfigRepository: ...
+
+    @property
+    @abstractmethod
+    def patrol_schedules(self) -> PatrolScheduleRepository: ...
+
+    @property
+    @abstractmethod
+    def patrol_runs(self) -> PatrolRunRepository: ...
+
+    @property
+    @abstractmethod
+    def patrol_thresholds(self) -> PatrolThresholdRepository: ...
+
+    @property
+    @abstractmethod
+    def patrol_events(self) -> PatrolEventRepository: ...
+
+    @property
+    @abstractmethod
+    def timeline(self) -> TimelineRepository: ...
 
 
 # ---------------------------------------------------------------------- 连接工厂
