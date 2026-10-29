@@ -38,7 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import audit, auth, credentials, crypto, store
+from .. import audit, auth, config, credentials, crypto, store
 
 logger = logging.getLogger(__name__)
 
@@ -351,15 +351,48 @@ def _list_views(tenant_id: int) -> list[dict[str, Any]]:
         ]
 
 
+def _resolve_owner_tenant(
+    con: store.StoreConnection, *, server_id: int, session_tenant: int
+) -> int:
+    """保存凭证的**归属租户**（卡 t_bf751b80）。
+
+    - ``server``（第 2 条要求）：**保持现有会话隔离不变**——凭证只挂会话租户的机器，
+      跨租户服务器由 :func:`credentials.put_credential` 的租户过滤报 404，这里**不查**
+      服务器、不放开隔离。返回会话租户即可。
+    - ``single``（第 1 条要求）：按服务器的**实际归属**校验——先按 ``server_id`` 查到
+      服务器本身（不按会话租户过滤：单机版服务器可以挂在任一客户下，会话租户是登录
+      账号的租户，不是用户在弹窗里选的客户），以其 ``tenant_id`` 为归属，服务器真实
+      存在即可保存；凭证落库的租户口径与服务器归属一致。
+
+    服务器真不存在（第 3 条要求）：single 模式在这里回 ``_not_found``——与既有 404
+    文案 / 状态码一致，不许 500。
+    """
+    if config.mode() == config.MODE_SERVER:
+        return session_tenant
+    row = con.execute(
+        "SELECT tenant_id FROM servers WHERE id = ?", (int(server_id),)
+    ).fetchone()
+    if row is None:
+        raise _not_found(server_id)
+    return int(row["tenant_id"])
+
+
 def _store_credential(
-    *, user: auth.SessionUser, tenant_id: int, server_id: int, kind: str, secret: dict[str, str]
+    *, user: auth.SessionUser, session_tenant: int, server_id: int, kind: str, secret: dict[str, str]
 ) -> dict[str, Any]:
     """写入 / 轮换 + 落审计。
+
+    归属租户按 mode 分口径（卡 t_bf751b80）：single 取服务器的**实际归属**（见
+    :func:`_resolve_owner_tenant`），server 保持会话租户——跨租户服务器仍由
+    ``put_credential`` 的租户过滤报 404，隔离不因本卡放宽。
 
     ``put_credential`` 内部是 ``BEGIN IMMEDIATE`` → 删旧 → 插新 → ``COMMIT``，轮换与
     CLI 同事务；校验（encode_secret → build_secret）发生在事务之前，烂输入不会先删旧行。
     """
     with _connection() as con:
+        tenant_id = _resolve_owner_tenant(
+            con, server_id=server_id, session_tenant=session_tenant
+        )
         try:
             credentials.put_credential(con, tenant_id=tenant_id, server_id=server_id, secret=secret)
         except credentials.CredentialNotFound:
@@ -415,14 +448,19 @@ async def create_credential(
     request: Request,
     user: auth.SessionUser = Depends(auth.require_admin),
 ) -> dict[str, Any]:
-    """录入或轮换一台机器的凭证（admin only，机器必须是本租户的，否则 404）。"""
+    """录入或轮换一台机器的凭证（admin only）。
+
+    single 模式（卡 t_bf751b80）：按服务器的实际归属校验——机器真实存在即可保存，
+    归属租户取服务器自身（可以是任一客户，不限于会话租户）；server 模式保持会话
+    隔离——机器必须是本租户的，否则 404。
+    """
     tenant_id = _tenant_of(user)
     server_id, kind, secret = _secret_from_payload(await request.body())
     try:
         return await run_in_threadpool(
             _store_credential,
             user=user,
-            tenant_id=tenant_id,
+            session_tenant=tenant_id,
             server_id=server_id,
             kind=kind,
             secret=secret,
