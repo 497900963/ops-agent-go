@@ -57,7 +57,6 @@ def env(tmp_path, monkeypatch):
     db_file = data_dir / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     monkeypatch.delenv(MAX_STEPS_ENV, raising=False)
     monkeypatch.delenv("OPS_AGENT_DB_URL", raising=False)
     monkeypatch.delenv(record.RECORD_ENV, raising=False)
@@ -202,7 +201,6 @@ def test_replay_fixture_disk_full_approval_reproduces_the_recorded_trace(env, mo
     assert expected["llm_calls"] == 4
 
     monkeypatch.setenv(record.REPLAY_ENV, str(DISK_FULL_APPROVE))
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _no_gateway(monkeypatch)
     title = lines[0]["description"]                     # 夹具里记录的现象描述
     _seed(env, title=title)
@@ -214,7 +212,7 @@ def test_replay_fixture_disk_full_approval_reproduces_the_recorded_trace(env, mo
 
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
-    engine = graph.Engine(ctx)                     # 不注入 planner：走 OPS_AGENT_ENGINE=llm 的真实路径
+    engine = graph.Engine(ctx)                     # 不注入 planner：LLM 是唯一 planner（卡 t_565ef296）
     first = engine.run(title)
     engine.close()
 
@@ -253,7 +251,6 @@ def test_replay_fixture_nginx_no_fix_finishes_cleanly(env, monkeypatch):
     assert expected["llm_calls"] == 4
 
     monkeypatch.setenv(record.REPLAY_ENV, str(NGINX_DOWN_NO_MATCH))
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _no_gateway(monkeypatch)
     title = lines[0]["description"]
     _seed(env, title=title)
@@ -272,14 +269,18 @@ def test_replay_fixture_nginx_no_fix_finishes_cleanly(env, monkeypatch):
 
 
 def test_replay_running_out_of_the_recording_never_looks_like_success(env, monkeypatch, tmp_path):
-    """录制条数不够：引擎不会装作成功收尾，trace 比对立刻把差异暴露出来。"""
+    """录制条数不够：引擎不许「装作成功」，必须明确标注解析失败收尾，trace 比对立刻暴露差异。
+
+    卡 t_565ef296 后解析失败不再回退规则表，而是收尾（status=done），但步骤里必须
+    带着 :data:`planner_llm.PARSE_FINISH_MARKER`——这不是静默成功，而是显式的失败收尾；
+    trace 比对仍把「期望轨迹」与「实际轨迹」的差异暴露出来（工具调用 / 模型调用次数不一致）。
+    """
     lines = record.load_lines(NGINX_DOWN_NO_MATCH)
     truncated = _write_jsonl(
         tmp_path / "truncated.jsonl",
         [line for line in lines if line.get("type") != record.TYPE_LLM] + _llm_lines(NGINX_DOWN_NO_MATCH)[:2],
     )
     monkeypatch.setenv(record.REPLAY_ENV, str(truncated))
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _no_gateway(monkeypatch)
     _seed(env, title="nginx 挂了，页面 502")
 
@@ -287,8 +288,12 @@ def test_replay_running_out_of_the_recording_never_looks_like_success(env, monke
     snapshot = engine.run("nginx 挂了，页面 502")
     engine.close()
 
-    assert snapshot["status"] != diagnose.TASK_DONE      # 不许静默成功
-    with pytest.raises(record.ReplayMismatch, match="结束状态不一致"):
+    # 收尾是终态，但必须是显式标注了解析失败，不是「装作成功」。
+    assert snapshot["status"] == diagnose.TASK_DONE
+    finish_notes = " ".join(str(step.get("output") or "") for step in snapshot["steps"])
+    assert planner_llm.PARSE_FINISH_MARKER in finish_notes
+    # 实际轨迹与期望轨迹不一致（少了 ss 检查、模型调用次数也不一样），测试据此失败。
+    with pytest.raises(record.ReplayMismatch):
         record.assert_traces_equal(_finish(record.load_lines(truncated)), _trace(snapshot))
 
 
@@ -379,7 +384,6 @@ def test_replay_mismatch_on_a_single_command_change(env, monkeypatch, tmp_path):
     drift = _write_jsonl(tmp_path / "drifted.jsonl", mutated)
 
     monkeypatch.setenv(record.REPLAY_ENV, str(drift))
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _no_gateway(monkeypatch)
     _seed(env, title="nginx 挂了，页面 502")
 
@@ -481,7 +485,6 @@ def test_bad_lines_are_skipped_not_fatal(env, tmp_path):
 def test_recording_writes_a_0600_jsonl_with_an_input_summary_not_the_prompt(env, monkeypatch, tmp_path):
     """OPS_AGENT_RECORD=1：落「输入摘要 + 输出」，权限 0600，prompt 正文一个字都不落。"""
     monkeypatch.setenv(record.RECORD_ENV, "1")
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     description = "生产机磁盘满了，写不进去，客户很急"
     _seed(env, title=description)
     executor = FakeExecutor(stdout={"df -h": f"95% /\n[exit 0]\n{TOOL_OUTPUT_MARKER}\n"})
@@ -532,7 +535,6 @@ def test_recording_writes_a_0600_jsonl_with_an_input_summary_not_the_prompt(env,
 def test_recording_holds_at_the_approval_card_and_writes_one_finish_line(env, monkeypatch):
     """挂在审批卡上不算结束：不写 finish 行；批准续跑到终态才写，且全程只有一条。"""
     monkeypatch.setenv(record.RECORD_ENV, "1")
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _seed(env, title="日志太多了")
     executor = FakeExecutor()
     model_call, _ = _scripted_model([
@@ -567,7 +569,6 @@ def test_record_then_replay_round_trip_reproduces_the_same_trace(env, monkeypatc
     """录制 → 回放闭环：新任务、新引擎实例、新执行器，喂同一份录制，轨迹逐字段一致。"""
     description = "磁盘快满了，写不进去"
     monkeypatch.setenv(record.RECORD_ENV, "1")
-    monkeypatch.setenv(graph.ENGINE_ENV, graph.ENGINE_LLM)
     _seed(env, title=description)
     executor = FakeExecutor(stdout={"df -h": "95% /\n[exit 0]"})
     model_call, _ = _scripted_model([

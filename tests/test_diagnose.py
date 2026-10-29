@@ -74,41 +74,46 @@ def test_classify_leaves_read_only_commands_alone():
 
 def test_engine_check_commands_are_all_in_the_allowlist():
     """引擎自己生成的检查命令必须全部免审批，否则白名单闸门会把排查自己挡住。"""
-    for check in (*diagnose.BASE_CHECKS, *(item for _, item in diagnose.KEYWORD_CHECKS)):
-        assert diagnose.classify_command(check.command) == (False, None), check.command
+    from ops_agent.engine import check_templates as ct
+
+    for template in ct.READONLY_TEMPLATES:
+        assert diagnose.classify_command(template.command) == (False, None), template.command
 
 
 # ------------------------------------------------------------------- 计划生成
 
 
-def test_build_plan_disk_description_adds_checks_and_approval_proposal():
-    plan = diagnose.build_plan("服务器磁盘快满了，日志写不进去")
-    commands = [check.command for check in plan.checks]
+def test_legacy_plan_disk_description_adds_checks_and_approval_proposal():
+    """legacy 路径（start_investigation）：磁盘现象 → 基础检查 + inode + 危险处置。"""
+    checks, proposal, plan_text = diagnose._legacy_plan("服务器磁盘快满了，日志写不进去")
+    commands = [check.command for check in checks]
     assert commands[:3] == ["uptime", "free -m", "df -h"]  # 基础检查始终先跑
     assert "df -i" in commands
-    assert plan.proposal is not None
-    assert diagnose.classify_command(plan.proposal.command)[0] is True  # 处置必然需要审批
-    text = plan.as_text()
-    assert "需要客户审批" in text
+    assert proposal is not None
+    assert diagnose.classify_command(proposal.command)[0] is True  # 处置必然需要审批
+    assert "需要客户审批" in plan_text
 
 
-def test_build_plan_service_description_proposes_restart_for_known_unit():
-    plan = diagnose.build_plan("nginx 挂了，页面 502")
-    assert plan.proposal is not None
-    assert plan.proposal.command == "systemctl restart nginx"
-    assert any(command.startswith("systemctl --no-pager --failed") for command in [c.command for c in plan.checks])
+def test_step_title_keeps_the_service_restart_dynamic_branch():
+    """``systemctl restart <unit>`` 动态分支保留：标题仍是「危险操作审批 · 重启服务 nginx」。"""
+    assert diagnose.step_title(diagnose.STEP_APPROVAL, "systemctl restart nginx") == (
+        "危险操作审批 · 重启服务 nginx"
+    )
+    # 已知检查命令的标题格式不变（标签 · 检查名）
+    assert diagnose.step_title(diagnose.STEP_CHECK, "df -h") == "只读检查 · 磁盘使用"
+    assert diagnose.step_title(diagnose.STEP_PLAN, None) == "排查计划"
 
 
-def test_build_plan_without_keywords_has_no_dangerous_action():
-    plan = diagnose.build_plan("帮我看看机器状态")
-    assert plan.proposal is None
-    assert [check.command for check in plan.checks] == ["uptime", "free -m", "df -h"]
-    assert "无需危险处置" in plan.as_text()
+def test_legacy_plan_without_keywords_has_no_dangerous_action():
+    checks, proposal, plan_text = diagnose._legacy_plan("帮我看看机器状态")
+    assert proposal is None
+    assert [check.command for check in checks] == ["uptime", "free -m", "df -h"]
+    assert "无需危险处置" in plan_text
 
 
-def test_build_plan_dedupes_checks_and_caps_at_six():
-    plan = diagnose.build_plan("磁盘满了 内存也吃满 服务挂了 nginx 网络超时 日志很大 卡 慢")
-    commands = [check.command for check in plan.checks]
+def test_legacy_plan_dedupes_checks_and_caps_at_six():
+    checks, proposal, plan_text = diagnose._legacy_plan("磁盘满了 内存也吃满 服务挂了 nginx 网络超时 日志很大 卡 慢")
+    commands = [check.command for check in checks]
     assert len(commands) == len(set(commands)) <= 6
 
 

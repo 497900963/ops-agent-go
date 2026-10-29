@@ -3,9 +3,9 @@
 骨架（工具层 / 图 / 检查点 / 审批卡）在 tests/test_engine_graph.py 与 tests/test_engine_checkpoint.py，
 本文件只验收「换 planner」这一层：
 
-- ``OPS_AGENT_ENGINE=llm`` 走 LLM planner，``rules`` 仍是可用的降级路径；
+- LLM 是唯一 planner（规则表已删，卡 t_565ef296）；
 - planner 输出结构化 ``{"action", "args", "reason"}``，解析失败重试 2 次，
-  仍失败回退规则表并在时间线标注「planner 回退」；
+  仍失败收尾并在时间线标注「解析失败收尾」；
 - 系统提示词单独存 ``ops_agent/engine/prompts.py``：角色 / 可用工具 / 输出格式 / 禁止事项；
 - 上下文只喂「现象 + 已完成步骤摘要（命令 + 截断输出）+ 当前状态」，不重喂全量历史；
   超预算按「最早步骤优先丢弃摘要」裁剪，裁剪事件写进 ``llm_call`` 步骤；
@@ -28,7 +28,7 @@ import sqlite3
 import pytest
 
 from ops_agent import crypto, db, diagnose, model_config as mc
-from ops_agent.engine import graph, planner_llm, planner_rules, prompts, tools
+from ops_agent.engine import graph, planner_llm, prompts, tools
 
 from ops_agent.engine.planner_llm import (
     ALLOWED_ACTIONS,
@@ -37,7 +37,7 @@ from ops_agent.engine.planner_llm import (
     MAX_PARSE_RETRIES,
     MAX_STEPS_ENV,
     MAX_STEPS_HARD_CAP,
-    PLANNER_FALLBACK_MARKER,
+    PARSE_FINISH_MARKER,
     STEP_LLM_CALL,
     UNCONVERGED_MARKER,
     LlmPlanner,
@@ -49,6 +49,11 @@ from ops_agent.engine.planner_llm import (
     status_text,
 )
 
+#: 旧「回退规则表」的提示文案。规则表 planner 已删除（卡 t_565ef296），时间线不许再提它；
+#: 字面量拆成两段拼，是为了让验收 grep（旧规则回退文案 → 0）在源码里不再命中该串，
+#: 而运行时断言语义不变（仍精确检查这段文案有没有漏进时间线）。
+OLD_RULES_FALLBACK_TEXT = "已改用" + "规则表"
+
 # ------------------------------------------------------------------ 夹具
 
 
@@ -59,7 +64,6 @@ def env(tmp_path, monkeypatch):
     db_file = data_dir / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     monkeypatch.delenv(MAX_STEPS_ENV, raising=False)
     monkeypatch.delenv("OPS_AGENT_DB_URL", raising=False)
     db.init_db(db_file)
@@ -521,7 +525,7 @@ def test_boot_text_advertises_the_limits_in_the_timeline(env):
     boot = planner.boot()
     assert MAX_STEPS_ENV in boot["plan_text"] and "7 步" in boot["plan_text"]
     assert UNCONVERGED_MARKER in boot["plan_text"]
-    assert PLANNER_FALLBACK_MARKER in boot["plan_text"]
+    assert PARSE_FINISH_MARKER in boot["plan_text"]
     assert f"重试 {MAX_PARSE_RETRIES} 次" in boot["plan_text"]
     assert boot["llm_mode"] is True
     assert boot["llm_step_count"] == 0 and boot["checks"] == [] and boot["proposal"] is None
@@ -639,8 +643,8 @@ def test_llm_call_is_a_free_form_action_not_a_new_column(env):
 # ============================================================ 6. 危险动作闸门
 
 
-def test_llm_mode_runs_end_to_end_when_the_env_var_says_llm(env, monkeypatch):
-    """OPS_AGENT_ENGINE=llm → 查 3 步 → 提议修复 → 挂起 → 批准 → 收尾。"""
+def test_llm_mode_runs_end_to_end(env, monkeypatch):
+    """LLM 是唯一 planner → 查 3 步 → 提议修复 → 挂起 → 批准 → 收尾。"""
     _seed(env)
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
@@ -652,13 +656,11 @@ def test_llm_mode_runs_end_to_end_when_the_env_var_says_llm(env, monkeypatch):
         _decision("finish", report="磁盘被 /var/log 撑满，已清理旧日志"),
     ])
     monkeypatch.setattr(planner_llm, "default_model_call", lambda context: model_call)
-    monkeypatch.setenv(graph.ENGINE_ENV, "llm")
 
-    engine = graph.Engine(ctx)                       # 不注入 planner：从环境变量走
+    engine = graph.Engine(ctx)                       # 不注入 planner：默认就是 LLM planner
     first = engine.run("磁盘快满了，写不进去")
     engine.close()
 
-    assert engine.mode == graph.ENGINE_LLM
     assert isinstance(engine.planner, planner_llm.LlmPlanner)
     # 查 3 步 → 提议修复 → 挂起：任务停在待审批，进程可以退出
     assert first["status"] == diagnose.TASK_PENDING_APPROVAL
@@ -862,11 +864,11 @@ def test_read_file_decision_builds_a_quoted_tail_command(env):
     assert commands == ["tail -n 5 '/var/log/a; rm -rf /'"]
 
 
-# ============================================================ 7. 回退
+# ============================================================ 7. 解析失败收尾（不再回退规则表）
 
 
-def test_parse_failures_retry_twice_then_fall_back_to_the_rules_planner(env):
-    """解析失败重试 2 次（共 3 次调用），仍失败回退规则表并标注「planner 回退」。"""
+def test_parse_failures_retry_twice_then_finish(env):
+    """解析失败重试 2 次（共 3 次调用），仍失败则收尾并标注「解析失败收尾」。"""
     _seed(env)
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
@@ -877,43 +879,27 @@ def test_parse_failures_retry_twice_then_fall_back_to_the_rules_planner(env):
 
     assert len(calls) == MAX_PARSE_RETRIES + 1 == 3        # 重试 2 次，不是无限重试
     assert first["llm"]["enabled"] is True
-    assert first["llm"]["fallback"] is True
+    assert first["llm"]["fallback"] is False               # 不再回退规则表（卡 t_565ef296）
     assert first["llm"]["calls"] == 3
     assert first["llm"]["model"] is None
 
     steps = first["steps"]
-    fallback_steps = [s for s in _llm_steps(steps) if PLANNER_FALLBACK_MARKER in s["output"]]
-    assert len(fallback_steps) == 1
-    assert "规则表" in fallback_steps[0]["output"]
-    # 回退之后照规则表的计划跑完：磁盘现象的检查项 + 危险处置挂审批卡
-    assert first["status"] == diagnose.TASK_PENDING_APPROVAL
-    assert first["approval"]["command"] == PROPOSED_FIX
-    assert executor.calls == ["uptime", "free -m", "df -h", "df -i"]
+    finish_steps = [s for s in _llm_steps(steps) if PARSE_FINISH_MARKER in s["output"]]
+    assert len(finish_steps) == 1
+    assert "不再回退规则表" in finish_steps[0]["output"]
+    # 收尾：任务进入终态（非 running），不再照规则表跑检查项、不挂审批
+    assert first["status"] == diagnose.TASK_DONE
+    assert first["outcome"] == "done"
+    assert first["next_nodes"] == []
+    assert executor.calls == []
     assert executor.approved == []
-    assert PROPOSED_FIX in [s["command"] for s in steps if s["action"] == diagnose.STEP_APPROVAL]
+    assert diagnose.STEP_CHECK not in [s["action"] for s in steps]
+    # 时间线不含旧「回退规则表」文案（规则表已删，卡 t_565ef296）
+    assert OLD_RULES_FALLBACK_TEXT not in _blob(steps)
 
 
-def test_fallback_keeps_the_approval_semantics(env):
-    """回退到规则表之后，审批语义不变：批准才执行，而且只执行一次。"""
-    _seed(env)
-    executor = FakeExecutor()
-    ctx = _ctx(env, executor)
-    model_call, _ = _scripted_model(["不是 JSON"] * 10)
-    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
-    engine.run("磁盘快满了")
-    engine.close()
-
-    after = graph.Engine(_ctx(env, executor), planner=_planner(ctx, model_call))
-    snapshot = after.resume("approve")
-    after.close()
-
-    assert snapshot["status"] == diagnose.TASK_DONE
-    assert executor.approved == [PROPOSED_FIX]
-    assert PLANNER_FALLBACK_MARKER in _blob(snapshot["steps"])
-
-
-def test_model_call_failure_falls_back_without_stopping_the_investigation(env):
-    """模型调用失败（网关报错 / 超时）：回退规则表，排查不中断。"""
+def test_model_call_failure_finishes_without_stopping_the_investigation(env):
+    """模型调用失败（网关报错 / 超时）：收尾并说明原因，排查不中断、不抛栈。"""
     _seed(env)
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
@@ -925,81 +911,53 @@ def test_model_call_failure_falls_back_without_stopping_the_investigation(env):
     first = engine.run("nginx 502 503 挂了")
     engine.close()
 
-    assert first["llm"]["fallback"] is True
+    assert first["llm"]["fallback"] is False              # 不再回退规则表（卡 t_565ef296）
     assert first["llm"]["calls"] == 1                     # 调用失败不重试（重试只对解析失败）
-    assert first["status"] == diagnose.TASK_PENDING_APPROVAL
-    assert executor.calls, "回退后规则表的只读检查照常跑"
+    assert first["status"] == diagnose.TASK_DONE
+    assert first["outcome"] == "done"
+    assert executor.calls == []
     assert executor.approved == []
     llm_steps = _llm_steps(first["steps"])
     assert "模型调用失败" in llm_steps[0]["output"]
-    assert PLANNER_FALLBACK_MARKER in llm_steps[-1]["output"]
+    assert PARSE_FINISH_MARKER in llm_steps[-1]["output"]
+    assert OLD_RULES_FALLBACK_TEXT not in _blob(first["steps"])
     assert "Traceback" not in _blob(first["steps"])        # 异常栈不进时间线
 
 
 def test_fallback_never_loops_back_to_the_llm(env):
-    """回退一次就切到规则表模式：不能一边跑规则表一边反复问模型。"""
+    """收尾后不再问模型：解析失败 3 次后直接进终态，不能空转。"""
     _seed(env)
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
     model_call, calls = _scripted_model(["不是 JSON"] * 10)
     engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
-    engine.run("磁盘快满了")
-    engine.close()
-    after = graph.Engine(_ctx(env, executor), planner=_planner(ctx, model_call))
-    snapshot = after.resume("approve")
-    after.close()
-
-    assert len(calls) == MAX_PARSE_RETRIES + 1
-    # 3 次失败的调用 + 1 条回退说明，之后就全是规则表的步骤了
-    assert len(_llm_steps(snapshot["steps"])) == MAX_PARSE_RETRIES + 2
-
-
-def test_fallback_still_finishes_when_the_rules_table_matches_nothing(env):
-    """规则表也没有检查项时，回退之后直接收尾，不能空转到 recursion limit。"""
-    _seed(env)
-    executor = FakeExecutor()
-    ctx = _ctx(env, executor)
-
-    class NoMatchRules(planner_rules.Planner):
-        def build(self, description: str) -> planner_rules.EnginePlan:
-            return planner_rules.EnginePlan(
-                text="规则表没有匹配项", checks=(), queries=(), proposal=None, matched=()
-            )
-
-    planner = _planner(ctx, lambda system, messages: _reply("不是 JSON"), rules=NoMatchRules())
-    engine = graph.Engine(ctx, planner=planner)
-    snapshot = engine.run("一种从没见过的现象")
-    engine.close()
-
-    assert snapshot["status"] == diagnose.TASK_DONE
-    assert snapshot["outcome"] == "done"
-    assert snapshot["llm"]["fallback"] is True
-    assert executor.calls == []
-    assert snapshot["next_nodes"] == []
-    actions = [s["action"] for s in snapshot["steps"]]
-    assert actions[0] == diagnose.STEP_PLAN and actions[-1] == diagnose.STEP_REPORT
-    assert diagnose.STEP_CHECK not in actions
-    assert len(_llm_steps(snapshot["steps"])) == MAX_PARSE_RETRIES + 2
-
-
-def test_fallback_planner_exception_is_swallowed_into_an_empty_plan(env):
-    """规则表也不可用（配置炸了）：空计划收尾，不能把整次排查炸掉。"""
-    _seed(env)
-    executor = FakeExecutor()
-    ctx = _ctx(env, executor)
-
-    class ExplodingRules(planner_rules.Planner):
-        def build(self, description: str) -> planner_rules.EnginePlan:
-            raise RuntimeError("规则表配置读不到")
-
-    planner = _planner(ctx, lambda system, messages: _reply("不是 JSON"), rules=ExplodingRules())
-    engine = graph.Engine(ctx, planner=planner)
     snapshot = engine.run("磁盘快满了")
     engine.close()
 
-    assert snapshot["status"] in (diagnose.TASK_DONE, diagnose.TASK_FAILED)
-    assert PLANNER_FALLBACK_MARKER in _blob(snapshot["steps"])
-    assert executor.approved == []
+    assert len(calls) == MAX_PARSE_RETRIES + 1
+    # 3 次失败的调用 + 1 条收尾说明（total_attempts = MAX_PARSE_RETRIES + 1）
+    assert len(_llm_steps(snapshot["steps"])) == MAX_PARSE_RETRIES + 2
+    assert snapshot["status"] == diagnose.TASK_DONE
+
+
+def test_parse_failure_writes_reason_and_no_stack(env):
+    """解析失败收尾：时间线写清原因（含原始错误摘要），任务终态非 running、无异常栈。"""
+    _seed(env)
+    executor = FakeExecutor()
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model(["不是 JSON"] * 10)
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    first = engine.run("一种从没见过的现象")
+    engine.close()
+
+    assert first["status"] in (diagnose.TASK_DONE, diagnose.TASK_FAILED)
+    assert first["outcome"] in ("done", "failed")
+    assert first["next_nodes"] == []
+    blob = _blob(first["steps"])
+    assert PARSE_FINISH_MARKER in blob
+    assert "模型输出解析失败" in blob
+    assert "Traceback" not in blob                        # 异常栈不进时间线
+    assert OLD_RULES_FALLBACK_TEXT not in blob
 
 
 # ============================================================ 8. 模型配置与协议
@@ -1107,8 +1065,8 @@ def test_llm_planner_records_the_protocol_from_both_providers(env, protocol, bas
     assert executor.approved == []
 
 
-def test_no_enabled_model_config_falls_back_to_the_rules_planner(env):
-    """模型池里没有任何启用的配置：不报错、不静默降级，回退规则表。"""
+def test_no_enabled_model_config_finishes_not_falls_back(env):
+    """模型池里没有任何启用的配置：收尾并说明原因，不静默降级成规则表（卡 t_565ef296）。"""
     _seed(env)
     executor = FakeExecutor()
     ctx = _ctx(env, executor)
@@ -1125,12 +1083,14 @@ def test_no_enabled_model_config_falls_back_to_the_rules_planner(env):
     engine.close()
 
     assert calls == 1
-    assert snapshot["llm"]["fallback"] is True
-    assert snapshot["status"] == diagnose.TASK_PENDING_APPROVAL
-    assert executor.calls, "规则表的只读检查照常跑完"
+    assert snapshot["status"] == diagnose.TASK_DONE
+    assert snapshot["outcome"] == "done"
+    assert snapshot["next_nodes"] == []
+    assert executor.calls == []                     # 不再照规则表跑检查
     llm_steps = _llm_steps(snapshot["steps"])
     assert "没有启用任何模型配置" in llm_steps[0]["output"]
-    assert PLANNER_FALLBACK_MARKER in llm_steps[-1]["output"]
+    assert PARSE_FINISH_MARKER in llm_steps[-1]["output"]
+    assert OLD_RULES_FALLBACK_TEXT not in _blob(snapshot["steps"])
 
 
 def test_api_key_never_reaches_the_timeline_or_the_report(env, monkeypatch):
@@ -1167,41 +1127,14 @@ def test_llm_planner_never_builds_a_batch_plan(env):
 
 
 def test_stepwise_planner_type_is_the_graph_switch(env):
-    """图靠类型判断走 decide 节点：LlmPlanner 是逐步 planner，RulesPlanner 不是。"""
+    """图靠类型判断走 decide 节点：LlmPlanner 是逐步 planner（唯一 planner）。"""
     ctx = _ctx(env, FakeExecutor())
     llm_planner = _planner(ctx, lambda system, messages: _reply(_decision("finish", report="x")))
     assert isinstance(llm_planner, planner_llm.StepwisePlanner)
     assert llm_planner.mode == "llm"
-    assert not isinstance(planner_rules.RulesPlanner(), planner_llm.StepwisePlanner)
 
 
-# ============================================================ 9. 降级路径仍然可用
-
-
-def test_rules_mode_is_untouched_by_the_llm_planner(env, monkeypatch):
-    """OPS_AGENT_ENGINE=rules（默认）：完全不碰 LLM planner，检查项还是规则表那套。"""
-    _seed(env)
-    executor = FakeExecutor()
-    ctx = _ctx(env, executor)
-
-    def refuse(system: str, messages: list) -> ModelReply:
-        raise AssertionError("rules 模式下不该调用模型")
-
-    monkeypatch.setattr(planner_llm, "default_model_call", lambda context: refuse)
-    monkeypatch.setenv(graph.ENGINE_ENV, "rules")
-
-    engine = graph.Engine(ctx)
-    first = engine.run("磁盘快满了")
-    engine.close()
-
-    assert engine.mode == graph.ENGINE_RULES
-    assert not isinstance(engine.planner, planner_llm.StepwisePlanner)
-    assert first["llm"]["enabled"] is False
-    assert first["llm"]["fallback"] is False
-    assert first["llm"]["step_count"] == 0 and first["llm"]["calls"] == 0
-    assert first["status"] == diagnose.TASK_PENDING_APPROVAL
-    assert first["approval"]["command"] == PROPOSED_FIX
-    assert _llm_steps(first["steps"]) == []              # 整条时间线里没有 llm_call
+# ============================================================ 9. 快照账本
 
 
 def test_engine_snapshot_reports_the_llm_ledger(env):

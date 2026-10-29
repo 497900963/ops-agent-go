@@ -1,4 +1,4 @@
-"""planner 公共类型（看板卡 t_565ef296 从 ``planner_rules`` 迁出）。
+"""planner 公共类型（看板卡 t_565ef296 类型搬家）。
 
 规则表 planner 已删除（LLM 是唯一 planner），但图 / LLM planner / 测试仍引用这些
 类型，所以把它们独立成 ``plan_types``——planner 不再有「规则表」实现，类型与实现解耦。

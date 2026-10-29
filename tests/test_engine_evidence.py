@@ -313,7 +313,6 @@ def app_env(tmp_path, monkeypatch):
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
     monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.delenv("OPS_AGENT_SECRET", raising=False)
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     monkeypatch.delenv("OPS_AGENT_RECORD", raising=False)
     monkeypatch.delenv("OPS_AGENT_REPLAY", raising=False)
 

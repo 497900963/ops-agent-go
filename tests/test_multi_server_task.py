@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose
 from ops_agent.app import create_app
-from ops_agent.engine import graph, planner_rules, tools
+from ops_agent.engine import graph, plan_types, tools
 from ops_agent.engine.report import attach_evidence
 from ops_agent.ssh import PreflightResult
 
@@ -55,7 +55,6 @@ def env(tmp_path, monkeypatch):
     db_file = tmp_path / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
     monkeypatch.setenv("OPS_AGENT_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     db.init_db(db_file)
     _seed(str(db_file))
     # 建任务前置拦截（卡 t_929bcaf6）要求有启用模型：跨服务器任务用例要建任务，先种一条。
@@ -716,17 +715,17 @@ def test_graph_runs_a_multi_server_plan_and_approves_on_the_named_server(env):
     """planner 可以逐条动作点名机器：图按点名执行，审批卡落在点名的那台，处置也发到那台。"""
     recorder = Recorder()
 
-    class MultiServerPlanner(planner_rules.Planner):
-        def build(self, description: str) -> planner_rules.EnginePlan:
-            return planner_rules.EnginePlan(
+    class MultiServerPlanner(plan_types.Planner):
+        def build(self, description: str) -> plan_types.EnginePlan:
+            return plan_types.EnginePlan(
                 text="先看机器清单，再逐台检查，最后在最满的那台处置",
                 checks=(
-                    planner_rules.Action(kind="list_servers"),
-                    planner_rules.Action(kind="run_readonly", command="df -h", server_id=1),
-                    planner_rules.Action(kind="read_file", path="/var/log/app.log", lines=3, server_id=2),
+                    plan_types.Action(kind="list_servers"),
+                    plan_types.Action(kind="run_readonly", command="df -h", server_id=1),
+                    plan_types.Action(kind="read_file", path="/var/log/app.log", lines=3, server_id=2),
                 ),
                 queries=(),
-                proposal=planner_rules.Action(
+                proposal=plan_types.Action(
                     kind="propose_fix", command=PROPOSED_FIX, risk="删除文件", server_id=3
                 ),
                 matched=("disk",),
@@ -758,13 +757,13 @@ def test_graph_multi_server_plan_stops_for_approval(env):
     """没有点名处置机器的动作时，审批卡退回任务的起始机器（不猜）。"""
     recorder = Recorder()
 
-    class SingleServerPlanner(planner_rules.Planner):
-        def build(self, description: str) -> planner_rules.EnginePlan:
-            return planner_rules.EnginePlan(
+    class SingleServerPlanner(plan_types.Planner):
+        def build(self, description: str) -> plan_types.EnginePlan:
+            return plan_types.EnginePlan(
                 text="检查起始机器",
-                checks=(planner_rules.Action(kind="run_readonly", command="df -h"),),
+                checks=(plan_types.Action(kind="run_readonly", command="df -h"),),
                 queries=(),
-                proposal=planner_rules.Action(kind="propose_fix", command=PROPOSED_FIX),
+                proposal=plan_types.Action(kind="propose_fix", command=PROPOSED_FIX),
                 matched=("disk",),
             )
 

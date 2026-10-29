@@ -9,7 +9,8 @@
 - 输出截断（头 50 行 + 尾 200 行 + 总行数），``task_steps.output`` 存完整输出；
 - ``task_steps.seq`` 连续、可回放；
 - 工具集严格 5 个、签名都带 ``server_id``；跨租户 / 不存在的 ``server_id`` 一律按不存在处理；
-- 降级开关 ``OPS_AGENT_ENGINE=rules|llm``（llm 的实现与验收在 tests/test_engine_llm.py，卡 t_d07dedc8）。
+- LLM 是唯一 planner（卡 t_565ef296）：``Engine()`` 不注入 planner 时默认建 ``LlmPlanner``；
+  这批图测试注入一个确定性 ``BatchPlanner``（复刻已删除的规则表批量计划）来测链路本身。
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import sqlite3
 import pytest
 
 from ops_agent import db, diagnose
-from ops_agent.engine import graph, planner_llm, planner_rules, tools
+from ops_agent.engine import graph, plan_types, planner_llm, tools
 
 # ------------------------------------------------------------------ 夹具
 
@@ -29,7 +30,6 @@ def env(tmp_path, monkeypatch):
     """一个独立的库 + 干净的引擎环境变量。"""
     db_file = tmp_path / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     db.init_db(db_file)
     return db_file
 
@@ -163,6 +163,111 @@ def _audit(db_file, tenant_id=1):
 
 #: 规则表里「磁盘」现象对应的处置命令（危险，必须走审批）
 PROPOSED_FIX = "find /var/log -type f -name '*.gz' -mtime +7 -delete"
+
+
+#: 旧 ``propose_fix`` 的服务重启动态分支（``systemctl restart <unit>``）：现象里认出的服务名
+_KNOWN_UNITS = (
+    "nginx",
+    "mysql",
+    "mariadb",
+    "redis-server",
+    "redis",
+    "postgresql",
+    "docker",
+    "php-fpm",
+    "gunicorn",
+    "uvicorn",
+    "sshd",
+)
+_SERVICE_WORDS = (
+    "服务",
+    "重启",
+    "挂了",
+    "没起来",
+    "502",
+    "503",
+    "down",
+    "起不来",
+)
+
+
+class BatchPlanner(plan_types.Planner):
+    """测试桩：复刻已删除的规则表 planner（批量计划）。
+
+    图 / 检查点测试要测「计划 → 检查 → 知识库 → 审批 → 处置」这条链路本身，
+    所以注入一个**确定性** planner 产出固定计划，而不是去依赖 LLM 模型输出。
+    检查项 / 处置建议走 :func:`ops_agent.diagnose._legacy_plan`（check_templates
+    单一来源）；``systemctl restart <unit>`` 动态分支在这里保留（旧 ``propose_fix``
+    同款），让「nginx 挂了」这类现象也能挂审批卡。
+    """
+
+    def build(self, description: str) -> plan_types.EnginePlan:
+        checks_tpl, proposal_tpl, plan_text = diagnose._legacy_plan(description)
+
+        checks = tuple(
+            plan_types.Action(kind="run_readonly", command=check.command, label=check.title)
+            for check in checks_tpl
+        )
+        proposal = _legacy_proposal(description, proposal_tpl)
+        queries = tuple(
+            plan_types.Action(kind="kb_search", query=query, label=f"知识库检索：{query}")
+            for query in _batch_queries(description, proposal)
+        )
+        proposal_action = None
+        if proposal is not None:
+            proposal_action = plan_types.Action(
+                kind="propose_fix",
+                command=proposal.command,
+                risk=proposal.risk or "",
+                label=getattr(proposal, "fix_title", None) or proposal.title,
+            )
+        return plan_types.EnginePlan(
+            text=plan_text,
+            checks=checks,
+            queries=queries,
+            proposal=proposal_action,
+            matched=(),
+        )
+
+
+def _legacy_proposal(description, proposal_tpl):
+    """处置建议：模板命中优先；否则补旧 ``propose_fix`` 的 systemctl 动态分支。"""
+    if proposal_tpl is not None:
+        return proposal_tpl
+    text = (description or "").strip().lower()
+    if not any(word in text for word in _SERVICE_WORDS):
+        return None
+    unit = next((name for name in _KNOWN_UNITS if name in text), None)
+    if unit is None:
+        return None
+    return diagnose.FixProposal(
+        title=f"重启服务 {unit}",
+        command=f"systemctl restart {unit}",
+        risk="重启服务会中断正在处理的请求",
+    )
+
+
+def _batch_queries(description, proposal):
+    """知识库查询：现象 + 处置标题（旧 ``_knowledge_queries`` 同口径，最多 3 条）。"""
+    from ops_agent.engine.plan_types import KB_QUERY_MAX_LEN, MAX_KB_QUERIES
+
+    queries: list[str] = []
+    seen: set[str] = set()
+
+    phenomenon = (description or "").strip()
+    if phenomenon:
+        queries.append(" ".join(phenomenon.split())[:KB_QUERY_MAX_LEN])
+        seen.add(phenomenon)
+
+    if proposal is not None:
+        title = getattr(proposal, "fix_title", None) or proposal.title
+        candidate = f"{phenomenon} {title}".strip()
+        candidate = " ".join(candidate.split())[:KB_QUERY_MAX_LEN]
+        if candidate not in seen:
+            queries.append(candidate)
+            seen.add(candidate)
+
+    return tuple(queries[:MAX_KB_QUERIES])
 
 
 # ============================================================ 工具层（6 个：卡 t_3e93b993 加 list_servers）
@@ -388,7 +493,7 @@ def test_full_chain_plan_checks_kb_approval_fix_report(env):
     _seed(env)
     ctx = _ctx(env, executor, kb=_kb)
 
-    engine = graph.Engine(ctx)
+    engine = graph.Engine(ctx, planner=BatchPlanner())
     first = engine.run("磁盘快满了，写不进去")
     engine.close()
 
@@ -415,12 +520,12 @@ def test_full_chain_plan_checks_kb_approval_fix_report(env):
 def test_approve_executes_the_proposed_fix_once(env):
     executor = FakeExecutor()
     _seed(env)
-    first = graph.Engine(_ctx(env, executor, kb=_kb))
+    first = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     first.run("磁盘快满了")
     first.close()
     calls_before_resume = len(executor.calls)
 
-    after = graph.Engine(_ctx(env, executor, kb=_kb))        # 模拟重启后的新实例
+    after = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())        # 模拟重启后的新实例
     snapshot = after.resume("approve", note="周末变更窗口")
     after.close()
 
@@ -468,11 +573,11 @@ def test_approve_executes_the_proposed_fix_once(env):
 def test_reject_terminates_the_step_without_executing(env):
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     engine.run("nginx 502 503 挂了")
     engine.close()
 
-    after = graph.Engine(_ctx(env, executor, kb=_kb))
+    after = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     snapshot = after.resume("reject", note="先观察，不要动服务")
     after.close()
 
@@ -494,11 +599,11 @@ def test_reject_terminates_the_step_without_executing(env):
 def test_fix_failing_marks_the_task_failed(env):
     executor = FakeExecutor(approved_exit_code=1)
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     engine.run("磁盘快满了")
     engine.close()
 
-    after = graph.Engine(_ctx(env, executor, kb=_kb))
+    after = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     snapshot = after.resume("approve")
     after.close()
 
@@ -521,7 +626,7 @@ def test_a_crashing_step_routes_to_the_report_not_an_infinite_loop(env, monkeypa
     monkeypatch.setattr(tools.Toolkit, "run_readonly", boom)
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     snapshot = engine.run("磁盘快满了")
     engine.close()
 
@@ -551,11 +656,11 @@ def test_unknown_approval_payload_is_treated_as_reject(env):
 
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     engine.run("磁盘快满了")
     engine.close()
 
-    after = graph.Engine(_ctx(env, executor, kb=_kb))
+    after = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     after.app.invoke(Command(resume="maybe"), after.config())
     after.close()
 
@@ -570,11 +675,11 @@ def test_unknown_approval_payload_is_treated_as_reject(env):
 def test_resume_only_accepts_approve_or_reject(env):
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     engine.run("磁盘快满了")
     engine.close()
 
-    after = graph.Engine(_ctx(env, executor, kb=_kb))
+    after = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     for bad in ("lgtm", "yes", "", "APPROVE"):
         with pytest.raises(ValueError):
             after.resume(bad)
@@ -595,14 +700,14 @@ def test_resume_rejects_wrong_state_and_other_tenants(env):
     _seed(env)
 
     # 任务还不在待审批态（没有挂审批卡）→ 不处理
-    not_pending = graph.Engine(_ctx(env, executor, kb=_kb)).resume("approve")
+    not_pending = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner()).resume("approve")
     assert not_pending["handled"] is False
     assert not_pending["status"] == diagnose.TASK_RUNNING
     assert _load(env) == []                     # 没留任何假记录
 
     # 别的租户的 task_id → 一样不处理（不泄露存在性）
     _seed(env, task_id=2, tenant_id=1)
-    cross = graph.Engine(_ctx(env, executor, kb=_kb, task_id=2, tenant_id=99)).resume("approve")
+    cross = graph.Engine(_ctx(env, executor, kb=_kb, task_id=2, tenant_id=99), planner=BatchPlanner()).resume("approve")
     assert cross["handled"] is False
     assert cross["status"] is None
     assert _load(env, task_id=2) == []
@@ -612,7 +717,7 @@ def test_a_second_run_of_the_same_task_is_refused(env):
     """thread_id = tasks.id：重复发起会在同一个线程里重跑 plan，直接拒绝。"""
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     assert engine.run("磁盘快满了")["status"] == diagnose.TASK_PENDING_APPROVAL
     with pytest.raises(ValueError):
         engine.run("磁盘快满了")
@@ -623,7 +728,7 @@ def test_no_proposal_runs_straight_to_the_report(env):
     """现象没匹配到危险处置时，只做只读检查 + 报告，不挂审批卡。"""
     executor = FakeExecutor()
     _seed(env)
-    engine = graph.Engine(_ctx(env, executor, kb=_kb))
+    engine = graph.Engine(_ctx(env, executor, kb=_kb), planner=BatchPlanner())
     snapshot = engine.run("机器跑得好好的，帮我确认一下状态")
     engine.close()
 
@@ -636,55 +741,40 @@ def test_no_proposal_runs_straight_to_the_report(env):
     assert executor.approved == []
 
 
-# ============================================================ 降级开关
+# ============================================================ LLM 唯一 planner
 
 
-def test_engine_mode_defaults_to_rules_and_rejects_unknown_values(env, monkeypatch):
-    assert graph.engine_mode() == graph.ENGINE_RULES
-    monkeypatch.setenv(graph.ENGINE_ENV, "rules")
-    assert graph.engine_mode() == graph.ENGINE_RULES
-    monkeypatch.setenv(graph.ENGINE_ENV, " gpt ")
-    with pytest.raises(ValueError):
-        graph.engine_mode()
-
-
-def test_llm_mode_is_live_and_builds_the_llm_planner(env, monkeypatch):
-    """t_d07dedc8 之后 llm 不再是占位：能建、能跑，planner 是 LlmPlanner。"""
+def test_engine_defaults_to_the_llm_planner(env):
+    """LLM 是唯一 planner（卡 t_565ef296）：不注入 planner 就默认建 LlmPlanner。"""
     executor = FakeExecutor()
     _seed(env)
-    monkeypatch.setenv(graph.ENGINE_ENV, "llm")
 
     engine = graph.Engine(_ctx(env, executor, kb=_kb))
 
-    assert engine.mode == graph.ENGINE_LLM
     assert isinstance(engine.planner, planner_llm.LlmPlanner)
     assert isinstance(engine.planner, planner_llm.StepwisePlanner)
     assert engine.planner.max_steps == planner_llm.DEFAULT_MAX_STEPS
 
 
-def test_rules_planner_uses_the_existing_rules_table(env):
-    """planner 复用 diagnose.build_plan：规则表只有一处口径。"""
-    plan = planner_rules.RulesPlanner().build("磁盘快满了")
+def test_legacy_plan_still_covers_the_disk_phenomenon(env):
+    """legacy 路径（start_investigation）用 check_templates 派生检查项与处置建议。
 
-    expected = diagnose.build_plan("磁盘快满了")
-    assert [action.command for action in plan.checks] == [check.command for check in expected.checks]
-    assert plan.proposal is not None
-    assert plan.proposal.command == expected.proposal.command
-    assert plan.proposal.kind == "propose_fix"
-    assert plan.proposal.risk == expected.proposal.risk
-    assert plan.text == expected.as_text()
-    assert [action.kind for action in plan.checks] == ["run_readonly"] * len(plan.checks)
-    assert plan.queries and plan.queries[0].kind == "kb_search"
-    assert len(plan.queries) <= 3
+    规则表 planner 已删（卡 t_565ef296），``build_plan`` 也随之删除；
+    ``_legacy_plan`` 是 API 兼容的单一来源：磁盘现象 → 基础检查 + inode 检查 + 危险处置。
+    """
+    checks, proposal, plan_text = diagnose._legacy_plan("磁盘快满了")
+
+    commands = [check.command for check in checks]
+    assert commands[:3] == ["uptime", "free -m", "df -h"]  # 基础检查始终先跑
+    assert "df -i" in commands
+    assert proposal is not None
+    assert diagnose.classify_command(proposal.command)[0] is True  # 处置必然需要审批
+    assert "需要客户审批" in plan_text
 
 
-def test_planner_for_wires_the_llm_mode(env):
-    """rules 走规则表；llm 走 LlmPlanner（需要工具上下文，缺失时报错而不是猜一个）。"""
-    ctx = _ctx(env, FakeExecutor(), kb=_kb)
-
-    assert isinstance(planner_rules.planner_for("rules"), planner_rules.RulesPlanner)
-    llm_planner = planner_rules.planner_for("llm", ctx)
-    assert isinstance(llm_planner, planner_llm.LlmPlanner)
-    assert llm_planner.ctx is ctx
-    with pytest.raises(ValueError, match="EngineContext"):
-        planner_rules.planner_for("llm")
+def test_step_title_keeps_the_service_restart_dynamic_branch(env):
+    """``systemctl restart <unit>`` 动态分支保留：标题是「危险操作审批 · 重启服务 nginx」。"""
+    assert diagnose.step_title(diagnose.STEP_APPROVAL, "systemctl restart nginx") == (
+        "危险操作审批 · 重启服务 nginx"
+    )
+    assert diagnose.step_title(diagnose.STEP_CHECK, "df -h") == "只读检查 · 磁盘使用"

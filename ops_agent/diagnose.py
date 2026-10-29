@@ -1044,6 +1044,54 @@ def _audit(con: sqlite3.Connection, *, tenant_id: int, user_id: int | None, serv
 # ------------------------------------------------------------------ 主流程
 
 
+#: 服务重启动态分支的候选服务名（与旧 ``propose_fix`` 的 KNOWN_UNITS 同口径；
+#: 规则表已删，只作为 ``_legacy_plan`` 里识别「现象指向某服务」的局部清单保留）
+_SERVICE_UNITS: tuple[str, ...] = (
+    "nginx",
+    "mysql",
+    "mariadb",
+    "redis-server",
+    "redis",
+    "postgresql",
+    "docker",
+    "php-fpm",
+    "gunicorn",
+    "uvicorn",
+    "sshd",
+)
+#: 触发服务重启动态分支的现象词（与旧 SERVICE_KEYWORDS 同口径）
+_SERVICE_WORDS: tuple[str, ...] = (
+    "服务",
+    "重启",
+    "挂了",
+    "没起来",
+    "502",
+    "503",
+    "down",
+    "起不来",
+)
+
+
+def _service_restart_proposal(lowered_text: str) -> FixProposal | None:
+    """服务重启动态分支：现象里认出的服务名 → ``systemctl restart <unit>``。
+
+    与 :func:`_fix_by_command` 的 ``systemctl restart <unit>`` 分支互为逆运算：
+    前者从**现象**推处置命令，后者从**命令**反查标题。规则表已删（卡 t_565ef296），
+    这条动态分支仍保留，让 legacy ``start_investigation`` 路径（API 建任务）对
+    「nginx 挂了 / mysql 起不来」这类现象照旧挂审批卡。
+    """
+    if not any(word in lowered_text for word in _SERVICE_WORDS):
+        return None
+    unit = next((name for name in _SERVICE_UNITS if name in lowered_text), None)
+    if unit is None:
+        return None
+    return FixProposal(
+        title=f"重启服务 {unit}",
+        command=f"systemctl restart {unit}",
+        risk="重启服务会中断正在处理的请求",
+    )
+
+
 def _legacy_plan(description: str) -> tuple[list[Any], Any | None, str]:
     """从 ``check_templates`` 派生 legacy 路径（``start_investigation``）的检查项与处置建议。
 
@@ -1076,20 +1124,24 @@ def _legacy_plan(description: str) -> tuple[list[Any], Any | None, str]:
             if len(checks) >= 6:
                 break
 
-    # 处置建议：FIX_TEMPLATES 关键词匹配（服务重启动态分支随 propose_fix 一并移除，
-    # 规则表只留模板里的两条；step_title 的 systemctl 动态分支仍在 _fix_by_command 里）
+    # 处置建议：FIX_TEMPLATES 关键词匹配；未命中再走服务重启动态分支
+    # （与 _fix_by_command 保留的 ``systemctl restart <unit>`` 同款，卡 t_565ef296：
+    # 动态分支随规则表一并收进 check_templates 的单一来源，step_title 仍能反查标题）
     proposal: Any | None = None
     for template in ct.FIX_TEMPLATES:
         if any(word in lowered for word in template.keywords):
             proposal = template
             break
+    if proposal is None:
+        proposal = _service_restart_proposal(lowered)
 
     # 计划文本（与旧 Plan.as_text 同口径，规则表已删只留「规则驱动」字样）
     lines = ["排查计划（规则驱动，MVP）："]
     for index, check in enumerate(checks, start=1):
         lines.append(f"{index}. {check.title} — {check.command}")
     if proposal is not None:
-        lines.append(f"预计处置：{proposal.fix_title or proposal.title} — {proposal.command}")
+        title = getattr(proposal, "fix_title", None) or proposal.title
+        lines.append(f"预计处置：{title} — {proposal.command}")
         lines.append("该处置不在只读白名单内，执行前需要客户审批。")
     else:
         lines.append("无需危险处置，本次只做只读检查。")
@@ -1201,7 +1253,7 @@ def start_investigation(
                     action=STEP_APPROVAL,
                     command=proposal.command,
                     output=(
-                        f"处置建议：{proposal.fix_title or proposal.title}\n"
+                        f"处置建议：{getattr(proposal, 'fix_title', None) or proposal.title}\n"
                         f"风险：{proposal.risk}\n"
                         f"影响台数：{len(selected_servers)}（{names}）\n"
                         "状态：等待客户审批（未批准不执行，批准后在所选每台上各执行一次）"
@@ -1276,7 +1328,7 @@ def start_investigation(
                 action=STEP_APPROVAL,
                 command=proposal.command,
                 output=(
-                    f"处置建议：{proposal.fix_title or proposal.title}\n"
+                    f"处置建议：{getattr(proposal, 'fix_title', None) or proposal.title}\n"
                     f"风险：{proposal.risk}\n"
                     "状态：等待客户审批（未批准不执行）"
                 ),

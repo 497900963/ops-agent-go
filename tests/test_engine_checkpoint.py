@@ -16,9 +16,9 @@ import sqlite3
 
 import pytest
 
-from ops_agent import db
+from ops_agent import db, diagnose
 from ops_agent.engine import checkpoint as cp
-from ops_agent.engine import graph, tools
+from ops_agent.engine import graph, plan_types, tools
 
 TABLE = cp.TABLE
 
@@ -36,7 +36,6 @@ def _business_tables(con) -> set[str]:
 def env(tmp_path, monkeypatch):
     db_file = tmp_path / "ops-agent.db"
     monkeypatch.setenv("OPS_AGENT_DB", str(db_file))
-    monkeypatch.delenv("OPS_AGENT_ENGINE", raising=False)
     db.init_db(db_file)
     return db_file
 
@@ -98,6 +97,85 @@ def _ctx(db_file, executor, *, task_id=1, gate=None):
         executor_provider=lambda server: executor,
         kb_search_fn=_kb,
         gate=gate,
+    )
+
+
+class _BatchPlanner(plan_types.Planner):
+    """确定性批量 planner（复刻已删规则表，卡 t_565ef296）。
+
+    检查 / 处置建议来自 :func:`ops_agent.diagnose._legacy_plan`（check_templates
+    单一来源），让「计划 → 检查 → 审批 → 处置 → 报告」这条链路在检查点测试里可复现。
+    """
+
+    def build(self, description: str) -> plan_types.EnginePlan:
+        checks_tpl, proposal_tpl, plan_text = diagnose._legacy_plan(description)
+        checks = tuple(
+            plan_types.Action(kind="run_readonly", command=check.command, label=check.title)
+            for check in checks_tpl
+        )
+        proposal_tpl = _legacy_proposal(description, proposal_tpl)
+        proposal = None
+        if proposal_tpl is not None:
+            proposal = plan_types.Action(
+                kind="propose_fix",
+                command=proposal_tpl.command,
+                risk=proposal_tpl.risk or "",
+                label=getattr(proposal_tpl, "fix_title", None) or proposal_tpl.title,
+            )
+        return plan_types.EnginePlan(
+            text=plan_text,
+            checks=checks,
+            queries=(),
+            proposal=proposal,
+            matched=(),
+        )
+
+
+def _engine(ctx):
+    """检查点测试的引擎实例：注入确定性批量 planner（LLM 唯一 planner 后不再有 rules 默认）。"""
+    return graph.Engine(ctx, planner=_BatchPlanner())
+
+
+#: 旧 ``propose_fix`` 的服务重启动态分支（``systemctl restart <unit>``）：现象里认出的服务名
+_KNOWN_UNITS = (
+    "nginx",
+    "mysql",
+    "mariadb",
+    "redis-server",
+    "redis",
+    "postgresql",
+    "docker",
+    "php-fpm",
+    "gunicorn",
+    "uvicorn",
+    "sshd",
+)
+_SERVICE_WORDS = (
+    "服务",
+    "重启",
+    "挂了",
+    "没起来",
+    "502",
+    "503",
+    "down",
+    "起不来",
+)
+
+
+def _legacy_proposal(description, proposal_tpl):
+    """处置建议：模板命中优先；否则补旧 ``propose_fix`` 的 systemctl 动态分支。"""
+    if proposal_tpl is not None:
+        return proposal_tpl
+    text = (description or "").strip().lower()
+    if not any(word in text for word in _SERVICE_WORDS):
+        return None
+    unit = next((name for name in _KNOWN_UNITS if name in text), None)
+    if unit is None:
+        return None
+    return diagnose.FixProposal(
+        title=f"重启服务 {unit}",
+        command=f"systemctl restart {unit}",
+        risk="重启服务会中断正在处理的请求",
     )
 
 
@@ -358,7 +436,7 @@ def test_thread_id_is_the_task_id_and_survives_a_restart(env):
     _seed(env)
     executor = FakeExecutor()
 
-    engine = graph.Engine(_ctx(env, executor))
+    engine = _engine(_ctx(env, executor))
     first = engine.run("磁盘快满了，写不进去")
     engine.close()
 
@@ -373,7 +451,7 @@ def test_thread_id_is_the_task_id_and_survives_a_restart(env):
     calls_before = list(executor.calls)
 
     # —— 模拟进程重启：全新连接、全新检查点保存器、全新 Engine 实例 ——
-    engine2 = graph.Engine(_ctx(env, executor))
+    engine2 = _engine(_ctx(env, executor))
     second = engine2.resume("approve")
     engine2.close()
 
@@ -401,11 +479,11 @@ def test_restart_resume_can_also_reject(env):
     _seed(env)
     executor = FakeExecutor()
 
-    engine = graph.Engine(_ctx(env, executor))
+    engine = _engine(_ctx(env, executor))
     engine.run("磁盘快满了")
     engine.close()
 
-    engine2 = graph.Engine(_ctx(env, executor))
+    engine2 = _engine(_ctx(env, executor))
     second = engine2.resume("reject", note="先不动")
     engine2.close()
 
@@ -457,7 +535,7 @@ def test_second_task_has_its_own_thread(env):
 
     executor = FakeExecutor()
     for task_id, description in ((1, "磁盘快满了"), (2, "nginx 502 503 挂了")):
-        engine = graph.Engine(_ctx(env, executor, task_id=task_id))
+        engine = _engine(_ctx(env, executor, task_id=task_id))
         snapshot = engine.run(description)
         engine.close()
         assert snapshot["thread_id"] == str(task_id)
@@ -465,7 +543,7 @@ def test_second_task_has_its_own_thread(env):
 
     assert sorted(cp.waiting_threads(env)) == ["1", "2"]
 
-    done = graph.Engine(_ctx(env, executor, task_id=1)).resume("approve")
+    done = _engine(_ctx(env, executor, task_id=1)).resume("approve")
     assert done["status"] == "done"
     assert cp.waiting_threads(env) == ["2"]       # 另一个任务的挂起状态还在
 
@@ -488,7 +566,7 @@ def test_checkpoints_do_not_store_credential_material(env):
         con.close()
 
     executor = FakeExecutor()
-    engine = graph.Engine(_ctx(env, executor))
+    engine = _engine(_ctx(env, executor))
     engine.run("磁盘快满了")
     engine.close()
 
