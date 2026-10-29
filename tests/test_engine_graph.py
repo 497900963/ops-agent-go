@@ -270,11 +270,11 @@ def _batch_queries(description, proposal):
     return tuple(queries[:MAX_KB_QUERIES])
 
 
-# ============================================================ 工具层（6 个：卡 t_3e93b993 加 list_servers）
+# ============================================================ 工具层（7 个：卡 t_3e93b993 加 list_servers，t_10b04ab7 加 probe_http）
 
 
 def test_tool_catalog_is_exactly_six(env):
-    """工具集严格 6 个，不许多；带 server_id 的签名里 server_id 在第一位。"""
+    """工具集严格 7 个，不许多；带 server_id 的签名里 server_id 在第一位。"""
     names = [name for name, _, _ in tools.TOOLS]
     assert names == [
         "run_readonly",
@@ -283,13 +283,16 @@ def test_tool_catalog_is_exactly_six(env):
         "propose_fix",
         "finish",
         "list_servers",
+        "probe_http",
     ]
-    assert len(names) == len(set(names)) == 6
+    assert len(names) == len(set(names)) == 7
     assert tools.TOOLS[0][1].split(",")[0].strip() == "server_id"
     assert tools.TOOLS[1][1].split(",")[0].strip() == "server_id"
     assert tools.TOOLS[3][1].split(",")[0].strip() == "server_id"
     # list_servers 无参数：它自己就是「机器发现」，不需要先知道在哪台机器上
     assert tools.TOOLS[5][1] == ""
+    # probe_http 第一个参数是 server_id（归属留痕；URL 才是目标）
+    assert tools.TOOLS[6][1].split(",")[0].strip() == "server_id"
 
 
 def test_run_readonly_executes_and_records_full_output(env):

@@ -37,12 +37,17 @@
 
 from __future__ import annotations
 
+import http.client
 import re
 import shlex
+import socket
 import sqlite3
+import ssl
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Protocol, Sequence
+from urllib.parse import urljoin, urlparse
 
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
@@ -74,6 +79,8 @@ from ..diagnose import (
 
 __all__ = [
     "TOOLS",
+    "PROBE_HTTP_TIMEOUT",
+    "PROBE_HTTP_MAX_REDIRECTS",
     "HEAD_LINES",
     "TAIL_LINES",
     "DEFAULT_READ_LINES",
@@ -110,9 +117,22 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("finish", "report", "收尾：把排查报告落成一条 report 步骤"),
     # 看板卡 t_3e93b993：先看清有哪些机器再决定去哪台查（无参数；只回本租户）
     ("list_servers", "", "列出本租户的服务器：机器名/host/有无凭证/最近采集时间"),
+    # 看板卡 t_10b04ab7：HTTP/HTTPS 健康探测（状态码 / 耗时 / 证书剩余天数）
+    ("probe_http", "server_id, url", "GET 探测 http(s) 健康地址：状态码/耗时/是否 TLS/证书剩余天数"),
 )
 
 # ------------------------------------------------------------------ 截断 / 常量
+
+#: probe_http 的请求超时（秒）
+PROBE_HTTP_TIMEOUT = 5.0
+#: probe_http 跟随重定向的最大跳数（防止无限重定向环）
+PROBE_HTTP_MAX_REDIRECTS = 5
+#: probe_http 只读响应体上限（确认服务有响应即可，不取整个 body）
+PROBE_HTTP_BODY_LIMIT = 2048
+#: probe_http 禁访地址：云元数据 / 内网保留（读健康地址不该打到这些）
+_PROBE_HTTP_BLOCKED_HOSTS = frozenset(
+    {"169.254.169.254", "metadata.google.internal", "metadata.google.internal.", "metadata"}
+)
 
 #: 头保留行数（docs §排查引擎「上下文成本」：头 50 行）
 HEAD_LINES = 50
@@ -653,6 +673,217 @@ class ToolResult:
         return state
 
 
+# ------------------------------------------------------------------ probe_http 实现
+# 看板卡 t_10b04ab7：HTTP/HTTPS 健康探测。只读、只 GET、5s 超时；禁访云元数据 /
+# 内网保留地址；不跟随重定向到非 http(s)。TLS 证书 notAfter 从对端证书 DER 解析——
+# 不校验证书信任（健康探测本就要读「过期 / 自签」证书的有效期，也不做任何业务认证）。
+
+
+def _der_read_length(data: bytes, pos: int) -> tuple[int, int]:
+    """DER 长度字段：(长度, 下一个位置)。"""
+    first = data[pos]
+    pos += 1
+    if first & 0x80:
+        num = first & 0x7F
+        length = int.from_bytes(data[pos : pos + num], "big")
+        pos += num
+        return length, pos
+    return first, pos
+
+
+def _der_tlv(data: bytes, pos: int) -> tuple[int, bytes, int]:
+    """DER 一个 TLV：(tag, value, 下一个位置)。"""
+    tag = data[pos]
+    pos += 1
+    length, pos = _der_read_length(data, pos)
+    return tag, data[pos : pos + length], pos + length
+
+
+def _der_children(value: bytes) -> list[tuple[int, bytes]]:
+    """DER 一个构造类型（SEQUENCE / SET）的孩子列表。"""
+    out: list[tuple[int, bytes]] = []
+    pos = 0
+    while pos < len(value):
+        tag, child, pos = _der_tlv(value, pos)
+        out.append((tag, child))
+    return out
+
+
+def _decode_x509_time(tag: int, raw: bytes) -> datetime | None:
+    """ASN.1 Time（UTCTime 0x17 / GeneralizedTime 0x18）→ UTC datetime。"""
+    text = raw.decode("ascii", "replace").rstrip("Z")
+    try:
+        if tag == 0x17:  # UTCTime YYMMDDHHMMSS
+            year = int(text[0:2])
+            year = 2000 + year if year < 50 else 1900 + year
+            return datetime(
+                year, int(text[2:4]), int(text[4:6]), int(text[6:8]),
+                int(text[8:10]), int(text[10:12]), tzinfo=timezone.utc,
+            )
+        if tag == 0x18:  # GeneralizedTime YYYYMMDDHHMMSS
+            return datetime(
+                int(text[0:4]), int(text[4:6]), int(text[6:8]), int(text[8:10]),
+                int(text[10:12]), int(text[12:14]), tzinfo=timezone.utc,
+            )
+    except (ValueError, IndexError):
+        return None
+    return None
+
+
+def cert_notafter_from_der(der: bytes) -> datetime | None:
+    """从对端证书 DER 提取 notAfter（UTC）。解析失败返回 ``None``（不炸一次探测）。
+
+    结构：Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }；
+    ``tbsCertificate`` ::= SEQUENCE { [0] version?, serial, signature, issuer, validity, subject, ... }；
+    ``validity`` ::= SEQUENCE { notBefore Time, notAfter Time }。
+    """
+    try:
+        tag, certificate, _ = _der_tlv(der, 0)
+        if tag != 0x30:
+            return None
+        outer = _der_children(certificate)
+        if not outer or outer[0][0] != 0x30:
+            return None
+        fields = _der_children(outer[0][1])
+        index = 1 if fields and fields[0][0] == 0xA0 else 0  # [0] EXPLICIT version?
+        if index + 3 >= len(fields):  # serial, signature, issuer, validity
+            return None
+        validity_tag, validity = fields[index + 3]
+        if validity_tag != 0x30:
+            return None
+        times = _der_children(validity)
+        if len(times) < 2:
+            return None
+        return _decode_x509_time(times[1][0], times[1][1])
+    except (IndexError, ValueError, KeyError):
+        return None
+
+
+def _probe_once(scheme: str, host: str, port: int, path: str) -> dict[str, Any]:
+    """发一次 GET，返回探测原始结果（含状态码 / 耗时 / 证书 notAfter / 重定向 Location）。"""
+    started = time.monotonic()
+    context = None
+    if scheme == "https":
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE  # 只读健康探测：不校验证书信任，只读有效期
+    connection = (
+        http.client.HTTPSConnection(host, port, timeout=PROBE_HTTP_TIMEOUT, context=context)
+        if scheme == "https"
+        else http.client.HTTPConnection(host, port, timeout=PROBE_HTTP_TIMEOUT)
+    )
+    cert_notafter: datetime | None = None
+    try:
+        connection.request(
+            "GET", path, headers={"User-Agent": "ops-agent-probe/1.0", "Accept": "*/*"}
+        )
+        response = connection.getresponse()
+        status = int(response.status)
+        if scheme == "https" and connection.sock is not None:
+            get_peer = getattr(connection.sock, "getpeercert", None)
+            if get_peer is not None:
+                try:
+                    der = get_peer(binary_form=True)
+                    cert_notafter = cert_notafter_from_der(der) if der else None
+                except (AttributeError, ValueError, OSError):
+                    cert_notafter = None
+        location = response.getheader("Location") if 300 <= status < 400 else None
+        try:
+            response.read(PROBE_HTTP_BODY_LIMIT)
+        except (http.client.IncompleteRead, OSError):
+            pass
+        ok = 200 <= status < 400
+        note = None
+    except (ssl.SSLError, socket.timeout, TimeoutError, OSError, http.client.HTTPException) as exc:
+        status = None
+        location = None
+        ok = False
+        note = f"探测失败：{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            connection.close()
+        except Exception:  # noqa: BLE001 —— 关连接失败不影响结果
+            pass
+    duration_ms = int((time.monotonic() - started) * 1000)
+    return {
+        "status": status,
+        "location": location,
+        "duration_ms": duration_ms,
+        "cert_notafter": cert_notafter,
+        "ok": ok,
+        "note": note,
+    }
+
+
+def _probe_url(raw: str) -> dict[str, Any]:
+    """GET 探测（跟随重定向，最多 :data:`PROBE_HTTP_MAX_REDIRECTS` 跳；非 http(s) / 禁访地址停）。"""
+    current = raw
+    hops = 0
+    while True:
+        parsed = urlparse(current)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        result = _probe_once(scheme, host, port, path)
+        if result["location"] and hops < PROBE_HTTP_MAX_REDIRECTS:
+            next_url = urljoin(current, result["location"])
+            next_parsed = urlparse(next_url)
+            if next_parsed.scheme.lower() not in ("http", "https"):
+                result["note"] = f"重定向到非 http(s)（{next_url}），已停止"
+                break
+            if (next_parsed.hostname or "") in _PROBE_HTTP_BLOCKED_HOSTS:
+                result["note"] = f"重定向到禁访地址（{next_url}），已停止"
+                break
+            current = next_url
+            hops += 1
+            continue
+        break
+    result["url"] = current
+    result["hops"] = hops
+    result["is_tls"] = urlparse(current).scheme.lower() == "https"
+    return result
+
+
+def _format_probe_output(url: str, probe: Mapping[str, Any]) -> str:
+    """探测结果 → 落库 / 时间线文本。"""
+    lines = [f"探测 {url}"]
+    if probe["status"] is not None:
+        lines.append(f"状态码：{probe['status']}")
+    lines.append(f"耗时：{probe['duration_ms']} ms")
+    lines.append(f"TLS：{'是' if probe['is_tls'] else '否'}")
+    if probe["is_tls"]:
+        notafter = probe["cert_notafter"]
+        if isinstance(notafter, datetime):
+            remaining = (notafter - datetime.now(timezone.utc)).days
+            lines.append(f"证书 notAfter：{notafter.isoformat()}（剩余 {remaining} 天）")
+        else:
+            lines.append("证书 notAfter：未知（未取到对端证书）")
+    if probe["hops"]:
+        lines.append(f"重定向：{probe['hops']} 跳")
+    if probe["note"]:
+        lines.append(f"[说明] {probe['note']}")
+    return "\n".join(lines)
+
+
+def _probe_extra(probe: Mapping[str, Any]) -> dict[str, Any]:
+    """探测结果的结构化副本（进 ``ToolResult.extra``，脱敏后喂 planner）。"""
+    notafter = probe["cert_notafter"]
+    return {
+        "url": probe["url"],
+        "status": probe["status"],
+        "duration_ms": probe["duration_ms"],
+        "is_tls": probe["is_tls"],
+        "cert_notafter": notafter.isoformat() if isinstance(notafter, datetime) else None,
+        "cert_remaining_days": (
+            (notafter - datetime.now(timezone.utc)).days if isinstance(notafter, datetime) else None
+        ),
+        "note": probe["note"],
+    }
+
+
 # ------------------------------------------------------------------ 工具集
 
 
@@ -1139,6 +1370,86 @@ class Toolkit:
                 total_lines=total,
                 step=step,
                 extra={"servers": entries},
+            )
+        finally:
+            con.close()
+
+    # -- 7. probe_http ---------------------------------------------------
+
+    def probe_http(self, server_id: int | None, url: str) -> ToolResult:
+        """GET 探测一个 http(s) 健康地址：状态码 / 耗时 / 是否 TLS / 证书 notAfter 与剩余天数。
+
+        安全口径（看板卡 t_10b04ab7）：
+        - 只允许 ``http`` / ``https`` scheme，5s 超时，不跟随重定向到非 http(s)；
+        - 禁访云元数据地址（``169.254.169.254`` 等）与内网保留地址，``file:`` 等一律拒绝；
+        - 探测从本机发起（不是登录客户机），``server_id`` 只做归属留痕——解析失败时
+          仍会探测（URL 才是目标），但点名了却取不到机器就按「不存在」返回，不泄露存在性。
+        - 证书 notAfter 从对端证书 DER 解析（不校验证书信任：健康探测本就要读过期/自签证书）。
+        """
+        raw = (url or "").strip()
+        if not raw:
+            return ToolResult(ok=False, tool="probe_http", note="URL 为空，未执行")
+        if len(raw) > MAX_PATH_LEN:
+            return ToolResult(ok=False, tool="probe_http", command=raw, note="URL 过长，未执行")
+        if "\x00" in raw:
+            return ToolResult(ok=False, tool="probe_http", command=raw, note="URL 不合法（含 NUL），未执行")
+        parsed = urlparse(raw)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https"):
+            return ToolResult(
+                ok=False,
+                tool="probe_http",
+                command=raw,
+                note=f"只允许 http/https 探测（收到 {scheme or '空'} scheme），未执行",
+            )
+        if not host or host in _PROBE_HTTP_BLOCKED_HOSTS:
+            return ToolResult(
+                ok=False,
+                tool="probe_http",
+                command=raw,
+                note="禁止探测云元数据 / 内网保留地址，未执行",
+            )
+
+        con = self.ctx.open()
+        try:
+            server = None
+            if server_id is not None:
+                server = self.ctx.resolve_server(server_id, con)
+                if server is None:
+                    return ToolResult(
+                        ok=False,
+                        tool="probe_http",
+                        command=raw,
+                        note=self._not_found_note(server_id=server_id, suffix="未执行"),
+                    )
+            else:
+                server = self.ctx.resolve_server(self.ctx.server_id, con)
+            server_pk = int(server["id"]) if server is not None else None
+
+            probe = _probe_url(raw)
+            output = _format_probe_output(raw, probe)
+            summary, total = truncate_output(output)
+            step = insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_CHECK,
+                command=f"probe_http: {raw}",
+                output=output,
+                server_id=server_pk,
+            )
+            con.commit()
+            return ToolResult(
+                ok=bool(probe["ok"]),
+                tool="probe_http",
+                command=raw,
+                output=output,
+                summary=summary,
+                total_lines=total,
+                duration_ms=int(probe["duration_ms"]),
+                note=probe["note"],
+                step=step,
+                extra={"probe": _probe_extra(probe)},
             )
         finally:
             con.close()
