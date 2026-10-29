@@ -1,13 +1,13 @@
 """LLM planner：模型看工具结果，自己决定下一步查什么（看板卡 t_d07dedc8）。
 
-替换规则表（:mod:`ops_agent.engine.planner_rules`）的**逐步**决策器：每执行完一步工具，
+唯一的 planner（规则表 planner 已删除，看板卡 t_565ef296）：每执行完一步工具，
 模型拿到「现象描述 + 已完成步骤的摘要（命令 + 截断输出）+ 当前状态」，自己决定下一步。
 
 五条边界（与骨架卡 t_d1a8bbce 的工具层口径一致，一条都不放宽）：
 
 1. **结构化输出**：``{"action", "args", "reason"}``。解析失败重试
-   :data:`MAX_PARSE_RETRIES` 次，仍失败则**回退规则 planner**，并在时间线标注
-   「:data:`PLANNER_FALLBACK_MARKER`」——降级路径必须永远可用。
+   :data:`MAX_PARSE_RETRIES` 次，仍失败则**收尾**（不再回退规则表），并在时间线
+   标注「:data:`PARSE_FINISH_MARKER`」——模型不可用时排查正常进入终态，不抛栈、不 500。
 2. **危险动作只能走 propose_fix**：模型永远拿不到执行通道。解析阶段先把危险命令的
    ``run_readonly`` 改写成 ``propose_fix``（时间线看得出被改写），工具层
    :data:`ops_agent.diagnose.DANGEROUS_RULES` 再拦一次，``propose_fix` 里挂 ``interrupt()``
@@ -40,12 +40,12 @@ from typing import Any, Callable, Mapping, Sequence, cast
 from langgraph.errors import GraphInterrupt
 
 from .. import diagnose, model_config
-from . import planner_rules, prompts, record, tools
+from . import plan_types, prompts, record, tools
 from ..llm import Completion, Timeouts, Usage, make_adapter
 
 __all__ = [
     "STEP_LLM_CALL",
-    "PLANNER_FALLBACK_MARKER",
+    "PARSE_FINISH_MARKER",
     "UNCONVERGED_MARKER",
     "CONTEXT_TRIM_MARKER",
     "MAX_STEPS_ENV",
@@ -76,8 +76,8 @@ __all__ = [
 #: planner 自己的时间线步骤类型（不新增数据库列：``task_steps.action`` 是自由文本）
 STEP_LLM_CALL = "llm_call"
 
-#: 回退规则表时在时间线上的标记（验收标准点名）
-PLANNER_FALLBACK_MARKER = "planner 回退"
+#: 解析失败 / 模型不可用时收尾的标记（验收标准点名；不再回退规则表）
+PARSE_FINISH_MARKER = "解析失败收尾"
 #: 循环上限被打满时强制收尾的标记
 UNCONVERGED_MARKER = "未收敛"
 #: 上下文超预算裁剪时的标记
@@ -140,7 +140,7 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 
 
 class LlmCallError(RuntimeError):
-    """模型调用失败：没有启用的模型配置、网关报错、超时。调用方按「回退规则表」处理。"""
+    """模型调用失败：没有启用的模型配置、网关报错、超时。调用方按「收尾」处理（不再回退规则表）。"""
 
 
 # ==================================================================== 结构化输出
@@ -174,7 +174,8 @@ class Decision:
     trimmed: bool = False
     note: str | None = None
     force_finish: bool = False
-    fallback_plan: planner_rules.EnginePlan | None = None
+    #: 规则表 planner 已删除（卡 t_565ef296），解析失败改为直接收尾；字段保留供图兼容，恒为 None
+    fallback_plan: plan_types.EnginePlan | None = None
     fallback_reason: str | None = None
 
     @property
@@ -505,6 +506,21 @@ def load_active_config(ctx: tools.EngineContext):
         con.close()
 
 
+def planner_descriptor(ctx: tools.EngineContext) -> str:
+    """时间线开头的 planner 口径（卡 t_565ef296）：写明 ``planner=llm`` + 模型名 + 协议。
+
+    只记模型名与协议，**不记 api_key**（凭证永不进时间线）；取不到启用模型时只写
+    ``planner=llm``，不抛异常——未配模型的 409 拦截是拆卡 3/3 的事，本卡只保证口径。
+    """
+    try:
+        config = load_active_config(ctx)
+    except Exception:  # noqa: BLE001 —— 取不到启用模型只写 planner=llm，不能炸掉任务开头
+        config = None
+    if config is None:
+        return "planner=llm"
+    return f"planner=llm，model={config.model}，protocol={config.protocol}"
+
+
 def default_model_call(ctx: tools.EngineContext) -> ModelCall:
     """默认模型调用：读启用的模型配置 → :func:`make_adapter` → ``complete()``。
 
@@ -556,11 +572,10 @@ def _usage_text(usage: Usage) -> str:
     return f"input={inp} / output={out}"
 
 
-class StepwisePlanner(planner_rules.Planner):
+class StepwisePlanner(plan_types.Planner):
     """逐步 planner 的接口标记：图按这个类型判断走 ``decide`` 节点（而不是 ``build``）。
 
-    规则表 planner 一次性给出计划，逐步 planner 每步决策一次——图的结构差别只有这一个，
-    用类型判断而不是给 planner 加开关，两条路径才互不干扰。
+    LLM planner 每步决策一次——图靠类型判断走 ``decide``，``build`` 留给测试用的桩 planner。
     """
 
     @property
@@ -578,11 +593,10 @@ class StepwisePlanner(planner_rules.Planner):
 
 
 class LlmPlanner(StepwisePlanner):
-    """LLM planner：每步让模型决定下一步（看板卡 t_d07dedc8）。
+    """LLM planner：每步让模型决定下一步（看板卡 t_d07dedc8）——唯一的 planner。
 
     注入点（测试用）：
     - ``model_call``：假模型，返回录制好的 :class:`ModelReply`，不用起网关；
-    - ``rules``：回退用的规则 planner（默认 :class:`planner_rules.RulesPlanner`）；
     - ``max_steps`` / ``context_budget_chars`` / ``step_summary_chars`` / ``max_retries``。
     """
 
@@ -590,7 +604,6 @@ class LlmPlanner(StepwisePlanner):
         self,
         ctx: tools.EngineContext,
         *,
-        rules: planner_rules.Planner | None = None,
         model_call: ModelCall | None = None,
         max_steps: int | None = None,
         context_budget_chars: int = DEFAULT_CONTEXT_BUDGET_CHARS,
@@ -600,7 +613,6 @@ class LlmPlanner(StepwisePlanner):
         if ctx is None:
             raise ValueError("LlmPlanner 需要 EngineContext（工具上下文）")
         self.ctx = ctx
-        self.rules = rules or planner_rules.RulesPlanner()
         # 录制 / 回放在这里装上（看板卡 t_94a82fa1）：``OPS_AGENT_REPLAY`` 时换成回放调用（不发
         # 真实请求），``OPS_AGENT_RECORD=1`` 时把每次调用的输入摘要 + 输出落 jsonl。
         # 注入的 ``model_call`` 同样会被包上，所以假模型跑的会话也能录成回归夹具。
@@ -620,13 +632,13 @@ class LlmPlanner(StepwisePlanner):
         return self.max_retries + 1
 
     # --------------------------------------------------------------- planner 接口
-    def build(self, description: str) -> planner_rules.EnginePlan:
+    def build(self, description: str) -> plan_types.EnginePlan:
         """LLM planner 是逐步决策的，没有「一次性计划」——调到这里说明图接错了。"""
-        raise NotImplementedError("LLM planner 走 decide()，不走 build()；规则表 planner 才有一次性计划")
+        raise NotImplementedError("LLM planner 走 decide()，不走 build()；桩 planner 才有一次性计划")
 
     def boot(self) -> dict[str, Any]:
         """起始状态 + 计划步骤文案（图状态里 ``plan`` 节点的返回）。"""
-        text = boot_text(max_steps=self.max_steps)
+        text = boot_text(max_steps=self.max_steps, planner_line=planner_descriptor(self.ctx))
         return {
             "plan_text": text,
             "checks": [],
@@ -653,7 +665,7 @@ class LlmPlanner(StepwisePlanner):
         observations: Sequence[Mapping[str, Any]],
         step_count: int,
     ) -> Decision:
-        """问一次模型：下一步做什么。超限则强制收尾，失败则回退规则表。"""
+        """问一次模型：下一步做什么。超限则强制收尾，失败则收尾（不再回退规则表）。"""
         steps = list(observations or [])
         if int(step_count) >= self.max_steps:
             return self._force_finish(step_count)
@@ -790,26 +802,25 @@ class LlmPlanner(StepwisePlanner):
         return Decision(action="finish", args={}, reason=reason, force_finish=True, attempts=0)
 
     def _fallback(self, description: str, reason: str, attempts: int) -> Decision:
-        """回退规则表 planner：时间线标注「planner 回退」，然后照规则表的计划走。"""
+        """解析失败 / 模型不可用：落一条说明 step 后直接收尾（不再回退规则表）。
+
+        时间线写明「模型输出解析失败，本次排查到此收尾」+ 原始错误摘要，任务进入终态——
+        不抛栈、不 500，也不静默降级成规则表（规则表 planner 已删除，卡 t_565ef296）。
+        ``attempts`` 是收尾前实际调了几次模型，图里的 ``llm_calls`` 账按这个数累加。
+        """
         output = "\n".join(
             [
-                f"{PLANNER_FALLBACK_MARKER}：{reason}",
-                "已改用规则表 planner 继续排查（与 OPS_AGENT_ENGINE=rules 同一套检查项）。",
+                f"{PARSE_FINISH_MARKER}：{reason}",
+                "模型输出解析失败，本次排查到此收尾（不再回退规则表）。",
             ]
         )
         self._insert_llm_step(output)
-        try:
-            plan = self.rules.build(description)
-        except Exception:  # noqa: BLE001 —— 规则表也不可用时就空计划收尾，不能炸掉整次排查
-            plan = planner_rules.EnginePlan(
-                text=f"{PLANNER_FALLBACK_MARKER}：规则表也不可用，本次排查只做了已完成的步骤",
-                checks=(),
-                queries=(),
-                proposal=None,
-                matched=(),
-            )
-        # attempts = 回退前实际调了几次模型，图里的 llm_calls 账按这个数累加
-        return Decision(action="fallback", args={}, reason=reason, fallback_plan=plan, fallback_reason=reason, attempts=attempts)
+        return Decision(
+            action="finish",
+            args={"report": "模型输出解析失败，未能完成自主排查，本次排查到此收尾。"},
+            reason=reason,
+            attempts=attempts,
+        )
 
     # --------------------------------------------------------------- 时间线
     def _insert_llm_step(self, output: str) -> dict[str, Any]:
@@ -865,14 +876,19 @@ class LlmPlanner(StepwisePlanner):
         return self._insert_llm_step("\n".join(lines))
 
 
-def boot_text(*, max_steps: int) -> str:
-    """LLM 模式的计划步骤文案（时间线第一条）。"""
+def boot_text(*, max_steps: int, planner_line: str = "planner=llm") -> str:
+    """LLM 模式的计划步骤文案（时间线第一条）。
+
+    ``planner_line`` 是开头的 planner 口径（``planner=llm`` + 可选模型名 / 协议），
+    由 :func:`planner_descriptor` 生成，任务开头一眼能看出用没用上 AI。
+    """
     return "\n".join(
         [
             "排查计划（LLM 自主排查）：模型自己决定下一步查什么",
+            f"- {planner_line}",
             f"- 循环上限 {max_steps} 步（{MAX_STEPS_ENV} 可调）；超限强制收尾并标注「{UNCONVERGED_MARKER}」",
             f"- 每次模型调用落一条 llm_call 步骤（模型 / 耗时 / token 用量 / 决策），不记完整 prompt",
             "- 危险操作只能走 propose_fix，未获客户批准不执行",
-            f"- 模型输出解析失败重试 {MAX_PARSE_RETRIES} 次，仍失败回退规则表（时间线标注「{PLANNER_FALLBACK_MARKER}」）",
+            f"- 模型输出解析失败重试 {MAX_PARSE_RETRIES} 次，仍失败则收尾（时间线标注「{PARSE_FINISH_MARKER}」，不再回退规则表）",
         ]
     )

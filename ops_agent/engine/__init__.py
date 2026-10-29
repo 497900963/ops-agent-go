@@ -1,4 +1,4 @@
-"""排查引擎：LangGraph 图 + SQLite 检查点 + 6 个工具 + 两种 planner。
+"""排查引擎：LangGraph 图 + SQLite 检查点 + 6 个工具 + LLM planner（唯一）。
 
 依据：docs/垂直Agent开发方案.md §排查引擎（工具集 / 编排 / 四条硬约束）
 
@@ -7,9 +7,10 @@
 - :mod:`ops_agent.engine.tools`         工具层：6 个工具（严格不膨胀）+ 危险命令闸门 +
   输出截断（头 50 行 + 尾 200 行 + 总行数）+ ``task_steps`` 时间线。
   工具全部带 ``server_id``，另有 ``list_servers()`` 做机器发现（看板卡 t_3e93b993）。
-- :mod:`ops_agent.engine.planner_rules` 规则表 planner（复用 ``diagnose.build_plan``），降级路径。
+- :mod:`ops_agent.engine.plan_types`    planner 公共类型（``Action`` / ``EnginePlan`` / ``Planner`` /
+  动作常量），规则表 planner 已删除（看板卡 t_565ef296），类型与实现解耦。
 - :mod:`ops_agent.engine.planner_llm`   LLM planner：模型看工具结果自己决定下一步
-  （看板卡 t_d07dedc8）；解析失败回退规则表，超限强制收尾。
+  （看板卡 t_d07dedc8）——唯一的 planner；解析失败直接收尾，超限强制收尾。
 - :mod:`ops_agent.engine.prompts`       系统提示词单独一处：角色 / 可用工具 / 输出格式 / 禁止事项。
 - :mod:`ops_agent.engine.graph`         StateGraph：``plan → act ⇄ decide → propose(interrupt) → finish``。
 - :mod:`ops_agent.engine.report`        报告「证据」段：机器 + 命令 + 输出片段。
@@ -23,37 +24,32 @@
   ``OPS_AGENT_REPLAY=<file>``` 按录制顺序喂模型输出、不发真实请求；trace 比对保证工具调用与
   审批行为一致。挂在 ``planner_llm.LlmPlanner`` 的模型调用注入点上，图与工具层不感知。
 
-降级开关 ``OPS_AGENT_ENGINE=rules|llm``：两种都已实现，拼错取值直接报错（不静默降级）。
-``llm`` 模式下模型永远提不出绕过审批的执行通道——危险动作只能走 ``propose_fix``。
+LLM 是唯一 planner（规则表 planner 已删除，看板卡 t_565ef296）。模型永远提不出绕过审批的
+执行通道——危险动作只能走 ``propose_fix``；解析失败收尾（不抛栈、不 500、不静默降级）。
 """
 
 from __future__ import annotations
 
 from .checkpoint import SqliteCheckpointer, TABLE as CHECKPOINT_TABLE, ensure_schema
 from .graph import (
-    ENGINE_ENV,
-    ENGINE_LLM,
-    ENGINE_MODES,
-    ENGINE_RULES,
     DEFAULT_RECURSION_LIMIT,
     Engine,
     build_graph,
-    engine_mode,
     resume_approval,
     run_investigation,
     thread_config,
     waiting_tasks,
 )
+from .plan_types import Action, EnginePlan, Planner
 from .planner_llm import (
     DEFAULT_MAX_STEPS,
     MAX_PARSE_RETRIES,
-    PLANNER_FALLBACK_MARKER,
+    PARSE_FINISH_MARKER,
     UNCONVERGED_MARKER,
     Decision,
     LlmPlanner,
     StepwisePlanner,
 )
-from .planner_rules import Action, EnginePlan, Planner, RulesPlanner, planner_for
 from .report import EVIDENCE_SECTION_KEY, EVIDENCE_SECTION_TITLE, UNBOUND_SERVER_NAME, attach_evidence
 from .tools import (
     TOOLS,
@@ -74,15 +70,11 @@ __all__ = [
     "DEFAULT_MAX_STEPS",
     "DEFAULT_RECURSION_LIMIT",
     "Decision",
-    "ENGINE_ENV",
-    "ENGINE_LLM",
-    "ENGINE_MODES",
-    "ENGINE_RULES",
     "EVIDENCE_SECTION_KEY",
     "EVIDENCE_SECTION_TITLE",
     "LlmPlanner",
     "MAX_PARSE_RETRIES",
-    "PLANNER_FALLBACK_MARKER",
+    "PARSE_FINISH_MARKER",
     "UNBOUND_SERVER_NAME",
     "UNCONVERGED_MARKER",
     "Action",
@@ -90,7 +82,6 @@ __all__ = [
     "EngineContext",
     "EnginePlan",
     "Planner",
-    "RulesPlanner",
     "SqliteCheckpointer",
     "StepwisePlanner",
     "TOOLS",
@@ -98,13 +89,11 @@ __all__ = [
     "attach_evidence",
     "build_graph",
     "build_report_text",
-    "engine_mode",
     "ensure_schema",
     "format_output",
     "insert_step",
     "make_toolkit",
     "pending_approvals",
-    "planner_for",
     "record_audit",
     "resume_approval",
     "run_investigation",
