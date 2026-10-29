@@ -779,12 +779,8 @@ class LlmPlanner(StepwisePlanner):
                     # 不合法则拒绝并留痕，然后像解析失败一样重试（模型看到拒绝原因再决策）。
                     normalized, problem = self._validate_append_steps(parsed, steps, step_count)
                     if problem is not None:
-                        self._record_plan_update(
-                            reason=parsed.reason,
-                            source_step_id=self._source_step_id(steps),
-                            appended=list((parsed.args or {}).get("steps") or []),
-                            rejection=problem,
-                        )
+                        # 拒绝 + 留痕：llm_call 记模型决策与拒绝原因，plan_update 记被拒的追加，
+                        # 然后像解析失败一样重试（模型看到拒绝原因再决策），任务不崩。
                         last_problem = problem
                         self._record_call(
                             model=reply.model,
@@ -796,6 +792,12 @@ class LlmPlanner(StepwisePlanner):
                             reason=parsed.reason,
                             problem=problem,
                             dropped=context.dropped,
+                        )
+                        self._record_plan_update(
+                            reason=parsed.reason,
+                            source_step_id=self._source_step_id(steps),
+                            appended=list((parsed.args or {}).get("steps") or []),
+                            rejection=problem,
                         )
                         messages = [
                             *messages,
