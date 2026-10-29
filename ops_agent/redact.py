@@ -126,7 +126,10 @@ _SECRET_KEY_RE = re.compile(
     # ``(?!<redacted:)``：已经掩掉的值不能再被当成新值命中一次。
     # 没有它，``password=<redacted:password>`` 再过一遍规则会变成 ``password=<redacted:secret>``，
     # 出境断言（脱敏稳定性）就会误报漏脱。
-    r"(?!<redacted:)(\"[^\"]*\"|'[^']*'|[^\s,;}\]&]+)"
+    # 取值字符集再排除 ``<`` / ``>``：连接串规则先跑，掩码占位 ``mysql://<redacted:connection_string>@``
+    # 里的 ``<`` 会截断取值——否则 ``password=hunter2，mysql://root:hunter2@host`` 这一行里，
+    # ``hunter2，mysql://`` 会被当成 password 的取值整段吃掉，连带把已经脱好的连接串吞掉。
+    r"(?!<redacted:)(\"[^\"]*\"|'[^']*'|[^\s,;}\]&<>]+)"
 )
 
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
