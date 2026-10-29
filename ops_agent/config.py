@@ -83,6 +83,62 @@ def mode() -> str:
     return normalize_mode(os.environ.get(MODE_ENV))
 
 
+# ------------------------------------------------------------------ 出境脱敏开关
+#
+# ``OPS_AGENT_REDACT_RULES``（看板卡 t_7cccca75）——发给模型的文本出境前统一脱敏：
+#
+# - ``default``（缺省 / 未设置）：内置规则集（手机号 / 身份证 / 邮箱 / 银行卡 / JWT /
+#   Bearer / 键值对 / 连接串 / 私钥块）；
+# - ``off``：完全不脱敏——**只允许测试用**；启动日志与每条 ``llm_call`` 步骤都要标注
+#   ``redact=off``（见 ``ops_agent.redact.announce_startup`` 与 ``planner_llm._record_call``）；
+# - ``<path>``：读一份 JSON 自定义规则（正则 + 类型名 + 是否启用，格式见 ``redact._load_custom``）。
+#
+# 非法取值直接抛 :class:`RedactRulesError`，**不静默回落默认集**：把 ``off`` 拼成 ``OF``、
+# 把路径写错，最坏的后果是「以为脱了其实没脱」——那比进程起不来危险得多。
+
+REDACT_RULES_ENV = "OPS_AGENT_REDACT_RULES"
+REDACT_MODE_DEFAULT = "default"
+REDACT_MODE_OFF = "off"
+REDACT_MODE_CUSTOM = "custom"
+REDACT_MODES = frozenset({REDACT_MODE_DEFAULT, REDACT_MODE_OFF, REDACT_MODE_CUSTOM})
+
+
+class RedactRulesError(ValueError):
+    """``OPS_AGENT_REDACT_RULES`` 取值非法，或自定义规则文件读不出来 / 格式不对。"""
+
+
+def normalize_redact_rules(value: str | os.PathLike[str] | None = None) -> str:
+    """把开关取值收敛成 ``default`` / ``off`` / ``custom``。
+
+    ``None`` / 空串 / 纯空白 = 未设置，按 :data:`REDACT_MODE_DEFAULT`；
+    ``default`` / ``off`` 两个字面值原样收敛；其余任何值当**规则文件路径**处理，
+    不存在 / 不是文件（是目录）都抛 :class:`RedactRulesError`。
+    """
+    if value is None:
+        return REDACT_MODE_DEFAULT
+    text = os.fspath(value).strip() if not isinstance(value, str) else value.strip()
+    if not text:
+        return REDACT_MODE_DEFAULT
+    if text in (REDACT_MODE_DEFAULT, REDACT_MODE_OFF):
+        return text
+    path = Path(text).expanduser()
+    if not path.is_file():
+        raise RedactRulesError(
+            f"{REDACT_RULES_ENV}={text!r} 既不是 default / off，也不是可读的规则文件（路径不存在或不是文件）"
+        )
+    return REDACT_MODE_CUSTOM
+
+
+def redact_rules_mode() -> str:
+    """当前生效的脱敏模式：每次调用重读环境变量（与 :func:`mode` 同一口径，测试可逐例切换）。"""
+    return normalize_redact_rules(os.environ.get(REDACT_RULES_ENV))
+
+
+def redact_rules_path() -> Path:
+    """自定义规则文件路径（只在模式为 ``custom`` 时由 ``ops_agent.redact`` 调用）。"""
+    return Path(os.environ[REDACT_RULES_ENV]).expanduser().resolve()
+
+
 def data_dir() -> Path:
     """db 所在目录；默认 ~/.ops-agent。"""
     override = os.environ.get("OPS_AGENT_DATA_DIR")
