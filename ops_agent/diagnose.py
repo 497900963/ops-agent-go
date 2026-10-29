@@ -362,6 +362,101 @@ def _mysql_is_readonly(args: tuple[str, ...]) -> bool:
     return bool(statements) and all(_mysql_statement_is_readonly(sql) for sql in statements)
 
 
+# ---------------------------------------------------------------- psql / redis-cli
+# 看板卡 t_10b04ab7：中间件检查库需要 PostgreSQL / Redis 的只读查询自动放行。
+# 与 ``_mysql_is_readonly`` 同构——只认「命令参数里携带的只读 SQL / 只读子命令」，
+# 其余一律回退到「需审批」。口令一律走环境变量（``PGPASSWORD`` / ``REDISCLI_AUTH``），
+# 命令里绝不允许出现密码（会进 task_steps）。
+
+#: psql 只读语句头：卡片模板全是 ``SELECT``；``SHOW`` / ``EXPLAIN`` 同为只读查询。
+_PSQL_READONLY_STATEMENTS = frozenset({"select", "show", "explain", "describe", "desc"})
+
+#: psql 的**取值型**短选项（下一个参数是它的值，不是命令）。判定「命令短 flag」时，
+#: 这些字符若出现在 ``-c`` 之前，说明整个 bundle 是「取值选项 + 值」，不是命令参数
+#: （例如 ``-Fc`` 是 ``-F`` 取字段分隔符 ``c``，不是 ``-c`` 命令）。
+_PSQL_VALUE_OPTIONS = frozenset({"c", "d", "f", "F", "h", "p", "U", "v", "o", "P", "S", "V", "L", "D", "r"})
+
+
+def _psql_statement_is_readonly(statement: str) -> bool:
+    parts = [part.strip() for part in statement.split(";") if part.strip()]
+    if len(parts) != 1:  # 多条语句一起跑：不放行
+        return False
+    head = parts[0].split(None, 1)[0].lower()
+    return head in _PSQL_READONLY_STATEMENTS
+
+
+def _psql_is_c_flag(arg: str) -> bool:
+    """``arg`` 是不是一个「命令」短 flag（``-c`` / ``-Atc`` / ``-tAc`` …）。
+
+    以 ``c`` 结尾、且 ``c`` 之前没有取值型短选项，才当作命令参数；
+    否则 ``-Fc``（字段分隔符取 ``c``）这类取值 bundle 会被误判成命令。
+    """
+    if not (arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2):
+        return False
+    if not arg.endswith("c"):
+        return False
+    body = arg[1:-1]
+    return not any(ch in _PSQL_VALUE_OPTIONS for ch in body)
+
+
+def _psql_is_readonly(args: tuple[str, ...]) -> bool:
+    statements: list[str] = []
+    for index, arg in enumerate(args):
+        if _psql_is_c_flag(arg):
+            if index + 1 >= len(args):
+                return False
+            statements.append(args[index + 1])
+        elif arg.startswith("--command="):
+            statements.append(arg.split("=", 1)[1])
+    return bool(statements) and all(_psql_statement_is_readonly(sql) for sql in statements)
+
+
+#: redis-cli 的取值型选项（下一个参数是它的值，不是子命令）。卡片模板只用到
+#: ``-h`` / ``-p``，这里多列几个常见取值选项，避免把选项的值误当成子命令。
+_REDIS_VALUE_OPTIONS = frozenset(
+    {
+        "-h", "-p", "-s", "-a", "-u", "-n", "-d", "-i", "-l", "-r", "-t",
+        "--host", "--port", "--socket", "--user", "--pass", "--userpass",
+        "--uri", "--db", "--cacert", "--cacertdir", "--cert", "--key",
+    }
+)
+
+#: redis-cli 的只读子命令（无参数或只带只读参数）
+_REDIS_READONLY_VERBS = frozenset({"INFO", "DBSIZE", "PING", "GET", "STRLEN", "EXISTS", "TTL", "TYPE", "ECHO"})
+
+
+def _redis_subcommand(args: tuple[str, ...]) -> tuple[str | None, tuple[str, ...]]:
+    """redis-cli 的第一个位置参数（子命令）与其后的参数；找不到返回 ``(None, ())``。"""
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in _REDIS_VALUE_OPTIONS:
+            index += 2  # 取值选项：跳过它的值
+            continue
+        if arg.startswith("--") and "=" in arg:
+            index += 1  # --opt=value 自带值
+            continue
+        if arg.startswith("-"):
+            index += 1  # 布尔 / 未知 flag
+            continue
+        return arg, args[index:]
+    return None, ()
+
+
+def _redis_is_readonly(args: tuple[str, ...]) -> bool:
+    subcommand, rest = _redis_subcommand(args)
+    if subcommand is None:
+        return False
+    verb = subcommand.upper()
+    if verb in _REDIS_READONLY_VERBS:
+        return True
+    if verb == "SLOWLOG":
+        # 只读形式：SLOWLOG GET [n]；SLOWLOG RESET / LEN 之外的写形式不放行
+        tail = [token for token in rest[1:] if not token.startswith("-")]
+        return bool(tail) and tail[0].upper() == "GET"
+    return False
+
+
 #: 命令位 → 只读判定（不在表里的命令位一律需要审批）
 _READONLY_SUBCOMMANDS: dict[str, Callable[[tuple[str, ...]], bool]] = {
     "find": _find_is_readonly,
@@ -372,6 +467,9 @@ _READONLY_SUBCOMMANDS: dict[str, Callable[[tuple[str, ...]], bool]] = {
     "ulimit": lambda args: _only_flags(args, _ULIMIT_READONLY_FLAGS),
     "nginx": lambda args: _only_flags(args, _NGINX_READONLY_FLAGS, allow_empty=False),
     "mysql": _mysql_is_readonly,
+    # 看板卡 t_10b04ab7：中间件只读查询放行（同构于 mysql，只认只读 SQL / 子命令）
+    "psql": _psql_is_readonly,
+    "redis-cli": _redis_is_readonly,
     "date": lambda args: _no_write_flag(args, _DATE_WRITE_FLAGS, prefixes=("--set",)),
     "dmesg": lambda args: _no_write_flag(args, _DMESSG_WRITE_FLAGS, prefixes=("--clear",)),
     "journalctl": lambda args: _no_write_flag(args, _JOURNALCTL_WRITE_FLAGS, prefixes=_JOURNALCTL_WRITE_PREFIXES),

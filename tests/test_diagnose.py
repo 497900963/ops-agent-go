@@ -80,6 +80,56 @@ def test_engine_check_commands_are_all_in_the_allowlist():
         assert diagnose.classify_command(template.command) == (False, None), template.command
 
 
+def test_classify_psql_readonly_statements():
+    """看板卡 t_10b04ab7：psql 只读查询（``-Atc 'SELECT ...'``）免审批。
+
+    只放行只读 SQL；写语句 / 多条语句 / ``-Fc`` 这类取值 bundle 一律需审批。
+    """
+    for command in (
+        "psql -h db1 -p 5432 -Atc 'SELECT 1'",
+        "psql -h db1 -p 5432 -Atc \"SELECT count(*) FROM pg_stat_activity\"",
+        "psql -h db1 -p 5432 -Atc \"SELECT state,count(*) FROM pg_stat_activity GROUP BY 1\"",
+        "psql -h db1 -p 5432 -Atc \"SELECT now()-query_start, query FROM pg_stat_activity WHERE state='active' ORDER BY 1 DESC LIMIT 5\"",
+        "psql -h db1 -p 5432 -c 'SHOW all'",
+        "psql -h db1 -p 5432 --command='SELECT 1'",
+    ):
+        assert diagnose.classify_command(command) == (False, None), command
+    for command in (
+        "psql -h db1 -p 5432 -Atc 'DELETE FROM t'",
+        "psql -h db1 -p 5432 -Atc 'UPDATE t SET x=1'",
+        "psql -h db1 -p 5432 -Atc 'SELECT 1; DROP TABLE t'",
+        "psql -h db1 -p 5432 -c 'DROP TABLE t'",
+        "psql -Fc 'SELECT 1'",  # -Fc 是「取值选项 + 值」，不是命令参数
+        "psql -h db1 -p 5432",  # 没有命令：不放行
+    ):
+        assert diagnose.classify_command(command)[0] is True, command
+
+
+def test_classify_redis_cli_readonly_subcommands():
+    """看板卡 t_10b04ab7：redis-cli 只读子命令（INFO / DBSIZE / SLOWLOG GET）免审批。
+
+    SLOWLOG 只放行 GET 形式；FLUSHALL / SET / SLOWLOG RESET 等写形式一律需审批。
+    """
+    for command in (
+        "redis-cli -h db1 -p 6379 INFO memory",
+        "redis-cli -h db1 -p 6379 INFO stats",
+        "redis-cli -h db1 -p 6379 DBSIZE",
+        "redis-cli -h db1 -p 6379 SLOWLOG GET 10",
+        "redis-cli -h db1 -p 6379 PING",
+        "redis-cli -h db1 -p 6379 GET foo",
+    ):
+        assert diagnose.classify_command(command) == (False, None), command
+    for command in (
+        "redis-cli -h db1 -p 6379 FLUSHALL",
+        "redis-cli -h db1 -p 6379 FLUSHDB",
+        "redis-cli -h db1 -p 6379 SET foo bar",
+        "redis-cli -h db1 -p 6379 DEL foo",
+        "redis-cli -h db1 -p 6379 SLOWLOG RESET",
+        "redis-cli -h db1 -p 6379 SHUTDOWN",
+    ):
+        assert diagnose.classify_command(command)[0] is True, command
+
+
 # ------------------------------------------------------------------- 计划生成
 
 
