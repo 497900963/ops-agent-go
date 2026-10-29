@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from datetime import datetime, timezone
@@ -51,7 +52,9 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .. import auth, diagnose, roles, servers, store
+from .. import auth, diagnose, model_config, roles, servers, store
+
+logger = logging.getLogger(__name__)
 from ..ssh import PREFLIGHT_COMMAND
 from ..diagnose import (
     APPROVAL_DECISIONS,
@@ -528,6 +531,33 @@ PREFLIGHT_FAILED_DETAIL = "服务器连通性检查未通过"
 #: 预检失败记的审计动作名（audit_logs.command）：与卡 t_380d9a50 验收口径一致
 PREFLIGHT_FAILED_AUDIT = "diagnose.preflight_failed"
 
+#: 建任务时「没有启用模型」的 409 文案（卡 t_929bcaf6）：A2 前端要直接展示这一句原文，
+#: 不要改写、不要包成 ``{"error": ...}``——detail 就是展示文本本身。
+MODEL_REQUIRED_DETAIL = "请先配置模型：设置 → 模型池启用一套模型后再发起排查"
+
+
+def _ensure_model_configured() -> None:
+    """建任务前置拦截（卡 t_929bcaf6）：没有启用任何模型就发起排查 → 409。
+
+    模型池**全局一份**（``model_configs`` 表没有 ``tenant_id``），不按租户过滤——用
+    只读连接查 :func:`ops_agent.model_config.active_config`，读到 ``None`` 即「没有可用模型」。
+
+    **配置读取异常不冒成 500**：age 密钥丢失 / 密文损坏 / pyrage 缺失等都按「没有可用
+    模型」处理（409），只在日志里留原因——配置问题不该把建任务接口打挂，更不该让用户
+    看到 500。
+    """
+    con = _connect_ro()
+    try:
+        try:
+            active = model_config.active_config(con)
+        except Exception:  # noqa: BLE001 —— 读配置失败按「无模型」处理，留日志不冒 500
+            logger.exception("读取启用中的模型配置失败，按「没有可用模型」处理建任务 409")
+            active = None
+    finally:
+        con.close()
+    if active is None:
+        raise HTTPException(status_code=409, detail=MODEL_REQUIRED_DETAIL)
+
 
 def _preflight_targets(
     con: store.StoreConnection,
@@ -690,6 +720,10 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
 
     # 归一化 server_id / server_ids（卡 t_7dd725ef）：两者都给但不一致 / 空数组 → 400
     server_ids, target_server_id = _resolve_server_selection(payload)
+
+    # 0) 建任务前置拦截（卡 t_929bcaf6）：没有启用模型 → 409，**不建任务、不预检、不进时间线**。
+    #    模型池全局一份（不按租户），用只读连接查 active_config；读配置异常同样按「无模型」处理。
+    _ensure_model_configured()
 
     # 1) 建任务之前逐台真实 SSH 预检（连不上就不开工，卡 t_380d9a50）。
     #    多选时逐台 find_server + 角色授权校验：任一台跨租户 / 未授权 → 404，**不建任务、不预检**。
