@@ -820,6 +820,28 @@ class SqliteTaskRepository(TaskRepository):
             )
         return result
 
+    def set_status(
+        self,
+        con: StoreConnection,
+        *,
+        task_id: int,
+        tenant_id: int,
+        status: str,
+        finished_at: str | None = None,
+    ) -> bool:
+        """改任务状态（带租户过滤）：``WHERE id AND tenant_id``，跨租户改不动。"""
+        if finished_at is not None:
+            cur = con.execute(
+                "UPDATE tasks SET status = ?, finished_at = ? WHERE id = ? AND tenant_id = ?",
+                (status, finished_at, int(task_id), int(tenant_id)),
+            )
+        else:
+            cur = con.execute(
+                "UPDATE tasks SET status = ? WHERE id = ? AND tenant_id = ?",
+                (status, int(task_id), int(tenant_id)),
+            )
+        return int(cur.rowcount or 0) == 1
+
 
 class SqliteModelConfigRepository(ModelConfigRepository):
     """模型池仓储（SQLite）：全局一份模型池，``model_configs`` 没有 tenant_id。

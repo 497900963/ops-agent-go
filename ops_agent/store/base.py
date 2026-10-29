@@ -506,6 +506,23 @@ class TaskRepository(ABC):
         ``status`` 取 ``servers`` 行（未在表里登记 status 列时为空串）。
         """
 
+    @abstractmethod
+    def set_status(
+        self,
+        con: StoreConnection,
+        *,
+        task_id: int,
+        tenant_id: int,
+        status: str,
+        finished_at: str | None = None,
+    ) -> bool:
+        """改任务状态，返回是否真的改到了这一行（看板卡 t_b50caf96 的日结报告用）。
+
+        ``WHERE`` 带 ``tenant_id``：跨租户的 ``task_id`` 一行都改不动（不泄露存在性）。
+        ``finished_at`` 非空时一并写入（终态口径与 :func:`ops_agent.diagnose` 一致）；
+        ``finished_at`` 为空只改 ``status``，不动完成时间。
+        """
+
 
 class ActivationResult(enum.Enum):
     """:meth:`ModelConfigRepository.activate_model_config` 的返回值。

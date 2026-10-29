@@ -8,7 +8,7 @@
 - **daemon 线程** + **跨进程文件锁**（``patrol.lock`` + ``flock``）+ **每轮读库**
   （库里改了 schedule 下一轮生效）；
 - ``OPS_AGENT_PATROL_INTERVAL_SECONDS`` 控制调度轮询（默认 60，``0`` = 关闭）；
-- **禁止 APScheduler / celery / 图编排**；不写 cron 表达式解析器（只用
+- **不引任何调度框架 / 消息队列 / 图编排**；不写 cron 表达式解析器（只用
   ``interval_seconds`` 与 ``daily_at``，自己算 next_run）。
 
 触发口径：
@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Generator, Mapping
 
 from . import config, store
+from .llm import Timeouts, make_adapter
 
 __all__ = [
     "DEFAULT_PATROL_INTERVAL_SECONDS",
@@ -72,6 +73,17 @@ __all__ = [
     "crosses",
     "metric_sample_field",
     "evaluate_thresholds",
+    # ---- 日结报告（看板卡 t_b50caf96）----
+    "DAY_REPORT_TITLE_PREFIX",
+    "DAY_REPORT_MAX_TOKENS",
+    "DAY_REPORT_TEMPERATURE",
+    "DAY_REPORT_TIMEOUTS",
+    "DAILY_REPORT_KIND_LABELS",
+    "DailyReportModelMissing",
+    "DailyReportLlmError",
+    "build_daily_report_prompt",
+    "generate_daily_report",
+    "create_daily_report_task",
 ]
 
 logger = logging.getLogger("ops_agent.patrol")
@@ -931,3 +943,283 @@ def evaluate_thresholds(
         if owns:
             con.close()
     return result
+
+
+# ================================================================== 日结报告
+#
+# 看板卡 t_b50caf96：``POST /opsapi/patrol/daily-report?date=YYYY-MM-DD`` 建一条汇总
+# 任务（走 LLM planner，输入是当天时间线摘要），报告落 ``task_steps``（action=report）。
+# 失败不影响时间线接口——两者是独立端点，互不依赖。
+#
+# 口径（轻量状态机 tasks.status + task_steps，不引图编排 / 不改现有落库函数）：
+# - 模型未配 → 抛 :class:`DailyReportModelMissing`（API 层转 409，与建任务同口径），
+#   **不建任务**（前置拦截，零副作用）；
+# - 建任务用现有 ``tasks`` 仓储 + ``task_steps`` 追加：
+#   ``plan`` 步骤 = 当天时间线摘要（审计可追溯「喂给模型的输入」）；
+#   ``report`` 步骤 = 模型生成的日结报告（:data:`diagnose.STEP_REPORT`）；
+# - LLM 调用失败 → 任务置 ``failed``，返回 ``status=failed`` + ``error``（不抛 500，
+#   报告缺失有据可查——失败也留在时间线里，不是无声无息）。
+
+#: 日结报告任务标题前缀（后面拼 `` · YYYY-MM-DD``）
+DAY_REPORT_TITLE_PREFIX = "日结报告"
+
+#: 日结报告模型调用的 token / 温度 / 超时（报告要读全量时间线，给足上下文与等待）
+DAY_REPORT_MAX_TOKENS = 4000
+DAY_REPORT_TEMPERATURE = 0.2
+DAY_REPORT_TIMEOUTS = Timeouts(connect=10.0, read=120.0)
+
+#: 时间线 kind → 中文类别（日结报告摘要的行首标签；前端时间线页也用它渲染类别）
+DAILY_REPORT_KIND_LABELS: dict[str, str] = {
+    "collection": "采集异常",
+    "patrol": "巡检任务",
+    "threshold": "阈值触发",
+    "approval": "审批执行",
+    "audit": "审计操作",
+}
+
+
+class DailyReportModelMissing(Exception):
+    """没有启用模型，无法生成日结报告（API 层转 409，与建任务同口径）。"""
+
+
+class DailyReportLlmError(Exception):
+    """模型调用失败（返回错误 / 超时 / 空文本），日结报告生成不了。"""
+
+
+def _run_async(coro: Any, *, join_timeout: float = 130.0) -> Any:
+    """把异步模型调用收拢成同步返回值（与 :func:`engine.planner_llm.run_sync` 同口径，
+    但本模块刻意不 import planner_llm——它带着整套图编排依赖，日结报告不该把它拉进来）。
+
+    在事件循环里（接口层直接调）另起线程跑，别把整个进程卡住；没有循环就 ``asyncio.run``。
+    """
+    import asyncio
+    import threading as _threading
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box: list[Any] = []
+
+    def _worker() -> None:
+        try:
+            box.append(asyncio.run(coro))
+        except BaseException as exc:  # noqa: BLE001 —— 异常也要带回主线程
+            box.append(exc)
+
+    thread = _threading.Thread(target=_worker, daemon=True, name="daily-report-llm")
+    thread.start()
+    thread.join(join_timeout)
+    if thread.is_alive():
+        raise DailyReportLlmError(f"日结报告模型调用超时（>{join_timeout:.0f}s）")
+    if not box:
+        raise DailyReportLlmError("日结报告模型调用线程没有返回结果")
+    result = box[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _format_timeline_summary(items: list[dict[str, Any]]) -> str:
+    """时间线行 → 日结报告摘要文本（每行一条，按时间升序已是库层排好的）。
+
+    字段：``time / kind / tenant / server_id / service / summary / task_id``。
+    只取可展示字段，不打印任何凭证 / 密钥（时间线本身已脱敏，这里只做行格式化）。
+    """
+    lines: list[str] = []
+    for item in items:
+        time_s = str(item.get("time") or "")
+        kind = str(item.get("kind") or "")
+        label = DAILY_REPORT_KIND_LABELS.get(kind, kind)
+        summary = str(item.get("summary") or "")
+        server_id = item.get("server_id")
+        task_id = item.get("task_id")
+        where = []
+        if server_id is not None:
+            where.append(f"server#{server_id}")
+        if task_id is not None:
+            where.append(f"task#{task_id}")
+        suffix = f"（{'，'.join(where)}）" if where else ""
+        lines.append(f"- {time_s} [{label}] {summary}{suffix}")
+    return "\n".join(lines) if lines else "（当天无事件）"
+
+
+def build_daily_report_prompt(
+    day_label: str, items: list[dict[str, Any]]
+) -> tuple[str, str]:
+    """日结报告的提示词：返回 ``(system, user)`` 两段。
+
+    ``day_label`` 是 ``YYYY-MM-DD``；``items`` 是 :meth:`store.TimelineRepository.for_day`
+    返回的当天事件。system 固定说明角色与格式要求，user 是当天时间线摘要原文。
+    """
+    system = (
+        "你是 ops-agent 的运维日结报告撰写者。给你某一天的全量时间线（采集异常、"
+        "巡检任务、阈值触发、审批执行、审计操作），你写一份**当天运维日结**。\n"
+        "要求：\n"
+        "1. 用 markdown，先一行总述（当天发生了多少类事件、整体是否平稳），再按类别分小节；\n"
+        "2. 只依据给定时间线事实，**不猜测**没出现的事件，不编造机器名 / 任务号；\n"
+        "3. 结论里点出**值得第二天关注的异常**（持续超限的指标、审批未决、审计失败），"
+        "没有就写「无明显异常」；\n"
+        "4. 全文不超过 1500 字。只输出报告正文，不要客套话。"
+    )
+    summary = _format_timeline_summary(items)
+    user = (
+        f"日期：{day_label}\n\n"
+        f"以下是 {day_label} 当天的完整时间线（按时间升序）：\n\n{summary}"
+    )
+    return system, user
+
+
+def generate_daily_report(
+    con: store.StoreConnection,
+    *,
+    tenant_id: int,
+    day_label: str,
+    items: list[dict[str, Any]],
+) -> str:
+    """调用模型生成当天日结报告，返回报告正文。
+
+    - 没有启用模型 → 抛 :class:`DailyReportModelMissing`（前置拦截，调用方先查库）；
+    - 模型返回错误 / 空文本 → 抛 :class:`DailyReportLlmError`。
+    明文密钥只活在 ``complete()`` 期间（adapter 内部），不进任务步骤也不进日志。
+    """
+    from . import model_config
+
+    active = model_config.active_config(con)
+    if active is None:
+        raise DailyReportModelMissing("没有启用任何模型配置（设置 → 模型池启用一套后再生成日结报告）")
+    system, user = build_daily_report_prompt(day_label, items)
+    adapter = make_adapter(active)
+    completion = _run_async(
+        adapter.complete(
+            [{"role": "user", "content": user}],
+            system=system,
+            max_tokens=DAY_REPORT_MAX_TOKENS,
+            temperature=DAY_REPORT_TEMPERATURE,
+            timeouts=DAY_REPORT_TIMEOUTS,
+            retries=1,
+        )
+    )
+    if completion.error:
+        raise DailyReportLlmError(
+            f"模型返回错误（{completion.error_kind or 'unknown'}）：{completion.error}"
+        )
+    text = (completion.text or "").strip()
+    if not text:
+        raise DailyReportLlmError("模型返回空文本，未生成日结报告")
+    return text
+
+
+def _insert_patrol_step(
+    con: store.StoreConnection,
+    *,
+    task_id: int,
+    action: str,
+    command: str | None,
+    output: str | None,
+) -> int:
+    """追加一条 ``task_steps``（与 :func:`diagnose._insert_step` 同 SQL 口径，
+    但不 import 那个私有函数——它签名面向 ``sqlite3.Connection``，这里统一走仓储连接）。
+
+    ``seq`` 在同一句 INSERT 里取 MAX+1：取号与写入一个写事务，并发不会撞号
+    （时间线 seq 必须严格递增，SSE 的 Last-Event-ID 续传靠它）。
+    """
+    from . import diagnose
+
+    cur = con.execute(
+        "INSERT INTO task_steps (task_id, seq, action, command, output, created_at, server_id) "
+        "VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_steps WHERE task_id = ?), ?, ?, ?, ?, ?)",
+        (
+            int(task_id),
+            int(task_id),
+            action,
+            command,
+            output,
+            _iso(utc_now()),
+            None,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def create_daily_report_task(
+    con: store.StoreConnection,
+    *,
+    tenant_id: int,
+    user_id: int | None,
+    day_label: str,
+    items: list[dict[str, Any]],
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """建一条日结汇总任务：``tasks`` + ``plan`` 步骤（时间线摘要）+ LLM 报告 + ``report`` 步骤。
+
+    返回 ``{task_id, title, status, report, error}``：
+    - 模型生成成功 → ``status='done'``、``report`` 为报告正文；
+    - 模型调用失败 → ``status='failed'``、``error`` 为可读文案（任务留在库里可审计，
+      不抛 500——失败也进时间线，不是无声无息）。
+
+    模型未配（前置拦截，**零副作用**）：**不建任务**，直接抛
+    :class:`DailyReportModelMissing`——接口层转 409，与建任务同口径。
+
+    ``items`` 是当天时间线；``user_id`` 为发起人（None = 系统自动，与阈值触发同口径）。
+    """
+    from . import diagnose, model_config
+
+    # 前置拦截：模型没配就不建任务（零副作用），别让「没配模型」留一条永远跑不完的假任务
+    if model_config.active_config(con) is None:
+        raise DailyReportModelMissing(
+            "没有启用任何模型配置（设置 → 模型池启用一套后再生成日结报告）"
+        )
+    stamp = now.astimezone(timezone.utc) if now is not None else utc_now()
+    title = f"{DAY_REPORT_TITLE_PREFIX} · {day_label}"
+    task_id = store.get_store().tasks.insert(
+        con,
+        tenant_id=tenant_id,
+        server_id=None,
+        user_id=user_id,
+        title=title,
+        status=diagnose.TASK_RUNNING,
+        created_at=_iso(stamp),
+    )
+    # plan 步骤 = 当天时间线摘要（审计可追溯喂给模型的输入）
+    _insert_patrol_step(
+        con,
+        task_id=task_id,
+        action=diagnose.STEP_PLAN,
+        command=None,
+        output=f"日结报告输入（{day_label} 时间线，共 {len(items)} 条）：\n"
+        f"{_format_timeline_summary(items)}",
+    )
+    con.commit()
+    try:
+        report = generate_daily_report(con, tenant_id=tenant_id, day_label=day_label, items=items)
+    except (DailyReportModelMissing, DailyReportLlmError) as exc:
+        # 模型没配 / 调用失败：任务置 failed，报告缺失有据可查（不抛 500）
+        _insert_patrol_step(
+            con,
+            task_id=task_id,
+            action=diagnose.STEP_REPORT,
+            command=None,
+            output=f"日结报告生成失败：{exc}",
+        )
+        store.get_store().tasks.set_status(
+            con, task_id=task_id, tenant_id=tenant_id, status=diagnose.TASK_FAILED,
+            finished_at=_iso(stamp),
+        )
+        con.commit()
+        return {"task_id": task_id, "title": title, "status": diagnose.TASK_FAILED,
+                "report": None, "error": str(exc)}
+    _insert_patrol_step(
+        con,
+        task_id=task_id,
+        action=diagnose.STEP_REPORT,
+        command=None,
+        output=report,
+    )
+    store.get_store().tasks.set_status(
+        con, task_id=task_id, tenant_id=tenant_id, status=diagnose.TASK_DONE,
+        finished_at=_iso(stamp),
+    )
+    con.commit()
+    return {"task_id": task_id, "title": title, "status": diagnose.TASK_DONE,
+            "report": report, "error": None}

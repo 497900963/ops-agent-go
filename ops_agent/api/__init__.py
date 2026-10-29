@@ -28,6 +28,7 @@ from .credentials import router as credentials_router
 from .kb import router as kb_router
 from .models import router as models_router
 from .overview import router as overview_router
+from .patrol import router as patrol_router
 from .roles import router as roles_router
 from .servers import router as servers_router
 from .tasks import router as tasks_router
@@ -94,6 +95,9 @@ def build_router(mode: str | None = None) -> APIRouter:
 
     # 智能排查：任务 + 执行时间线（SSE）+ 危险操作审批 + 排查报告（页面「智能排查」的数据源）
     router.include_router(tasks_router)
+
+    # 巡检·阈值触发与全天时间线（看板卡 t_b50caf96）：阈值规则 / 全天时间线 / 日结报告
+    router.include_router(patrol_router)
 
     # 知识库：向量检索（top-k chunk + 来源，按会话的 tenant_id 过滤）
     router.include_router(kb_router)
