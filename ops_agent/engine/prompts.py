@@ -35,7 +35,7 @@ __all__ = [
 
 #: 输出格式里允许的动作（文案与 :data:`ops_agent.engine.planner_llm.ALLOWED_ACTIONS` 同一口径）
 ACTIONS_DOC = (
-    "run_readonly / read_file / kb_search / propose_fix / finish / list_servers / probe_http"
+    "run_readonly / read_file / kb_search / propose_fix / finish / list_servers / probe_http / mine_logs"
 )
 
 #: 第 1 段：角色
@@ -56,6 +56,7 @@ OUTPUT_FORMAT_SECTION = f"""# 输出格式
 - ``action`` 只能取 {ACTIONS_DOC}；
 - ``args`` 只放该动作需要的参数：run_readonly 用 ``command``；read_file 用 ``path``（+ 可选 ``lines``）；
   kb_search 用 ``query``；propose_fix 用 ``command``（+ 可选 ``risk``）；finish 用 ``report``；
+  mine_logs 用 ``path``（业务日志路径，来自服务资产 services.log_paths）；
   list_servers 不需要参数（传空对象）；机器可用 ``server_id`` 点名，不写就用任务绑定的起始机器；
 - ``reason`` 是**一句话**依据：写「为什么要跑这一步」，不是结论；
 - 一次只给一个 action，不要在一轮里给多个步骤。"""
