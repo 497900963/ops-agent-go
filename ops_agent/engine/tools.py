@@ -777,8 +777,8 @@ def _probe_once(scheme: str, host: str, port: int, path: str) -> dict[str, Any]:
         connection.request(
             "GET", path, headers={"User-Agent": "ops-agent-probe/1.0", "Accept": "*/*"}
         )
-        response = connection.getresponse()
-        status = int(response.status)
+        # 对端证书必须在 ``getresponse()`` **之前**读：``HTTPConnection.getresponse()``
+        # 会把自己持有的 socket 交给响应对象（``self.sock = None``），之后 ``sock`` 已不可用。
         if scheme == "https" and connection.sock is not None:
             get_peer = getattr(connection.sock, "getpeercert", None)
             if get_peer is not None:
@@ -787,6 +787,8 @@ def _probe_once(scheme: str, host: str, port: int, path: str) -> dict[str, Any]:
                     cert_notafter = cert_notafter_from_der(der) if der else None
                 except (AttributeError, ValueError, OSError):
                     cert_notafter = None
+        response = connection.getresponse()
+        status = int(response.status)
         location = response.getheader("Location") if 300 <= status < 400 else None
         try:
             response.read(PROBE_HTTP_BODY_LIMIT)
