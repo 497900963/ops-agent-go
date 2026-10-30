@@ -53,6 +53,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
 from .. import audit, credentials, db, diagnose, metrics, redact, servers, ssh
+from . import check_templates
 from .report import attach_evidence as attach_report_evidence
 from ..diagnose import (
     APPROVAL_DECISIONS,
@@ -119,6 +120,8 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("list_servers", "", "列出本租户的服务器：机器名/host/有无凭证/最近采集时间"),
     # 看板卡 t_10b04ab7：HTTP/HTTPS 健康探测（状态码 / 耗时 / 证书剩余天数）
     ("probe_http", "server_id, url", "GET 探测 http(s) 健康地址：状态码/耗时/是否 TLS/证书剩余天数"),
+    # 看板卡 t_65515e45：业务日志异常挖掘（读尾 → 抽异常块 → 聚类归因）
+    ("mine_logs", "server_id, path", "读业务日志尾部挖异常堆栈并归因到服务/代码位置（pattern 只从预置选）"),
 )
 
 # ------------------------------------------------------------------ 截断 / 常量
@@ -1457,6 +1460,195 @@ class Toolkit:
             con.close()
 
 
+    # -- 8. mine_logs（业务日志异常挖掘，看板卡 t_65515e45） -------------------
+
+    def mine_logs(
+        self,
+        server_id: int | None,
+        path: str,
+        n: int = DEFAULT_READ_LINES * 10,
+        *,
+        window_minutes: int = 30,
+        service_id: str | int | None = None,
+        service_links: Sequence[Mapping[str, Any]] | None = None,
+    ) -> ToolResult:
+        """读业务日志尾部 → 挖异常堆栈 → 聚类归因（卡 t_65515e45）。
+
+        流程：解析机器 → 用业务模板 ``tail -n {n} {path}`` 经执行器读尾（命令过危险规则
+        闸门、原文落 ``task_steps`` 当证据、真实命令走审计）→ 把原文喂
+        :func:`ops_agent.business.logs.mine_log_text` 抽异常块 / 聚类 / 归因 → 摘要落一条
+        ``task_steps`` 进 observation，原文不动。
+
+        安全口径（卡 §1 / §4 / 验收）：
+        - ``path`` 来自服务资产 ``services.log_paths``（B1，t_d2700c9e），经 ``shlex.quote``；
+        - **pattern 只从 :data:`check_templates.LOG_PATTERNS` 预置选**，不接受模型自由填正则；
+        - 日志读不到（不存在 / 无权限 / 空 / 已轮转只有 ``.gz``）→ :func:`classify_log_read`
+          给明确结论 + 建议，不猜、不把告警当异常；
+        - 出境文本（摘要 / extra）走 :meth:`ToolResult.to_state` 的唯一脱敏出口（E，t_7cccca75）。
+        """
+        from ..business import logs as business_logs
+
+        raw_path = (path or "").strip()
+        if not raw_path:
+            return ToolResult(ok=False, tool="mine_logs", note="日志路径为空，未执行")
+        if "\x00" in raw_path:
+            return ToolResult(ok=False, tool="mine_logs", command=raw_path, note="路径不合法（含 NUL）")
+        if len(raw_path) > MAX_PATH_LEN:
+            return ToolResult(
+                ok=False,
+                tool="mine_logs",
+                command=raw_path,
+                note=f"路径过长（{len(raw_path)} 字符，上限 {MAX_PATH_LEN}），未执行",
+            )
+        try:
+            lines = int(n)
+        except (TypeError, ValueError):
+            return ToolResult(ok=False, tool="mine_logs", command=raw_path, note=f"行数不合法：{n!r}")
+        if not 1 <= lines <= check_templates.LOG_TAIL_MAX_LINES:
+            return ToolResult(
+                ok=False,
+                tool="mine_logs",
+                command=raw_path,
+                note=f"行数超出范围（1..{check_templates.LOG_TAIL_MAX_LINES}）：{lines}",
+            )
+        try:
+            tail_cmd = check_templates.render_log_read(
+                check_templates.CHECK_TEMPLATE_BY_KEY["business_log_tail"], path=raw_path, n=lines
+            )
+        except ValueError as exc:
+            return ToolResult(ok=False, tool="mine_logs", command=raw_path, note=str(exc))
+
+        con = self.ctx.open()
+        try:
+            server = self.ctx.resolve_server(server_id, con)
+            if server is None:
+                return ToolResult(
+                    ok=False,
+                    tool="mine_logs",
+                    command=tail_cmd,
+                    note=self._not_found_note(server_id=server_id, suffix="未读取日志"),
+                )
+            # 闸门：tail 在只读白名单，命中危险规则才拦（理论上不会，但走同一道闸门）
+            dangerous, risk = classify_command(tail_cmd)
+            if dangerous:
+                return ToolResult(
+                    ok=False,
+                    tool="mine_logs",
+                    command=tail_cmd,
+                    note=f"命中危险规则（{risk}），已转入审批，未读取日志",
+                    requires_approval=True,
+                    risk=risk,
+                )
+            executor = self.ctx.executor_for(server)
+            try:
+                result = executor.run(tail_cmd)
+            except GraphInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 执行器炸了也留痕
+                result = ExecResult(
+                    tail_cmd, exit_code=None, note=f"读取日志时{EXCEPTION_MARKER}：{type(exc).__name__}: {exc}"
+                )
+            raw_output = format_output(result)
+            # 原文（含 stderr / 退出码）落 task_steps 当证据
+            insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_CHECK,
+                command=tail_cmd,
+                output=raw_output,
+                server_id=int(server["id"]),
+            )
+            record_audit(
+                con,
+                tenant_id=self.ctx.tenant_id,
+                user_id=self.ctx.user_id,
+                server_id=int(server["id"]),
+                command=tail_cmd,
+                result=raw_output,
+            )
+
+            # 日志读不到：探一下有没有 .gz 轮转归档（只 ls、不解压全量）
+            gz_exists = self._probe_gz(con, server, raw_path) if not result.ok or not (result.stdout or "").strip() else False
+            conclusion = business_logs.classify_log_read(
+                output=raw_output,
+                exit_code=result.exit_code,
+                note=result.note,
+                gz_exists=gz_exists,
+            )
+            if conclusion.status != "ok":
+                msg = f"{conclusion.message} 建议：{conclusion.suggestion}" if conclusion.suggestion else conclusion.message
+                step = insert_step(
+                    con,
+                    task_id=self.ctx.task_id,
+                    action=STEP_CHECK,
+                    command=f"mine_logs: {raw_path}",
+                    output=msg,
+                    server_id=int(server["id"]),
+                )
+                con.commit()
+                return ToolResult(
+                    ok=False,
+                    tool="mine_logs",
+                    command=tail_cmd,
+                    output=raw_output,
+                    summary=msg,
+                    note=conclusion.message,
+                    step=step,
+                    extra={"read_status": conclusion.status, "gz_exists": bool(gz_exists)},
+                )
+
+            report = business_logs.mine_log_text(
+                result.stdout or "",
+                service_id=service_id,
+                service_links=list(service_links) if service_links is not None else None,
+                server_id=int(server["id"]),
+                path=raw_path,
+                window_minutes=window_minutes,
+            )
+            step = insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_CHECK,
+                command=f"mine_logs: {raw_path}",
+                output=report.summary,
+                server_id=int(server["id"]),
+            )
+            con.commit()
+            return ToolResult(
+                ok=True,
+                tool="mine_logs",
+                command=tail_cmd,
+                output=raw_output,
+                summary=report.summary,
+                total_lines=report.total_raw_lines,
+                note=f"聚类 {len(report.clusters)} 类，误报行 {report.false_positive_lines}",
+                step=step,
+                extra={
+                    "clusters": _cluster_briefs(report.clusters),
+                    "false_positive_lines": report.false_positive_lines,
+                    "read_status": "ok",
+                },
+            )
+        finally:
+            con.close()
+
+    def _probe_gz(self, con: sqlite3.Connection, server: Mapping[str, Any], path: str) -> bool:
+        """探一下日志路径旁有没有 ``.gz`` 轮转归档（只 ``ls``、不解压，卡 §4）。
+
+        命中危险规则就不探（不会，``ls`` 只读）；探测失败一律当「没有」——宁可少报也不猜。
+        """
+        gz_cmd = f"ls -1 {shlex.quote(path)}*.gz 2>/dev/null | head -5"
+        dangerous, _ = classify_command(gz_cmd)
+        if dangerous:
+            return False
+        executor = self.ctx.executor_for(server)
+        try:
+            result = executor.run(gz_cmd)
+        except Exception:  # noqa: BLE001 —— 探测失败当没有
+            return False
+        return bool((result.stdout or "").strip())
+
+
 def make_toolkit(ctx: EngineContext) -> Toolkit:
     """构造工具集（图构建时用；``gate`` 默认就是 ``langgraph.types.interrupt``）。"""
     return Toolkit(ctx)
@@ -1490,6 +1682,27 @@ def build_report_text(
         )["markdown"]
     finally:
         con.close()
+
+
+def _cluster_briefs(clusters: Sequence[Any], *, limit: int = 20) -> list[dict[str, Any]]:
+    """异常聚类的紧凑版（进 ``ToolResult.extra``，脱敏后喂 planner）。
+
+    只带类型 / 次数 / 归因 / 首末时间，**不带样本原文**（原文只在 ``task_steps.output``，
+    出境副本由 :meth:`ToolResult.to_state` 脱敏）。
+    """
+    briefs: list[dict[str, Any]] = []
+    for cluster in list(clusters)[:limit]:
+        briefs.append(
+            {
+                "kind": getattr(cluster, "kind", ""),
+                "type": getattr(cluster, "type", ""),
+                "count": getattr(cluster, "count", 0),
+                "first_time": getattr(cluster, "first_time", None),
+                "last_time": getattr(cluster, "last_time", None),
+                "attribution": getattr(cluster, "attribution", ""),
+            }
+        )
+    return briefs
 
 
 def _hit_briefs(hits: list[Mapping[str, Any]], *, limit: int = 10) -> list[dict[str, Any]]:
