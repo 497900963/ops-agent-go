@@ -47,7 +47,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
-from .. import audit, credentials, db, diagnose, metrics, servers, ssh
+from .. import audit, credentials, db, diagnose, metrics, redact, servers, ssh
 from .report import attach_evidence as attach_report_evidence
 from ..diagnose import (
     APPROVAL_DECISIONS,
@@ -617,8 +617,19 @@ class ToolResult:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_state(self) -> dict[str, Any]:
-        """进图状态的紧凑版（不含完整输出，只留截断版）。"""
-        return {
+        """进图状态的紧凑版（不含完整输出，只留截断版）。
+
+        **唯一出境出口**（看板卡 t_7cccca75，监工 2026-10-28 22:57 裁定）：所有要发给
+        模型的文本在这里统一过一遍 :mod:`ops_agent.redact`——``command`` / ``summary`` /
+        ``note`` 以及 ``extra`` 里的嵌套结构（审批卡 payload、知识库命中）全部换成脱敏副本。
+
+        两条口径：
+        - ``output``（完整原文）**不进这份状态**，它只落 ``task_steps.output`` 当证据
+          （卡 t_94a82fa1：证据链要求原文）；出境副本脱敏，证据不动；
+        - ``redactions`` 是本条观测的按类型计数，由 planner 汇总后落进 ``llm_call`` 步骤
+          （只记数量，不记原文）。
+        """
+        state: dict[str, Any] = {
             "tool": self.tool,
             "command": self.command,
             "ok": self.ok,
@@ -632,6 +643,14 @@ class ToolResult:
             "step_seq": int(self.step["seq"]) if self.step else None,
             **{key: value for key, value in self.extra.items()},
         }
+        counts: dict[str, int] = {}
+        for key, value in state.items():
+            masked, hit = redact.redact_value(value)
+            state[key] = masked
+            for kind, number in hit.items():
+                counts[kind] = counts.get(kind, 0) + number
+        state["redactions"] = counts
+        return state
 
 
 # ------------------------------------------------------------------ 工具集

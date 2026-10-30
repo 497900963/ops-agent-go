@@ -27,7 +27,7 @@ import sqlite3
 
 import pytest
 
-from ops_agent import crypto, db, diagnose, model_config as mc
+from ops_agent import config, crypto, db, diagnose, redact, model_config as mc
 from ops_agent.engine import graph, planner_llm, prompts, tools
 
 from ops_agent.engine.planner_llm import (
@@ -1441,3 +1441,63 @@ def test_parse_decision_append_steps_requires_a_reason():
     }, ensure_ascii=False))
     assert out.ok is False
     assert "reason" in out.problem
+
+
+# ============================================================ 12. 出境脱敏留痕
+#
+# 规则层见 tests/test_redact.py，链路见 tests/test_redact_outbound.py；这里只验收
+# 时间线上看得见的两条：``llm_call`` 记脱敏计数、证据（``task_steps.output``）保持原文。
+
+
+SENSITIVE_PHONE = "13812345678"
+SENSITIVE_EMAIL = "ops-oncall@example.com"
+SENSITIVE_STDOUT = f"现场：联系 {SENSITIVE_PHONE} 或 {SENSITIVE_EMAIL}，其余正常\n"
+
+
+def test_llm_call_step_records_redactions_and_keeps_the_evidence_raw(env, monkeypatch):
+    """``llm_call`` 记 ``redactions=N（按类型）``；``task_steps.output`` 仍是原文（证据不动）。"""
+    monkeypatch.delenv(config.REDACT_RULES_ENV, raising=False)
+    redact.clear_cache()
+    _seed(env)
+    executor = FakeExecutor(stdout={"df -h": SENSITIVE_STDOUT})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("run_readonly", command="df -h"),
+        _decision("finish", report="已定位"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("磁盘快满了")
+    engine.close()
+
+    llm_text = "\n".join(s["output"] for s in _llm_steps(snapshot["steps"]))
+    assert "脱敏：redactions=2（email=1、phone=1）" in llm_text
+    # 计数只记数量不记原文
+    assert SENSITIVE_PHONE not in llm_text and SENSITIVE_EMAIL not in llm_text
+
+    check = [s for s in snapshot["steps"] if s["action"] == diagnose.STEP_CHECK][0]
+    assert SENSITIVE_PHONE in check["output"] and SENSITIVE_EMAIL in check["output"]
+
+
+def test_redact_off_is_marked_on_every_llm_call_step(env, monkeypatch):
+    """``off`` 时每条 ``llm_call`` 都标注 ``redact=off``，且证据口径不变（原文照落库）。"""
+    monkeypatch.setenv(config.REDACT_RULES_ENV, "off")
+    redact.clear_cache()
+    _seed(env)
+    executor = FakeExecutor(stdout={"df -h": SENSITIVE_STDOUT})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("run_readonly", command="df -h"),
+        _decision("finish", report="已定位"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("磁盘快满了")
+    engine.close()
+
+    llm_steps = _llm_steps(snapshot["steps"])
+    assert len(llm_steps) == 2
+    for step in llm_steps:
+        assert "脱敏：redact=off" in step["output"]
+        assert "脱敏：redactions=" not in step["output"]
+
+    check = [s for s in snapshot["steps"] if s["action"] == diagnose.STEP_CHECK][0]
+    assert SENSITIVE_PHONE in check["output"]

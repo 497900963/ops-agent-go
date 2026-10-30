@@ -40,7 +40,7 @@ from typing import Any, Callable, Mapping, Sequence, cast
 
 from langgraph.errors import GraphInterrupt
 
-from .. import diagnose, model_config
+from .. import diagnose, model_config, redact
 from . import plan_types, prompts, record, tools
 from ..llm import Completion, Timeouts, Usage, make_adapter
 
@@ -747,8 +747,21 @@ class LlmPlanner(StepwisePlanner):
             server_id=self.ctx.server_id,
             observations=steps,
         )
+        # 出境前的断言（看板卡 t_7cccca75）：观测文本本该在 ``ToolResult.to_state()``
+        # 那条唯一出口就脱敏过，这里再验一遍「脱敏稳定性」防绕过。变了就说明有人另开了
+        # 一条没过出口的出境通道，抛 ``RedactionLeak``，不许把原文发出去。
+        redact.assert_redacted(context.steps_text, source="上下文摘要")
+        redact.assert_redacted(status, source="当前状态")
+        # 现象描述是客户输入，同样只送脱敏副本（库里的 tasks.description 不动）
+        prompt_description, description_counts = redact.redact_text(description)
+        # 本条 llm_call 的 redactions：各条观测带出来的计数 + 现象描述这一处
+        redactions = redact.merge_counts(
+            redact.merge_counts(*(obs.get("redactions") or {} for obs in steps)),
+            description_counts,
+        )
+
         system = prompts.build_system_prompt()
-        _, messages = prompts.render_messages(system, description, context.steps_text, status)
+        _, messages = prompts.render_messages(system, prompt_description, context.steps_text, status)
 
         last_problem: str | None = None
         for attempt in range(1, self.total_attempts + 1):
@@ -768,6 +781,7 @@ class LlmPlanner(StepwisePlanner):
                     usage=Usage(),
                     problem=f"模型调用失败：{reason}",
                     dropped=context.dropped,
+                    redactions=redactions,
                 )
                 return self._fallback(description, f"模型调用失败（{reason}）", attempts=attempt)
 
@@ -853,6 +867,7 @@ class LlmPlanner(StepwisePlanner):
                     reason=decision.reason,
                     note=decision.note,
                     dropped=context.dropped,
+                    redactions=redactions,
                 )
                 return decision
 
@@ -865,6 +880,7 @@ class LlmPlanner(StepwisePlanner):
                 usage=reply.usage,
                 problem=parsed.problem,
                 dropped=context.dropped,
+                redactions=redactions,
             )
             messages = [
                 *messages,
@@ -1186,8 +1202,9 @@ class LlmPlanner(StepwisePlanner):
         problem: str | None = None,
         note: str | None = None,
         dropped: tuple[int, ...] = (),
+        redactions: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
-        """每次模型调用落一条 ``llm_call``：模型 / 协议 / 耗时 / token 用量 / 决策。"""
+        """每次模型调用落一条 ``llm_call``：模型 / 协议 / 耗时 / token 用量 / 决策 / 脱敏计数。"""
         head = "模型决策（model={}）".format(model or "未知")
         if protocol:
             head += f"，protocol={protocol}"
@@ -1207,6 +1224,13 @@ class LlmPlanner(StepwisePlanner):
             lines.append(
                 f"{CONTEXT_TRIM_MARKER}：摘要超出预算，已丢弃最早的 {len(dropped)} 步（第 {indexes} 步）"
             )
+        if redact.is_disabled():
+            # 关掉脱敏必须留痕（看板卡 t_7cccca75）：``off`` 只允许测试用，时间线上要能看出
+            # 「这次出境根本没脱」与「脱了但没命中」是两回事。
+            lines.append("脱敏：redact=off（仅测试用：证据与发给模型的文本都不脱敏）")
+        else:
+            # 只记「按类型几个」，**不记原文**
+            lines.append(f"脱敏：redactions={redact.counts_text(redactions or {})}")
         if note:
             lines.append(f"说明：{note}")
         return self._insert_llm_step("\n".join(lines))
