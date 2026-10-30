@@ -253,3 +253,130 @@ def test_db_middleware_templates_never_contain_password():
         assert not re.search(r"-p\S+", template.command.replace("-p {port}", "")), (
             f"{template.key} 疑似把口令写进 -p 参数：{template.command}"
         )
+
+
+# ------------------------------------------------------- 中间件输出解析用例
+# 解析器的输入是 tests/fixtures/db_outputs.py 固化的真实片段（来源：官方文档 / 真实采集，
+# 见该文件模块 docstring）；每条断言「裸输出 → 结构化事实」正确，解析失败不抛、回 None/空。
+
+
+def test_parse_mysql_connections():
+    """``SHOW GLOBAL STATUS LIKE 'Threads_connected'`` → 当前连接数。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_mysql_connections(db_outputs.MYSQL_THREADS_CONNECTED) == 42
+    assert ct.parse_mysql_connections("") is None
+    assert ct.parse_mysql_connections("Variable_name\tValue\n") is None
+
+
+def test_parse_mysql_max_connections():
+    """``SHOW GLOBAL VARIABLES LIKE 'max_connections'`` → 连接上限。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_mysql_max_connections(db_outputs.MYSQL_MAX_CONNECTIONS) == 151
+    assert ct.parse_mysql_max_connections("Variable_name\tValue\nmax_connections\tabc\n") is None
+
+
+def test_parse_mysql_slow_queries():
+    """``SHOW GLOBAL STATUS LIKE 'Slow_queries'`` → 慢查询累计。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_mysql_slow_queries(db_outputs.MYSQL_SLOW_QUERIES) == 3
+    assert ct.parse_mysql_slow_queries("Variable_name\tValue\n") is None
+
+
+def test_parse_mysql_processlist():
+    """``SHOW FULL PROCESSLIST`` → 每行连接（Id/User/Host/db/Command/Time/State/Info）。"""
+    from fixtures import db_outputs
+
+    rows = ct.parse_mysql_processlist(db_outputs.MYSQL_PROCESSLIST)
+    assert len(rows) == 3
+    assert rows[0] == {
+        "Id": "1", "User": "root", "Host": "localhost:54321", "db": "null",
+        "Command": "Query", "Time": "0", "State": "executing", "Info": "SELECT * FROM orders",
+    }
+    assert rows[2]["Time"] == "300" and rows[2]["State"] == "updating"
+    assert ct.parse_mysql_processlist("") == []
+
+
+def test_parse_pg_count_and_connectivity():
+    """``SELECT 1`` / ``count(*)`` 的裸值（-Atc 未对齐）→ int / 连通布尔。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_pg_count(db_outputs.PG_CONNECTIONS) == 7
+    assert ct.parse_pg_connectivity(db_outputs.PG_CONNECTIVITY) is True
+    assert ct.parse_pg_connectivity("0\n") is False
+    assert ct.parse_pg_count("") is None
+    assert ct.parse_pg_count("not-a-number\n") is None
+
+
+def test_parse_pg_connection_states():
+    """``SELECT state,count(*) ... GROUP BY 1`` → {state: count}（state 可含空格）。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_pg_connection_states(db_outputs.PG_CONNECTION_STATES) == {
+        "active": 3,
+        "idle": 4,
+        "idle in transaction": 1,
+    }
+    assert ct.parse_pg_connection_states("") == {}
+
+
+def test_parse_pg_active_queries():
+    """``... WHERE state='active' ORDER BY 1 DESC LIMIT 5`` → [(耗时, SQL)]（耗时升序）。"""
+    from fixtures import db_outputs
+
+    rows = ct.parse_pg_active_queries(db_outputs.PG_ACTIVE_QUERIES)
+    assert len(rows) == 2
+    assert rows[0] == ("00:01:23.456789", "SELECT * FROM orders WHERE status='pending'")
+    assert rows[1][1] == "UPDATE users SET last_seen=now() WHERE id=42"
+    assert ct.parse_pg_active_queries("") == []
+
+
+def test_parse_redis_memory():
+    """``INFO memory`` → 关键内存指标（used / max，raw 与 human 两版）。"""
+    from fixtures import db_outputs
+
+    info = ct.parse_redis_memory(db_outputs.REDIS_MEMORY)
+    assert info["used_memory"] == "1048576"
+    assert info["used_memory_human"] == "1.00M"
+    assert info["maxmemory"] == "1073741824"
+    assert info["maxmemory_human"] == "1.00G"
+    assert ct.parse_redis_memory("") == {
+        "used_memory": None, "used_memory_human": None,
+        "maxmemory": None, "maxmemory_human": None,
+    }
+
+
+def test_parse_redis_hit_rate():
+    """``INFO stats`` → hits/misses 与命中率（hits/(hits+misses)）。"""
+    from fixtures import db_outputs
+
+    stats = ct.parse_redis_hit_rate(db_outputs.REDIS_STATS)
+    assert stats["keyspace_hits"] == 980
+    assert stats["keyspace_misses"] == 20
+    assert stats["hit_rate"] == 980 / 1000
+    assert ct.parse_redis_hit_rate("") == {"keyspace_hits": 0, "keyspace_misses": 0, "hit_rate": None}
+
+
+def test_parse_redis_dbsize():
+    """``DBSIZE`` 的裸值 → int。"""
+    from fixtures import db_outputs
+
+    assert ct.parse_redis_dbsize(db_outputs.REDIS_DBSIZE) == 12345
+    assert ct.parse_redis_dbsize("") is None
+
+
+def test_parse_redis_slowlog():
+    """``SLOWLOG GET 10`` 的 CLI 嵌套数组 → [{id, timestamp, duration_usec, command}]。"""
+    from fixtures import db_outputs
+
+    entries = ct.parse_redis_slowlog(db_outputs.REDIS_SLOWLOG)
+    assert len(entries) == 2
+    assert entries[0] == {
+        "id": 6, "timestamp": 1730000000, "duration_usec": 12345,
+        "command": ["SET", "foo", "bar"],
+    }
+    assert entries[1]["command"] == ["GET", "session:abc"]
+    assert entries[1]["duration_usec"] == 6789
+    assert ct.parse_redis_slowlog("") == []

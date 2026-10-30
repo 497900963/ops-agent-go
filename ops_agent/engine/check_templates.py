@@ -18,8 +18,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 Layer = Literal["business", "middleware", "system"]
 
@@ -321,6 +322,222 @@ def render_template(template: "CheckTemplate", *, host: str, port: str, database
     return render_command(template.command, host=host, port=port, database=database)
 
 
+# ------------------------------------------------------- 中间件输出解析（t_10b04ab7）
+# 模板命令的裸输出 → 结构化事实。纯函数、无副作用；解析失败返回 ``None`` / 空值，
+# 不抛异常（一次解析失败不炸整条排查）。LLM 与时间线复用同一口径，避免「谁看都一样」。
+#
+# 各解析器针对的目标命令（输出格式见对应 fixtures，来源：官方文档 / 真实采集片段）：
+
+#: MySQL ``SHOW GLOBAL STATUS/VARIABLES`` 的 ``Variable_name<TAB>Value`` 行
+_MYSQL_KV_LINE = re.compile(r"^(?P<key>[^\t]+?)\t(?P<value>\S.*?)\s*$")
+#: PostgreSQL ``-Atc`` 未对齐输出：``state|count``
+_PG_STATE_LINE = re.compile(r"^(?P<state>.+?)\|(?P<count>\d+)\s*$")
+#: PostgreSQL ``-Atc`` 未对齐输出：``duration|query``（query 只取第一个 ``|`` 之后）
+_PG_QUERY_LINE = re.compile(r"^(?P<dur>.+?)\|(?P<query>.*)$")
+#: Redis ``INFO`` 的 ``key:value``（``# Section`` 行不含冒号，天然跳过）
+_REDIS_KV_LINE = re.compile(r"^(?P<key>[^:#]+?):(?P<value>.*)$")
+#: Redis ``SLOWLOG GET`` 的 CLI 嵌套数组：顶层 ``N) 1) (integer) id``
+_SLOWLOG_ENTRY = re.compile(r"^(\d+)\)\s+1\)\s+\(integer\)\s+(\d+)")
+#: Redis ``SLOWLOG GET`` 的 ``N) (integer) v`` 子字段（id/timestamp/duration）
+_SLOWLOG_INT = re.compile(r"^(\d+)\)\s+\(integer\)\s+(\d+)")
+#: Redis ``SLOWLOG GET`` 的命令参数：``4) 1) "cmd"`` 与后续 ``2) "arg"``
+_SLOWLOG_ARG = re.compile(r'^\d+\)\s+(?:\d+\)\s+)?"(.*)"$')
+
+
+def _mysql_kv(output: str) -> dict[str, str]:
+    """MySQL ``SHOW GLOBAL STATUS/VARIABLES`` 输出 → ``{变量名: 值}``。"""
+    out: dict[str, str] = {}
+    for line in output.splitlines():
+        match = _MYSQL_KV_LINE.match(line)
+        if match:
+            out[match.group("key")] = match.group("value")
+    return out
+
+
+def parse_mysql_connections(output: str) -> int | None:
+    """``SHOW GLOBAL STATUS LIKE \"Threads_connected\"`` → 当前连接数。"""
+    try:
+        return int(_mysql_kv(output)["Threads_connected"])
+    except (KeyError, ValueError):
+        return None
+
+
+def parse_mysql_max_connections(output: str) -> int | None:
+    """``SHOW GLOBAL VARIABLES LIKE \"max_connections\"`` → 连接上限。"""
+    try:
+        return int(_mysql_kv(output)["max_connections"])
+    except (KeyError, ValueError):
+        return None
+
+
+def parse_mysql_slow_queries(output: str) -> int | None:
+    """``SHOW GLOBAL STATUS LIKE \"Slow_queries\"`` → 慢查询累计。"""
+    try:
+        return int(_mysql_kv(output)["Slow_queries"])
+    except (KeyError, ValueError):
+        return None
+
+
+def parse_mysql_processlist(output: str) -> list[dict[str, str]]:
+    """``SHOW FULL PROCESSLIST`` → 每行连接（Id/User/Host/db/Command/Time/State/Info）。
+
+    ``-e`` 输出首行是表头，之后每行一条连接；字段按 ``\\t`` 分隔。
+    """
+    rows: list[dict[str, str]] = []
+    lines = output.splitlines()
+    if not lines:
+        return rows
+    header = [part.strip() for part in lines[0].split("\t")]
+    for line in lines[1:]:
+        parts = [part.strip() for part in line.split("\t")]
+        if len(parts) < len(header) or not parts[0]:
+            continue
+        rows.append(dict(zip(header, parts, strict=False)))
+    return rows
+
+
+def parse_pg_count(output: str) -> int | None:
+    """``SELECT count(*)`` / ``SELECT 1`` 的裸值（``-Atc`` 未对齐）→ int。"""
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return int(line)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_pg_connectivity(output: str) -> bool:
+    """``SELECT 1`` 回 ``1`` 即连通。"""
+    return parse_pg_count(output) == 1
+
+
+def parse_pg_connection_states(output: str) -> dict[str, int]:
+    """``SELECT state,count(*) FROM pg_stat_activity GROUP BY 1`` → ``{state: count}``。"""
+    out: dict[str, int] = {}
+    for line in output.splitlines():
+        match = _PG_STATE_LINE.match(line)
+        if match:
+            try:
+                out[match.group("state")] = int(match.group("count"))
+            except ValueError:
+                continue
+    return out
+
+
+def parse_pg_active_queries(output: str) -> list[tuple[str, str]]:
+    """``SELECT now()-query_start, query ... LIMIT 5`` → ``[(耗时, SQL)]``。"""
+    out: list[tuple[str, str]] = []
+    for line in output.splitlines():
+        match = _PG_QUERY_LINE.match(line)
+        if match:
+            dur = match.group("dur").strip()
+            query = match.group("query").strip()
+            if query:
+                out.append((dur, query))
+    return out
+
+
+def _redis_info(output: str) -> dict[str, str]:
+    """Redis ``INFO`` 输出 → ``{key: value}``。"""
+    out: dict[str, str] = {}
+    for line in output.splitlines():
+        match = _REDIS_KV_LINE.match(line)
+        if match:
+            out[match.group("key")] = match.group("value").strip()
+    return out
+
+
+def parse_redis_memory(output: str) -> dict[str, str | None]:
+    """``INFO memory`` → 关键内存指标（used / max，raw 与 human 两版）。"""
+    info = _redis_info(output)
+    return {
+        "used_memory": info.get("used_memory"),
+        "used_memory_human": info.get("used_memory_human"),
+        "maxmemory": info.get("maxmemory"),
+        "maxmemory_human": info.get("maxmemory_human"),
+    }
+
+
+def parse_redis_hit_rate(output: str) -> dict[str, int | float | None]:
+    """``INFO stats`` → keyspace_hits/misses 与命中率（hits/(hits+misses)）。"""
+    info = _redis_info(output)
+
+    def _int(key: str) -> int | None:
+        try:
+            return int(info.get(key, "0"))
+        except ValueError:
+            return None
+
+    hits = _int("keyspace_hits")
+    misses = _int("keyspace_misses")
+    rate: float | None = None
+    if hits is not None and misses is not None and (hits + misses) > 0:
+        rate = hits / (hits + misses)
+    return {"keyspace_hits": hits, "keyspace_misses": misses, "hit_rate": rate}
+
+
+def parse_redis_dbsize(output: str) -> int | None:
+    """``DBSIZE`` 的裸值 → int。"""
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return int(line)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_redis_slowlog(output: str) -> list[dict[str, Any]]:
+    """``SLOWLOG GET 10`` 的 CLI 嵌套数组 → ``[{id, timestamp, duration_usec, command}]``。
+
+    形如：:
+
+        1) 1) (integer) 6
+           2) (integer) 1730000000
+           3) (integer) 12345
+           4) 1) "SET"
+              2) "foo"
+              3) "bar"
+    """
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        entry = _SLOWLOG_ENTRY.match(stripped)
+        if entry:
+            if current is not None:
+                entries.append(current)
+            current = {
+                "id": int(entry.group(2)),
+                "timestamp": None,
+                "duration_usec": None,
+                "command": [],
+            }
+            continue
+        if current is None:
+            continue
+        sub = _SLOWLOG_INT.match(stripped)
+        if sub is not None:
+            if sub.group(1) == "2":
+                current["timestamp"] = int(sub.group(2))
+            elif sub.group(1) == "3":
+                current["duration_usec"] = int(sub.group(2))
+            continue
+        arg = _SLOWLOG_ARG.match(stripped)
+        if arg:
+            current["command"].append(arg.group(1))
+    if current is not None:
+        entries.append(current)
+    return entries
+
+
 __all__ = [
     "CHECK_TEMPLATE_BY_KEY",
     "CHECK_TEMPLATES",
@@ -333,4 +550,16 @@ __all__ = [
     "READONLY_TEMPLATES",
     "render_command",
     "render_template",
+    "parse_mysql_connections",
+    "parse_mysql_max_connections",
+    "parse_mysql_slow_queries",
+    "parse_mysql_processlist",
+    "parse_pg_count",
+    "parse_pg_connectivity",
+    "parse_pg_connection_states",
+    "parse_pg_active_queries",
+    "parse_redis_memory",
+    "parse_redis_hit_rate",
+    "parse_redis_dbsize",
+    "parse_redis_slowlog",
 ]
