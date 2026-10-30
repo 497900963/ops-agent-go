@@ -246,6 +246,30 @@ CHECK_TEMPLATES: tuple[CheckTemplate, ...] = (
         readonly=True,
         interpretation="看 LISTEN 的端口与进程：业务端口没在听 → 服务没起来或绑错地址。",
     ),
+    # ---------------------------------------------- 业务层·日志读取与检索（卡 t_65515e45）
+    # 日志路径来自服务资产 services.log_paths（B1，t_d2700c9e）；这里只给命令骨架，
+    # {path} / {n} / {pattern} 在执行前由 :func:`render_log_read` 渲染。**pattern 只能从
+    # :data:`LOG_PATTERNS` 预置的几条里选**——不接受模型自由填正则（注入面：一条恶意正则
+    # 进 grep -E 会走到执行器）。命令只读（tail / grep 都在白名单），不弹审批卡。
+    CheckTemplate(
+        key="business_log_tail",
+        title="业务日志读尾",
+        layer="business",
+        command="tail -n {n} {path}",
+        keywords=("日志", "log", "异常", "exception", "堆栈", "traceback", "500", "报错"),
+        readonly=True,
+        interpretation="读业务日志尾部 N 行：异常堆栈通常在最新一段，读尾即可定位最近一次报错的类型与栈帧。",
+    ),
+    CheckTemplate(
+        key="business_log_grep",
+        title="业务日志检索异常",
+        layer="business",
+        command='grep -n -E "{pattern}" {path} | tail -n 200',
+        keywords=("日志", "log", "异常", "exception", "堆栈", "traceback", "error", "fatal"),
+        readonly=True,
+        interpretation="按预置 pattern 检索异常关键字（Exception/ERROR/FATAL/panic/Traceback/业务栈帧），"
+        "命中行带行号、截尾 200 行；pattern 只从预置选，不接受模型自填正则。",
+    ),
     # ---------------------------------------------------------------- 处置建议（需审批）
     CheckTemplate(
         key="fix_clean_old_gz",
@@ -320,6 +344,72 @@ def render_command(command: str, *, host: str, port: str, database: str | None =
 def render_template(template: "CheckTemplate", *, host: str, port: str, database: str | None = None) -> str:
     """渲染一条模板的命令（等价于 :func:`render_command` 作用于 ``template.command``）。"""
     return render_command(template.command, host=host, port=port, database=database)
+
+
+# --------------------------------------------------------- 业务层日志模板渲染（t_65515e45）
+#
+# 日志读取 / 检索模板的 ``{path}`` / ``{n}`` / ``{pattern}`` 占位在这里渲染。
+# 安全口径（卡 t_65515e45 验收点）：
+# - **pattern 只能从 :data:`LOG_PATTERNS` 预置的几条里选**——按名字取，绝不接受调用方 /
+#   模型直接传一个正则字符串。一条自由正则进 ``grep -E`` 就是注入面（回溯爆炸 / 命中
+#   全盘）。取不到名字 → ValueError，不退化成「放行裸 pattern」。
+# - ``path`` 一律 ``shlex.quote`` 后再拼（路径是数据，不是命令）；``n`` 收一道范围。
+
+
+import shlex
+
+#: 业务日志检索的预置 pattern（卡 t_65515e45）：只允许这几条，按名字取，不接受模型自由填正则。
+#: 每条都是固定正则字符串，覆盖 Java / Python / Node / 通用异常关键字与「业务栈帧」特征。
+LOG_PATTERNS: dict[str, str] = {
+    "exceptions": r"Exception|ERROR|FATAL|panic|Traceback|at [a-z]",
+    "java_stack": r"(?:Exception|Error|Caused by:|at [\w.$]+\([\w.]+:\d+\))",
+    "python_traceback": r"(?:Traceback|File \".+?\", line \d+|[A-Za-z_]+Error:)",
+}
+
+#: 默认检索 pattern（``mine_logs`` 不指定时用）：覆盖四类异常关键字 + 业务栈帧特征。
+DEFAULT_LOG_PATTERN = "exceptions"
+
+#: 日志读尾的行数范围（与 :data:`ops_agent.engine.tools.MAX_READ_LINES` 同口径，读日志够用即可）
+LOG_TAIL_MIN_LINES = 1
+LOG_TAIL_MAX_LINES = 2000
+
+
+def render_log_read(
+    template: "CheckTemplate",
+    *,
+    path: str,
+    n: int = 200,
+    pattern_name: str = DEFAULT_LOG_PATTERN,
+) -> str:
+    """渲染一条业务日志模板的命令（``business_log_tail`` / ``business_log_grep``）。
+
+    - ``business_log_tail`` → ``tail -n {n} {path}``；
+    - ``business_log_grep`` → ``grep -n -E "{pattern}" {path} | tail -n 200``，
+      ``pattern`` 按 ``pattern_name`` 从 :data:`LOG_PATTERNS` 取（取不到抛 ValueError）。
+
+    ``path`` 经 ``shlex.quote``、``n`` 收在 ``LOG_TAIL_MIN_LINES..LOG_TAIL_MAX_LINES``。
+    其它模板（非业务日志模板）传进来抛 ValueError——本函数只渲染这两条。
+    """
+    raw_path = (path or "").strip()
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError(f"日志路径不合法：{raw_path!r}")
+    if len(raw_path) > 1024:
+        raise ValueError(f"日志路径过长（{len(raw_path)} 字符），未渲染")
+    lines = int(n)
+    if not LOG_TAIL_MIN_LINES <= lines <= LOG_TAIL_MAX_LINES:
+        raise ValueError(f"行数超出范围（{LOG_TAIL_MIN_LINES}..{LOG_TAIL_MAX_LINES}）：{lines}")
+    quoted = shlex.quote(raw_path)
+    if template.key == "business_log_tail":
+        return f"tail -n {lines} {quoted}"
+    if template.key == "business_log_grep":
+        try:
+            pattern = LOG_PATTERNS[pattern_name]
+        except KeyError as exc:
+            raise ValueError(
+                f"未知的日志 pattern 名 {pattern_name!r}，只能取 {sorted(LOG_PATTERNS)}"
+            ) from exc
+        return f'grep -n -E {shlex.quote(pattern)} {quoted} | tail -n 200'
+    raise ValueError(f"render_log_read 只渲染业务日志模板，收到 {template.key!r}")
 
 
 # ------------------------------------------------------- 中间件输出解析（t_10b04ab7）
@@ -550,6 +640,9 @@ __all__ = [
     "READONLY_TEMPLATES",
     "render_command",
     "render_template",
+    "render_log_read",
+    "LOG_PATTERNS",
+    "DEFAULT_LOG_PATTERN",
     "parse_mysql_connections",
     "parse_mysql_max_connections",
     "parse_mysql_slow_queries",
