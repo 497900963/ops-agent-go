@@ -1236,3 +1236,37 @@ def test_redact_off_is_marked_on_every_llm_call_step(env, monkeypatch):
 
     check = [s for s in snapshot["steps"] if s["action"] == diagnose.STEP_CHECK][0]
     assert SENSITIVE_PHONE in check["output"]
+
+
+# ============================================================ probe_http（看板卡 t_10b04ab7）
+
+
+def test_probe_http_registered_in_three_places():
+    """probe_http 在 TOOLS / ACTIONS_DOC / ALLOWED_ACTIONS 三处口径一致。"""
+    assert "probe_http" in [name for name, _, _ in tools.TOOLS]
+    assert "probe_http" in prompts.ACTIONS_DOC
+    assert "probe_http" in ALLOWED_ACTIONS
+    # 提示词动作列表与解析白名单仍逐字一致（既有测试覆盖全量，这里不重复）
+    assert set(ALLOWED_ACTIONS) == set(prompts.ACTIONS_DOC.split(" / "))
+
+
+def test_parse_decision_accepts_probe_http_with_url():
+    """probe_http 必须带 url；server_id 可选。"""
+    outcome = parse_decision(
+        '{"action": "probe_http", "args": {"url": "http://127.0.0.1:8000/opsapi/health", "server_id": 1}, "reason": "看健康地址"}'
+    )
+    assert outcome.ok is True
+    assert outcome.action == "probe_http"
+    assert outcome.args == {"url": "http://127.0.0.1:8000/opsapi/health", "server_id": 1}
+
+
+def test_parse_decision_rejects_probe_http_without_url():
+    """probe_http 缺 url / 带未知字段 → 解析失败（不猜一个默认 URL 去执行）。"""
+    for text in (
+        '{"action": "probe_http", "args": {}, "reason": "缺 url"}',
+        '{"action": "probe_http", "args": {"url": ""}, "reason": "url 空"}',
+        '{"action": "probe_http", "args": {"url": "http://x", "scheme": "https"}, "reason": "未知字段"}',
+    ):
+        outcome = parse_decision(text)
+        assert outcome.ok is False
+        assert outcome.problem

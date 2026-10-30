@@ -112,8 +112,10 @@ MAX_REASON_CHARS = 300
 CARD_ACTIONS: tuple[str, ...] = ("run_readonly", "read_file", "kb_search", "propose_fix", "finish")
 #: t_3e93b993 加的机器发现工具：无参数、不执行任何命令，同样允许模型自己决定调用
 DISCOVERY_ACTIONS: tuple[str, ...] = ("list_servers",)
-#: 解析白名单（比验收标准的五个多一个无副作用的发现工具）
-ALLOWED_ACTIONS: tuple[str, ...] = CARD_ACTIONS + DISCOVERY_ACTIONS
+#: t_10b04ab7 加的 HTTP 健康探测：只读、只 GET、不弹审批卡（只读检查同一口径）
+PROBE_ACTIONS: tuple[str, ...] = ("probe_http",)
+#: 解析白名单（比验收标准的五个多一个无副作用的发现工具 + 一个健康探测工具）
+ALLOWED_ACTIONS: tuple[str, ...] = CARD_ACTIONS + DISCOVERY_ACTIONS + PROBE_ACTIONS
 
 #: ``args`` 里允许的字段：字段名 → (类型, 是否必填)
 _ARG_TYPES: dict[str, tuple[type, bool]] = {
@@ -124,6 +126,7 @@ _ARG_TYPES: dict[str, tuple[type, bool]] = {
     "risk": (str, False),
     "report": (str, False),
     "server_id": (int, False),
+    "url": (str, False),
 }
 
 #: 每个动作的必填字段
@@ -134,6 +137,7 @@ _REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
     "propose_fix": ("command",),
     "finish": (),
     "list_servers": (),
+    "probe_http": ("url",),
 }
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)

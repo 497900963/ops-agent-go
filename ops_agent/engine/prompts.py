@@ -34,7 +34,9 @@ __all__ = [
 ]
 
 #: 输出格式里允许的动作（文案与 :data:`ops_agent.engine.planner_llm.ALLOWED_ACTIONS` 同一口径）
-ACTIONS_DOC = "run_readonly / read_file / kb_search / propose_fix / finish / list_servers"
+ACTIONS_DOC = (
+    "run_readonly / read_file / kb_search / propose_fix / finish / list_servers / probe_http"
+)
 
 #: 第 1 段：角色
 ROLE_SECTION = """# 角色

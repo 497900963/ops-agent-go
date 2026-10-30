@@ -112,6 +112,120 @@ CHECK_TEMPLATES: tuple[CheckTemplate, ...] = (
         readonly=True,
         interpretation="按 CPU 占用降序的进程前 6：定位是哪个进程把负载顶上去。",
     ),
+    # ---------------------------------------------- 中间件·数据库与外部（t_10b04ab7）
+    # 命令一律只含 host/port/库名，口令走环境变量（MYSQL_PWD / PGPASSWORD / REDISCLI_AUTH），
+    # 绝不把密码写进命令（会进 task_steps）。host/port 由资产或模型渲染后填入。
+    # ---------------------------------------------------------- MySQL
+    CheckTemplate(
+        key="middleware_mysql_connections",
+        title="MySQL 连接数",
+        layer="middleware",
+        command="mysql --connect-timeout=5 -h {host} -P {port} -e 'SHOW GLOBAL STATUS LIKE \"Threads_connected\"'",
+        keywords=("mysql", "数据库", "连接数", "连不上", "too many connections", "threads_connected"),
+        readonly=True,
+        interpretation="看 Threads_connected（当前连接）与 max_connections（上限）：接近上限即连接打满，新连接被拒。",
+    ),
+    CheckTemplate(
+        key="middleware_mysql_max_connections",
+        title="MySQL 最大连接",
+        layer="middleware",
+        command="mysql --connect-timeout=5 -h {host} -P {port} -e 'SHOW GLOBAL VARIABLES LIKE \"max_connections\"'",
+        keywords=("mysql", "数据库", "连接数", "too many connections", "max_connections"),
+        readonly=True,
+        interpretation="看 max_connections：上限调得太低同样会连不上（配合 Threads_connected 判是否打满）。",
+    ),
+    CheckTemplate(
+        key="middleware_mysql_processlist",
+        title="MySQL 当前连接列表",
+        layer="middleware",
+        command="mysql --connect-timeout=5 -h {host} -P {port} -e 'SHOW FULL PROCESSLIST' | head -20",
+        keywords=("mysql", "数据库", "连接数", "慢", "卡", "processlist"),
+        readonly=True,
+        interpretation="看当前连接都在干什么：大量 Sleep 是连接池未释放，长 Query 是慢 SQL 在拖库。",
+    ),
+    CheckTemplate(
+        key="middleware_mysql_slow_queries",
+        title="MySQL 慢查询累计",
+        layer="middleware",
+        command="mysql --connect-timeout=5 -h {host} -P {port} -e 'SHOW GLOBAL STATUS LIKE \"Slow_queries\"'",
+        keywords=("mysql", "数据库", "慢查询", "慢", "卡", "slow"),
+        readonly=True,
+        interpretation="看 Slow_queries 累计值：持续走高说明有慢 SQL 堆积，需要开慢查询日志定位具体语句。",
+    ),
+    # ---------------------------------------------------------- PostgreSQL
+    CheckTemplate(
+        key="middleware_pg_connectivity",
+        title="PostgreSQL 连通性",
+        layer="middleware",
+        command="psql -h {host} -p {port} -Atc 'SELECT 1'",
+        keywords=("postgres", "postgresql", "数据库", "连不上", "pg"),
+        readonly=True,
+        interpretation="SELECT 1 能回 1 即连通；连不上时看报错（认证失败 / 连接拒绝 / 超时）定位。",
+    ),
+    CheckTemplate(
+        key="middleware_pg_connections",
+        title="PostgreSQL 连接数",
+        layer="middleware",
+        command="psql -h {host} -p {port} -Atc \"SELECT count(*) FROM pg_stat_activity\"",
+        keywords=("postgres", "postgresql", "数据库", "连接数", "连不上", "too many connections"),
+        readonly=True,
+        interpretation="看 pg_stat_activity 当前连接总数：接近 max_connections 即打满，新连接被拒。",
+    ),
+    CheckTemplate(
+        key="middleware_pg_connection_states",
+        title="PostgreSQL 连接状态分组",
+        layer="middleware",
+        command="psql -h {host} -p {port} -Atc \"SELECT state,count(*) FROM pg_stat_activity GROUP BY 1\"",
+        keywords=("postgres", "postgresql", "数据库", "连接数", "卡", "慢", "idle", "active"),
+        readonly=True,
+        interpretation="按 state 分组：active 多是在跑查询，idle in transaction 多是事务未提交在占连接。",
+    ),
+    CheckTemplate(
+        key="middleware_pg_active_queries",
+        title="PostgreSQL 活跃查询",
+        layer="middleware",
+        command="psql -h {host} -p {port} -Atc \"SELECT now()-query_start, query FROM pg_stat_activity WHERE state='active' ORDER BY 1 DESC LIMIT 5\"",
+        keywords=("postgres", "postgresql", "数据库", "慢查询", "慢", "卡", "active"),
+        readonly=True,
+        interpretation="列出运行最久的 5 条活跃查询与已耗时：耗时长即慢 SQL，是库被拖住的直接证据。",
+    ),
+    # ---------------------------------------------------------- Redis
+    CheckTemplate(
+        key="middleware_redis_memory",
+        title="Redis 内存",
+        layer="middleware",
+        command="redis-cli -h {host} -p {port} INFO memory",
+        keywords=("redis", "内存", "吃满", "oom", "maxmemory"),
+        readonly=True,
+        interpretation="看 used_memory_human / maxmemory：used 接近 maxmemory 即内存打满，写开始被拒。",
+    ),
+    CheckTemplate(
+        key="middleware_redis_hit_rate",
+        title="Redis 命中率",
+        layer="middleware",
+        command="redis-cli -h {host} -p {port} INFO stats",
+        keywords=("redis", "命中率", "慢", "缓存", "hit", "miss"),
+        readonly=True,
+        interpretation="看 keyspace_hits / keyspace_misses：命中率低说明缓存穿透或过期，热数据没进缓存。",
+    ),
+    CheckTemplate(
+        key="middleware_redis_dbsize",
+        title="Redis 键数量",
+        layer="middleware",
+        command="redis-cli -h {host} -p {port} DBSIZE",
+        keywords=("redis", "键", "内存", "吃满", "dbsize"),
+        readonly=True,
+        interpretation="看当前库键总数：异常增长或骤减都值得警惕（配合内存判断是否在膨胀）。",
+    ),
+    CheckTemplate(
+        key="middleware_redis_slowlog",
+        title="Redis 慢查询",
+        layer="middleware",
+        command="redis-cli -h {host} -p {port} SLOWLOG GET 10",
+        keywords=("redis", "慢查询", "慢", "卡", "slowlog"),
+        readonly=True,
+        interpretation="看最近 10 条慢命令与耗时：执行时间超阈值即慢，定位是哪些命令在拖慢 Redis。",
+    ),
     # ---------------------------------------------------------------- 业务层
     CheckTemplate(
         key="business_failed_units",
@@ -182,6 +296,31 @@ COMMAND_TO_TEMPLATE: dict[str, CheckTemplate] = {
 #: 只读检查的命令集合（图 / 工具层判定「这是已知检查」用）
 READONLY_COMMANDS: frozenset[str] = frozenset(template.command for template in READONLY_TEMPLATES)
 
+
+# ----------------------------------------------------------------- 占位渲染
+# 看板卡 t_10b04ab7：中间件数据库模板带 ``{host}`` / ``{port}`` 占位（命令里不出现密码，
+# 口令走环境变量 MYSQL_PWD / PGPASSWORD / REDISCLI_AUTH）。渲染发生在执行前——
+# host/port 来自资产（service_links / services.health_url，卡 t_d2700c9e）或模型手填。
+# C1（t_a37aa9af）的渲染器合入后并入其统一口径；此处为最小占位替换，保证本卡模板可判只读。
+
+
+def render_command(command: str, *, host: str, port: str, database: str | None = None) -> str:
+    """把模板命令里的 ``{host}`` / ``{port}`` / ``{database}`` 占位替换为具体值。
+
+    只替换这三个已知占位符；其余 ``{`` 一律保留（模板命令是受控文本，不含别的花括号）。
+    """
+    table = {"host": str(host), "port": str(port), "database": database or ""}
+    rendered = command
+    for name, value in table.items():
+        rendered = rendered.replace("{%s}" % name, value)
+    return rendered
+
+
+def render_template(template: "CheckTemplate", *, host: str, port: str, database: str | None = None) -> str:
+    """渲染一条模板的命令（等价于 :func:`render_command` 作用于 ``template.command``）。"""
+    return render_command(template.command, host=host, port=port, database=database)
+
+
 __all__ = [
     "CHECK_TEMPLATE_BY_KEY",
     "CHECK_TEMPLATES",
@@ -192,4 +331,6 @@ __all__ = [
     "Layer",
     "READONLY_COMMANDS",
     "READONLY_TEMPLATES",
+    "render_command",
+    "render_template",
 ]
