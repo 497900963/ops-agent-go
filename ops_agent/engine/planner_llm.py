@@ -32,6 +32,7 @@ import asyncio
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
@@ -45,6 +46,7 @@ from ..llm import Completion, Timeouts, Usage, make_adapter
 
 __all__ = [
     "STEP_LLM_CALL",
+    "STEP_PLAN_UPDATE",
     "PARSE_FINISH_MARKER",
     "UNCONVERGED_MARKER",
     "CONTEXT_TRIM_MARKER",
@@ -52,6 +54,8 @@ __all__ = [
     "DEFAULT_MAX_STEPS",
     "MAX_STEPS_HARD_CAP",
     "MAX_PARSE_RETRIES",
+    "MAX_APPEND_STEPS",
+    "APPEND_KINDS",
     "DEFAULT_CONTEXT_BUDGET_CHARS",
     "DEFAULT_STEP_SUMMARY_CHARS",
     "PLANNER_MAX_TOKENS",
@@ -75,6 +79,8 @@ __all__ = [
 
 #: planner 自己的时间线步骤类型（不新增数据库列：``task_steps.action`` 是自由文本）
 STEP_LLM_CALL = "llm_call"
+#: 计划追加事件的时间线步骤类型（看板卡 t_c88e8c8d：append_steps 的记录）
+STEP_PLAN_UPDATE = "plan_update"
 
 #: 解析失败 / 模型不可用时收尾的标记（验收标准点名；不再回退规则表）
 PARSE_FINISH_MARKER = "解析失败收尾"
@@ -82,6 +88,11 @@ PARSE_FINISH_MARKER = "解析失败收尾"
 UNCONVERGED_MARKER = "未收敛"
 #: 上下文超预算裁剪时的标记
 CONTEXT_TRIM_MARKER = "上下文裁剪"
+
+#: 单次 append_steps 最多追加几步（看板卡 t_c88e8c8d：1..5 步，超限拒绝）
+MAX_APPEND_STEPS = 5
+#: 追加步骤的合法 kind 取值（check = 直接跑 shell 命令；read = 读文件尾巴）
+APPEND_KINDS: tuple[str, ...] = ("check", "read")
 
 #: 循环上限：一次排查最多让模型决策多少步
 MAX_STEPS_ENV = "OPS_AGENT_MAX_STEPS"
@@ -109,14 +120,16 @@ LLM_JOIN_TIMEOUT_SECONDS = 240.0
 MAX_REASON_CHARS = 300
 
 #: 验收标准点名的动作集合
-CARD_ACTIONS: tuple[str, ...] = ("run_readonly", "read_file", "kb_search", "propose_fix", "finish")
+CARD_ACTIONS: tuple[str, ...] = (
+    "run_readonly", "read_file", "kb_search", "propose_fix", "finish", "append_steps",
+)
 #: t_3e93b993 加的机器发现工具：无参数、不执行任何命令，同样允许模型自己决定调用
 DISCOVERY_ACTIONS: tuple[str, ...] = ("list_servers",)
 #: t_10b04ab7 加的 HTTP 健康探测：只读、只 GET、不弹审批卡（只读检查同一口径）
 PROBE_ACTIONS: tuple[str, ...] = ("probe_http",)
 #: t_65515e45 加的业务日志异常挖掘：只读读尾、pattern 只从预置选、不弹审批卡
 BUSINESS_ACTIONS: tuple[str, ...] = ("mine_logs",)
-#: 解析白名单（比验收标准的五个多发现工具 / 健康探测 / 业务日志挖掘）
+#: 解析白名单（比验收标准的五个多发现工具 / 健康探测 / 业务日志挖掘；append_steps 在 CARD_ACTIONS 内）
 ALLOWED_ACTIONS: tuple[str, ...] = CARD_ACTIONS + DISCOVERY_ACTIONS + PROBE_ACTIONS + BUSINESS_ACTIONS
 
 #: ``args`` 里允许的字段：字段名 → (类型, 是否必填)
@@ -129,6 +142,8 @@ _ARG_TYPES: dict[str, tuple[type, bool]] = {
     "report": (str, False),
     "server_id": (int, False),
     "url": (str, False),
+    "steps": (list, False),
+    "reason": (str, False),
 }
 
 #: 每个动作的必填字段
@@ -141,6 +156,7 @@ _REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
     "list_servers": (),
     "probe_http": ("url",),
     "mine_logs": ("path",),
+    "append_steps": ("steps",),
 }
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
@@ -276,6 +292,11 @@ def _normalize_args(action: str, args: Any) -> tuple[dict[str, Any] | None, str 
             payload[name] = str(value).strip()
             if not payload[name]:
                 return None, f"{name} 不能为空字符串"
+        elif kind is list:
+            normalized, problem = _normalize_append_steps(value)
+            if problem is not None:
+                return None, problem
+            payload[name] = normalized
         else:  # int：bool 也算不合格（isinstance(True, int) 是 True）
             if isinstance(value, bool) or not isinstance(value, int):
                 return None, f"{name} 必须是整数（收到 {value!r}）"
@@ -286,6 +307,38 @@ def _normalize_args(action: str, args: Any) -> tuple[dict[str, Any] | None, str 
     if action == "list_servers" and payload:
         return None, "list_servers 不需要参数（args 传空对象）"
     return payload, None
+
+
+def _normalize_append_steps(value: Any) -> tuple[list[dict[str, Any]], str | None]:
+    """append_steps 的 ``steps`` 校验：1..5 条，每条有 title / command / kind（check|read）。
+
+    ``kind=check`` 的 ``command`` 是一条 shell 命令，``kind=read`` 的 ``command`` 是一个
+    文件路径（工具层拼成 ``tail -n``）。只校验结构与单条非空；「是否危险命令、是否
+    属于本任务机器、总量是否超预算」由 :meth:`LlmPlanner._validate_append_steps` 在
+    运行时校验（那些要看当前任务状态，纯解析函数不碰库）。
+    """
+    if not isinstance(value, list):
+        return [], "steps 必须是数组"
+    if not 1 <= len(value) <= MAX_APPEND_STEPS:
+        return [], f"单次只能追加 1..{MAX_APPEND_STEPS} 步（收到 {len(value)} 步）"
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, Mapping):
+            return [], f"第 {index} 步不是对象"
+        unknown = sorted(str(key) for key in item if key not in {"title", "command", "kind"})
+        if unknown:
+            return [], f"第 {index} 步有未知字段（{'、'.join(unknown)}），只能用 title / command / kind"
+        title = str(item.get("title") or "").strip()
+        command = str(item.get("command") or "").strip()
+        kind = str(item.get("kind") or "").strip()
+        if not title:
+            return [], f"第 {index} 步缺少 title"
+        if not command:
+            return [], f"第 {index} 步缺少 command"
+        if kind not in APPEND_KINDS:
+            return [], f"第 {index} 步 kind 不合法（{kind or '空'}），只能取 {' / '.join(APPEND_KINDS)}"
+        normalized.append({"title": title, "command": command, "kind": kind})
+    return normalized, None
 
 
 def parse_decision(text: str) -> ParseOutcome:
@@ -450,7 +503,10 @@ def status_text(
             f"- 最近一步「{last.get('command')}」命中危险规则，已转审批；"
             "客户未批准前不要重复提议同一条命令"
         )
-    lines.append("- 只读检查用 run_readonly / read_file，查知识库用 kb_search，危险操作只能 propose_fix，够了就 finish")
+    lines.append(
+        "- 只读检查用 run_readonly / read_file，查知识库用 kb_search；证据指向新方向用 append_steps "
+        "一次追加多步（1..5 步），危险操作只能 propose_fix，够了就 finish"
+    )
     return "\n".join(lines)
 
 
@@ -632,6 +688,10 @@ class LlmPlanner(StepwisePlanner):
         self.context_budget_chars = max(200, int(context_budget_chars))
         self.step_summary_chars = max(100, int(step_summary_chars))
         self.max_retries = max(0, int(max_retries))
+        # 计划可生长（看板卡 t_c88e8c8d）：模型一次 append_steps 追加多步，这里先缓存，
+        # 图每次 decide 取一步交给 act / propose 执行——走既有节点，不新增执行通道。
+        # 只在内存：崩溃重派后模型重新决策（图状态不加字段，检查点不含它）。
+        self._pending_steps: list[dict[str, Any]] = []
 
     @property
     def total_attempts(self) -> int:
@@ -672,10 +732,20 @@ class LlmPlanner(StepwisePlanner):
         observations: Sequence[Mapping[str, Any]],
         step_count: int,
     ) -> Decision:
-        """问一次模型：下一步做什么。超限则强制收尾，失败则收尾（不再回退规则表）。"""
+        """问一次模型：下一步做什么。超限则强制收尾，失败则收尾（不再回退规则表）。
+
+        计划可生长（看板卡 t_c88e8c8d）：模型一次 ``append_steps`` 追加多步后，这里先消化
+        还没执行的追加步骤——**不再问模型**，按序取一步交给既有 ``act`` / ``propose`` 节点
+        执行。走的是同一条执行通道，危险命令仍会被 ``propose_fix`` 的审批卡拦下。
+        """
         steps = list(observations or [])
         if int(step_count) >= self.max_steps:
             return self._force_finish(step_count)
+
+        # 计划可生长：已追加但还没执行的步骤，按序取一步执行（不新开执行通道）
+        if self._pending_steps:
+            step = self._pending_steps.pop(0)
+            return self._decision_for_step(step, attempts=0)
 
         context = build_context(description, steps, self.context_budget_chars, self.step_summary_chars)
         status = status_text(
@@ -725,6 +795,74 @@ class LlmPlanner(StepwisePlanner):
             duration_ms = int((time.monotonic() - started) * 1000)
             parsed = parse_decision(reply.text)
             if parsed.ok:
+                if parsed.action == "append_steps":
+                    # 计划可生长：先做运行时校验（机器归属 / 总量预算 / 危险命令改写），
+                    # 不合法则拒绝并留痕，然后像解析失败一样重试（模型看到拒绝原因再决策）。
+                    normalized, problem = self._validate_append_steps(parsed, steps, step_count)
+                    if problem is not None:
+                        # 拒绝 + 留痕：llm_call 记模型决策与拒绝原因，plan_update 记被拒的追加，
+                        # 然后像解析失败一样重试（模型看到拒绝原因再决策），任务不崩。
+                        last_problem = problem
+                        self._record_call(
+                            model=reply.model,
+                            protocol=reply.protocol,
+                            attempt=attempt,
+                            duration_ms=duration_ms,
+                            usage=reply.usage,
+                            action=parsed.action,
+                            reason=parsed.reason,
+                            problem=problem,
+                            dropped=context.dropped,
+                        )
+                        self._record_plan_update(
+                            reason=parsed.reason,
+                            source_step_id=self._source_step_id(steps),
+                            appended=list((parsed.args or {}).get("steps") or []),
+                            rejection=problem,
+                        )
+                        messages = [
+                            *messages,
+                            {"role": "assistant", "content": reply.text},
+                            {"role": "user", "content": prompts.repair_user_prompt(problem)},
+                        ]
+                        continue
+                    # 校验通过：落 llm_call（模型决策）→ 落 plan_update（计划生长事件）→
+                    # 缓存还没执行的追加步骤 → 返回第一步的决策（交给既有 act / propose 执行）。
+                    self._record_call(
+                        model=reply.model,
+                        protocol=reply.protocol,
+                        attempt=attempt,
+                        duration_ms=duration_ms,
+                        usage=reply.usage,
+                        action=parsed.action,
+                        reason=parsed.reason,
+                        dropped=context.dropped,
+                    )
+                    self._record_plan_update(
+                        reason=parsed.reason,
+                        source_step_id=self._source_step_id(steps),
+                        appended=normalized,
+                    )
+                    # 第一步直接返回执行，其余排队（decide 每次取一步，不新开执行通道）
+                    pending: list[dict[str, Any]] = []
+                    for item in normalized[1:]:
+                        entry = dict(item)
+                        entry["reason"] = parsed.reason
+                        pending.append(entry)
+                    self._pending_steps = pending
+                    first = dict(normalized[0])
+                    first["reason"] = parsed.reason
+                    return self._decision_for_step(
+                        first,
+                        attempts=attempt,
+                        model=reply.model,
+                        protocol=reply.protocol,
+                        input_tokens=reply.usage.input_tokens,
+                        output_tokens=reply.usage.output_tokens,
+                        duration_ms=duration_ms,
+                        dropped=context.dropped,
+                    )
+
                 decision = self._to_decision(parsed, reply, attempt, duration_ms, context)
                 self._record_call(
                     model=reply.model,
@@ -809,6 +947,204 @@ class LlmPlanner(StepwisePlanner):
             trimmed=context.trimmed,
             note=note,
         )
+
+    # --------------------------------------------------------------- 计划可生长（t_c88e8c8d）
+    def _task_server_ids(self, con) -> set[int]:
+        """本任务允许下钻的机器集合：``task_servers`` 多选清单 ∪ 任务绑定的起始机器。
+
+        ``task_servers`` 是客户选中的完整机器清单（t_7dd725ef）；起始机器（``tasks.server_id``）
+        永远属于本任务——多选时它就是第一台，单机任务时它就是那一台。老测试夹具只种
+        ``tasks.server_id`` 不种 ``task_servers``，把起始机器并进来，两种口径都不漏。
+        """
+        ids: set[int] = set()
+        try:
+            rows = con.execute(
+                "SELECT ts.server_id FROM task_servers ts "
+                "JOIN tasks t ON t.id = ts.task_id "
+                "WHERE ts.task_id = ? AND t.tenant_id = ?",
+                (int(self.ctx.task_id), int(self.ctx.tenant_id)),
+            ).fetchall()
+            for row in rows:
+                ids.add(int(row["server_id"]))
+        except sqlite3.Error:
+            ids = set()
+        if self.ctx.server_id is not None:
+            ids.add(int(self.ctx.server_id))
+        return ids
+
+    def _validate_append_steps(
+        self,
+        parsed: ParseOutcome,
+        observations: Sequence[Mapping[str, Any]],
+        step_count: int,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """运行时校验 ``append_steps``：机器归属 / 总量预算 / 危险命令改写。
+
+        返回 ``(normalized_steps, problem)``；``problem`` 非 None 表示**拒绝**（调用方留痕 +
+        像解析失败一样重试）。纯解析函数不碰库，这里才查当前任务状态：
+
+        - ``server_id`` 必须属于本任务（:meth:`_task_server_ids`），否则拒绝并说明；
+        - 已有 ``step_count`` 步 + 追加步数不得超过循环上限 ``max_steps``，否则拒绝；
+        - ``classify_command`` 判非只读的命令一律改写为 ``propose_fix``（沿用既有三层拦截，
+          不新开执行通道），改写标记带进时间线的 ``plan_update`` 步骤。
+        """
+        args = parsed.args or {}
+        steps = list(args.get("steps") or [])
+        server_id = args.get("server_id")
+
+        con = self.ctx.open()
+        try:
+            valid_ids = self._task_server_ids(con)
+        finally:
+            con.close()
+
+        if server_id is not None:
+            if isinstance(server_id, bool) or not isinstance(server_id, int):
+                return [], f"server_id 必须是整数（收到 {server_id!r}）"
+            if int(server_id) not in valid_ids:
+                listing = "、".join(str(sid) for sid in sorted(valid_ids)) or "无（本任务未绑定机器）"
+                return [], f"机器不属于本任务：id={server_id}；本任务可下钻的机器：{listing}"
+
+        if int(step_count) + len(steps) > self.max_steps:
+            return [], (
+                f"追加 {len(steps)} 步将超出循环上限 {self.max_steps} 步"
+                f"（当前已决策 {step_count} 步），拒绝追加"
+            )
+
+        normalized: list[dict[str, Any]] = []
+        for step in steps:
+            command = str(step.get("command") or "").strip()
+            entry = dict(step)
+            # 带 server_id 的追加：把目标机器写进每一步，执行时才会落在指定机器上
+            # （t_7dd725ef 多选口径），task_steps.server_id 才能写成实际机器（t_bfc066db）。
+            if server_id is not None:
+                entry["server_id"] = int(server_id)
+            # kind=read 的 command 是文件路径，工具层会拼成 ``tail -n``（只读）；只有
+            # kind=check 的 command 才是 shell 命令，才需要过 classify_command 的闸门。
+            # 否则裸路径会被判成「非只读白名单命令」，误把读日志改写成审批卡。
+            if str(step.get("kind") or "check") == "check":
+                dangerous, risk = diagnose.classify_command(command)
+                if dangerous:
+                    entry["rewritten"] = "propose_fix"
+                    entry["risk"] = risk or "该命令属于危险操作"
+            normalized.append(entry)
+        return normalized, None
+
+    def _decision_for_step(
+        self,
+        step: Mapping[str, Any],
+        *,
+        attempts: int,
+        model: str | None = None,
+        protocol: str | None = None,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        duration_ms: int = 0,
+        dropped: tuple[int, ...] = (),
+    ) -> Decision:
+        """一条追加步骤 → 决策（交给既有 ``act`` / ``propose`` 节点执行，不新开通道）。
+
+        危险命令已在 :meth:`_validate_append_steps` 改写为 ``propose_fix``；只读步骤按
+        ``kind`` 映射到 ``run_readonly``（shell 命令）或 ``read_file``（文件路径）。
+        ``attempts=0`` 表示这条决策不来自新模型调用（排队消化阶段），图里的 ``llm_calls``
+        账不能多记；模型信息（model / token）只随第一次追加决策带进来。
+        """
+        kind = str(step.get("kind") or "check")
+        command = str(step.get("command") or "").strip()
+        reason = str(step.get("reason") or "按计划追加执行（来源见 plan_update 步骤）")
+        args: dict[str, Any] = {}
+        server_id = step.get("server_id")
+        if server_id is not None:
+            args["server_id"] = int(server_id)
+        if step.get("rewritten") == "propose_fix":
+            args["command"] = command
+            args["risk"] = step.get("risk") or "该命令属于危险操作"
+            action = "propose_fix"
+        elif kind == "read":
+            args["path"] = command
+            action = "read_file"
+        else:
+            args["command"] = command
+            action = "run_readonly"
+        return Decision(
+            action=action,
+            args=args,
+            reason=reason,
+            model=model,
+            protocol=protocol,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            duration_ms=duration_ms,
+            attempts=attempts,
+            dropped=dropped,
+        )
+
+    def _source_step_id(self, observations: Sequence[Mapping[str, Any]]) -> int | None:
+        """触发本次下钻的「来源步骤」id：最近一条已执行观察的 ``task_steps.id``。
+
+        只按 ``seq`` 反查 id，不依赖 llm_call 与 plan_update 的落库先后——来源必须是
+        「模型看到的那条证据」，不是模型决策本身。
+        """
+        last_seq: int | None = None
+        for obs in reversed(list(observations)):
+            seq = obs.get("step_seq")
+            if seq is not None:
+                last_seq = int(seq)
+                break
+        if last_seq is None:
+            return None
+        con = self.ctx.open()
+        try:
+            row = con.execute(
+                "SELECT id FROM task_steps WHERE task_id = ? AND seq = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (int(self.ctx.task_id), last_seq),
+            ).fetchone()
+            return int(row["id"]) if row is not None else None
+        finally:
+            con.close()
+
+    def _record_plan_update(
+        self,
+        *,
+        reason: str,
+        source_step_id: int | None,
+        appended: Sequence[Mapping[str, Any]],
+        rejection: str | None = None,
+    ) -> dict[str, Any]:
+        """落一条 ``plan_update`` 步骤：记追加原因、来源 step_id、追加/拒绝了哪几步。
+
+        **不含命令输出**：只记标题、命令与 kind（以及危险改写标记），完整输出留在之后
+        各自执行的 ``check`` 步骤里，这里不复制。拒绝时 ``rejection`` 写明原因并留痕。
+        """
+        lines = [f"计划追加：{reason or '模型追加检查步骤'}"]
+        if source_step_id is not None:
+            lines.append(f"来源步骤：step_id={source_step_id}")
+        if rejection:
+            lines.append(f"结果：拒绝（{rejection}）")
+        else:
+            lines.append("追加步骤（按序执行）：")
+            for index, step in enumerate(appended, start=1):
+                kind = str(step.get("kind") or "check")
+                title = str(step.get("title") or "").strip()
+                command = str(step.get("command") or "").strip()
+                line = f"{index}. [{kind}] {title}：{command}"
+                if step.get("server_id") is not None:
+                    line += f"（机器 id={int(step['server_id'])}）"
+                if step.get("rewritten") == "propose_fix":
+                    line += f"（命中危险规则，已转 propose_fix 审批：{step.get('risk') or '危险操作'}）"
+                lines.append(line)
+        con = self.ctx.open()
+        try:
+            return tools.insert_step(
+                con,
+                task_id=self.ctx.task_id,
+                action=STEP_PLAN_UPDATE,
+                command=None,
+                output="\n".join(lines),
+            )
+        finally:
+            con.close()
 
     def _force_finish(self, step_count: int) -> Decision:
         """循环上限：不再调用模型，直接收尾并说明「未收敛」。"""
@@ -919,6 +1255,7 @@ def boot_text(*, max_steps: int, planner_line: str = "planner=llm") -> str:
             f"- {planner_line}",
             f"- 循环上限 {max_steps} 步（{MAX_STEPS_ENV} 可调）；超限强制收尾并标注「{UNCONVERGED_MARKER}」",
             f"- 每次模型调用落一条 llm_call 步骤（模型 / 耗时 / token 用量 / 决策），不记完整 prompt",
+            f"- 证据指向新方向用 append_steps 一次追加 1..{MAX_APPEND_STEPS} 步（各落一条 check 步骤 + 一条 plan_update 事件）",
             "- 危险操作只能走 propose_fix，未获客户批准不执行",
             f"- 模型输出解析失败重试 {MAX_PARSE_RETRIES} 次，仍失败则收尾（时间线标注「{PARSE_FINISH_MARKER}」，不再回退规则表）",
         ]

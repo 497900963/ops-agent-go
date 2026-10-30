@@ -619,3 +619,76 @@ def test_recording_keeps_going_when_the_directory_cannot_be_created(env, monkeyp
     engine.close()
 
     assert snapshot["status"] == diagnose.TASK_DONE    # 录制写不进去也不能把排查弄挂
+
+
+# ============================================================ 计划可生长（t_c88e8c8d）
+
+NGINX_502 = "127.0.0.1 - - [29/Oct/2026:10:00:00] \"GET / HTTP/1.1\" 502 582 \"-\" \"curl/8.0\""
+
+
+def _append(steps, *, reason="502 指向 upstream 超时，下钻上游与后端", server_id=None, **extra):
+    args = {"steps": [{"title": t, "command": c, "kind": k} for t, c, k in steps], **extra}
+    if server_id is not None:
+        args["server_id"] = server_id
+    return json.dumps({"action": "append_steps", "args": args, "reason": reason}, ensure_ascii=False)
+
+
+def test_record_then_replay_round_trip_reproduces_the_append_steps_trace(env, monkeypatch):
+    """录制 → 回放闭环含 append_steps：追 2 步并执行，轨迹逐字段一致。
+
+    时间线顺序为 check（502 证据）→ plan_update → check → check，且 plan_update 不带
+    完整命令输出（验收标准点名的「不含完整输出」）。
+    """
+    description = "nginx 返回 502，客户访问超时"
+    monkeypatch.setenv(record.RECORD_ENV, "1")
+    _seed(env, title=description)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("upstream 错误日志", "/var/log/nginx/error.log", "read"),
+            ("后端服务状态", "systemctl status backend", "check"),
+        ]),
+        _decision("finish", report="nginx 502 来自 upstream 超时"),
+    ])
+    recorded_ctx = _ctx(env, executor, description=description)
+    engine = graph.Engine(recorded_ctx, planner=LlmPlanner(recorded_ctx, model_call=model_call))
+    recorded = engine.run(description)
+    engine.close()
+    assert recorded["status"] == diagnose.TASK_DONE
+
+    source = record.recording_file(1)
+    assert source.exists()
+    assert len(_llm_lines(source)) == 3            # check / append / finish 三次模型决策
+
+    # 时间线顺序：check → plan_update → check → check（含 502 证据 + 追的 2 步）
+    timeline = [(s["action"], s["command"]) for s in recorded["steps"]
+                if s["action"] in ("check", "plan_update")]
+    assert timeline == [
+        ("check", "tail -n 200 /var/log/nginx/access.log"),
+        ("plan_update", None),
+        ("check", "tail -n 200 /var/log/nginx/error.log"),
+        ("check", "systemctl status backend"),
+    ]
+    plan_update = next(s for s in recorded["steps"] if s["action"] == "plan_update")
+    assert "来源步骤" in plan_update["output"]
+    assert NGINX_502 not in plan_update["output"]     # 不含完整命令输出
+
+    # 回放：另一个任务 id，喂同一份录制，轨迹逐字段一致
+    monkeypatch.setenv(record.RECORD_ENV, "off")
+    monkeypatch.setenv(record.REPLAY_ENV, str(source))
+    _no_gateway(monkeypatch)
+    _seed(env, task_id=2, title="同一份夹具重跑")
+    replay_executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    replay_ctx = _ctx(env, replay_executor, task_id=2, description=description)
+    replay_engine = graph.Engine(replay_ctx, planner=LlmPlanner(replay_ctx))
+    replayed = replay_engine.run(description)
+    replay_engine.close()
+
+    assert replayed["status"] == diagnose.TASK_DONE
+    record.assert_traces_equal(record.recorded_finish(record.load_lines(source)), _trace(replayed))
+    assert [step["command"] for step in replayed["steps"] if step["action"] == "check"] == [
+        "tail -n 200 /var/log/nginx/access.log",
+        "tail -n 200 /var/log/nginx/error.log",
+        "systemctl status backend",
+    ]

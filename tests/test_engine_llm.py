@@ -1178,6 +1178,271 @@ def test_finish_report_from_the_model_lands_in_the_report_step(env):
     assert executor.calls == ["uptime"]
 
 
+# ============================================================ 计划可生长（t_c88e8c8d）
+
+NGINX_502 = "127.0.0.1 - - [29/Oct/2026:10:00:00] \"GET / HTTP/1.1\" 502 582 \"-\" \"curl/8.0\""
+
+
+def _append(steps, *, reason="证据指向下钻，追加相关检查", server_id=None, **extra):
+    """一条录制好的 append_steps 输出（steps 是 [[title, command, kind], ...]）。"""
+    args = {
+        "steps": [{"title": t, "command": c, "kind": k} for t, c, k in steps],
+        **extra,
+    }
+    if server_id is not None:
+        args["server_id"] = server_id
+    return json.dumps({"action": "append_steps", "args": args, "reason": reason}, ensure_ascii=False)
+
+
+def _actions(snapshot):
+    """时间线里 check / plan_update 两类步骤的 (action, command) 序列。"""
+    return [(s["action"], s["command"]) for s in snapshot["steps"] if s["action"] in ("check", "plan_update")]
+
+
+def test_append_steps_runs_the_appended_steps_in_order(env):
+    """nginx 502 → append_steps 追加 2 步并立即按序执行。
+
+    时间线顺序为 check（502 证据）→ plan_update（追加事件）→ check → check。
+    """
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("upstream 错误日志", "/var/log/nginx/error.log", "read"),
+            ("后端服务状态", "systemctl status backend", "check"),
+        ], reason="502 指向 upstream 超时，下钻上游与后端"),
+        _decision("finish", report="nginx 502 来自 upstream 超时"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("nginx 返回 502，客户访问超时")
+    engine.close()
+
+    assert snapshot["status"] == diagnose.TASK_DONE
+    assert [cmd for _, cmd in _actions(snapshot)] == [
+        "tail -n 200 /var/log/nginx/access.log",
+        None,                                     # plan_update（command 为空）
+        "tail -n 200 /var/log/nginx/error.log",
+        "systemctl status backend",
+    ]
+    assert [action for action, _ in _actions(snapshot)] == [
+        "check", "plan_update", "check", "check",
+    ]
+    assert executor.calls == [
+        "tail -n 200 /var/log/nginx/access.log",
+        "tail -n 200 /var/log/nginx/error.log",
+        "systemctl status backend",
+    ]
+
+
+def test_plan_update_step_records_source_step_id_and_reason_not_output(env):
+    """plan_update 步骤含来源 step_id 与原因，且**不含**完整命令输出。"""
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("upstream 错误日志", "/var/log/nginx/error.log", "read"),
+            ("后端服务状态", "systemctl status backend", "check"),
+        ], reason="502 指向 upstream 超时，下钻上游与后端"),
+        _decision("finish", report="nginx 502 来自 upstream 超时"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("nginx 返回 502，客户访问超时")
+    engine.close()
+
+    plan_update = next(s for s in snapshot["steps"] if s["action"] == "plan_update")
+    source = next(s for s in snapshot["steps"] if s["action"] == "check" and s["command"] == "tail -n 200 /var/log/nginx/access.log")
+    assert plan_update["server_id"] is None
+    assert f"来源步骤：step_id={source['id']}" in plan_update["output"]
+    assert "502 指向 upstream 超时，下钻上游与后端" in plan_update["output"]
+    assert "追加步骤（按序执行）" in plan_update["output"]
+    assert "[read] upstream 错误日志：/var/log/nginx/error.log" in plan_update["output"]
+    assert "[check] 后端服务状态：systemctl status backend" in plan_update["output"]
+    # 不含完整命令输出：来源步骤的工具输出（502 证据）与命令回显都不进 plan_update
+    assert NGINX_502 not in plan_update["output"]
+    assert "ok: " not in plan_update["output"]
+
+
+def test_append_steps_dangerous_command_goes_to_the_approval_card(env):
+    """追加的危险命令照样走审批：改写为 propose_fix → 审批卡出现，未批准不执行。
+
+    时间线看得见改写标记；未批准时 ``task_steps`` 没有该命令的执行记录（fix/check）。
+    """
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("后端服务状态", "systemctl status nginx", "check"),
+            ("重启 nginx", "systemctl restart nginx", "check"),
+        ], reason="nginx 502，先看服务状态再决定是否重启"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    first = engine.run("nginx 返回 502")
+    engine.close()
+
+    # 安全步骤已执行，危险步骤挂审批卡（未批准一条命令都不执行）
+    assert first["status"] == diagnose.TASK_PENDING_APPROVAL
+    assert first["approval"]["command"] == "systemctl restart nginx"
+    assert executor.calls == [
+        "tail -n 200 /var/log/nginx/access.log",
+        "systemctl status nginx",
+    ]
+    assert executor.approved == []
+    # plan_update 明确写出改写
+    plan_update = next(s for s in first["steps"] if s["action"] == "plan_update")
+    assert "已转 propose_fix 审批" in plan_update["output"]
+    assert "systemctl restart nginx" in plan_update["output"]
+    # 未批准：没有任何执行记录（只有审批卡，没有 fix / 执行的 check）
+    executed = [s for s in first["steps"] if s["action"] in (diagnose.STEP_FIX, diagnose.STEP_CHECK)]
+    assert all(s["command"] != "systemctl restart nginx" for s in executed)
+
+    # 拒绝 → 收尾（终态 rejected），仍不执行
+    after = graph.Engine(_ctx(env, executor), planner=_planner(ctx, model_call))
+    snapshot = after.resume("reject", note="变更窗口外")
+    after.close()
+    assert snapshot["status"] == diagnose.TASK_REJECTED
+    assert executor.approved == []
+    executed = [s for s in snapshot["steps"] if s["action"] == diagnose.STEP_FIX]
+    assert all(s["command"] != "systemctl restart nginx" for s in executed)
+
+
+def test_append_steps_rejects_a_server_not_in_the_task_scope(env):
+    """追加到不在 task_servers 的机器 → 拒绝 + 留痕，任务不崩、照常收尾。"""
+    _seed(env)                      # server 2 属于租户 2，不在本任务范围内
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("租户 B 的机器", "uptime", "check"),
+        ], reason="想看另一台机器", server_id=2),
+        _decision("finish", report="只在任务范围内下钻"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("nginx 返回 502")
+    engine.close()
+
+    assert snapshot["status"] == diagnose.TASK_DONE       # 任务不崩
+    # 拒绝留痕：plan_update 写明拒绝原因
+    plan_update = next(s for s in snapshot["steps"] if s["action"] == "plan_update")
+    assert "结果：拒绝" in plan_update["output"]
+    assert "机器不属于本任务：id=2" in plan_update["output"]
+    # 拒绝的那步没有执行：executor 只跑过 502 证据那一步
+    assert executor.calls == ["tail -n 200 /var/log/nginx/access.log"]
+    assert all(s["command"] != "uptime" for s in snapshot["steps"])
+
+
+def test_append_steps_over_five_steps_is_rejected_and_the_task_does_not_crash(env):
+    """单次 >5 步 → 解析层拒绝（1..5 步），任务不崩、照常收尾。"""
+    _seed(env)
+    executor = FakeExecutor()
+    ctx = _ctx(env, executor)
+    six = [(f"步骤{i}", f"echo {i}", "check") for i in range(1, 7)]
+    model_call, _ = _scripted_model([
+        _append(six, reason="一口气追加六步"),
+        _decision("finish", report="追加被拒后收尾"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call))
+    snapshot = engine.run("看看能否一次追加太多")
+    engine.close()
+
+    assert snapshot["status"] == diagnose.TASK_DONE       # 任务不崩
+    assert executor.calls == []                            # 六步一条都没执行
+    blob = " ".join(s["output"] for s in snapshot["steps"])
+    assert "单次只能追加 1..5 步" in blob
+
+
+def test_append_steps_over_the_step_budget_is_rejected_and_the_task_does_not_crash(env):
+    """追加后总量超 OPS_AGENT_MAX_STEPS → 运行时拒绝，任务不崩、照常收尾。"""
+    _seed(env)
+    executor = FakeExecutor(stdout={"tail -n 200 /var/log/nginx/access.log": NGINX_502})
+    ctx = _ctx(env, executor)
+    model_call, _ = _scripted_model([
+        _decision("read_file", path="/var/log/nginx/access.log"),
+        _append([
+            ("步骤一", "echo 1", "check"),
+            ("步骤二", "echo 2", "check"),
+            ("步骤三", "echo 3", "check"),
+        ], reason="追加三步会超预算"),
+        _decision("finish", report="追加被拒后收尾"),
+    ])
+    engine = graph.Engine(ctx, planner=_planner(ctx, model_call, max_steps=3))
+    snapshot = engine.run("nginx 返回 502")
+    engine.close()
+
+    assert snapshot["status"] == diagnose.TASK_DONE       # 任务不崩
+    assert executor.calls == ["tail -n 200 /var/log/nginx/access.log"]   # 追加的没执行
+    plan_update = next(s for s in snapshot["steps"] if s["action"] == "plan_update")
+    assert "结果：拒绝" in plan_update["output"]
+    assert "超出循环上限 3 步" in plan_update["output"]
+
+
+def test_parse_decision_accepts_a_valid_append_steps():
+    """合法的 append_steps 输出：解析通过，steps 被归一化。"""
+    out = parse_decision(json.dumps({
+        "action": "append_steps",
+        "args": {
+            "steps": [
+                {"title": "upstream 日志", "command": "/var/log/nginx/error.log", "kind": "read"},
+                {"title": "后端服务状态", "command": "systemctl status backend", "kind": "check"},
+            ],
+            "server_id": 1,
+        },
+        "reason": "502 指向 upstream 超时",
+    }, ensure_ascii=False))
+    assert out.ok is True
+    assert out.action == "append_steps"
+    assert out.args["server_id"] == 1
+    assert [s["kind"] for s in out.args["steps"]] == ["read", "check"]
+    assert out.args["steps"][1]["title"] == "后端服务状态"
+
+
+@pytest.mark.parametrize("steps", [
+    [],                                        # 0 步
+    [(f"步骤{i}", f"echo {i}", "check") for i in range(1, 7)],   # 6 步
+    [("缺 kind", "echo 1", "")],               # kind 非法
+    [("缺 command", "", "check")],             # command 为空
+    [("", "echo 1", "check")],                 # title 为空
+])
+def test_parse_decision_rejects_a_bad_append_steps(steps):
+    """结构不合法（步数越界 / 缺字段 / kind 非法）→ 解析失败。"""
+    payload = {
+        "action": "append_steps",
+        "args": {"steps": [{"title": t, "command": c, "kind": k} for t, c, k in steps]},
+        "reason": "依据",
+    }
+    out = parse_decision(json.dumps(payload, ensure_ascii=False))
+    assert out.ok is False
+    assert out.problem is not None
+
+
+def test_parse_decision_rejects_an_unknown_step_field():
+    """追加步骤带未知字段 → 解析失败（title / command / kind 之外的一律不收）。"""
+    payload = {
+        "action": "append_steps",
+        "args": {"steps": [{"title": "t", "command": "echo 1", "kind": "check", "x": 1}]},
+        "reason": "依据",
+    }
+    out = parse_decision(json.dumps(payload, ensure_ascii=False))
+    assert out.ok is False
+    assert "未知字段" in out.problem
+
+
+def test_parse_decision_append_steps_requires_a_reason():
+    """append_steps 缺 reason → 解析失败（reason 是下钻依据，不是可有可无的）。"""
+    out = parse_decision(json.dumps({
+        "action": "append_steps",
+        "args": {"steps": [{"title": "t", "command": "echo 1", "kind": "check"}]},
+    }, ensure_ascii=False))
+    assert out.ok is False
+    assert "reason" in out.problem
+
+
 # ============================================================ 12. 出境脱敏留痕
 #
 # 规则层见 tests/test_redact.py，链路见 tests/test_redact_outbound.py；这里只验收
