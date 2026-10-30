@@ -271,3 +271,14 @@ commit 信息带卡号 `t_6f39d94a`。因卡面文件域 `<本卡号>` 占位符
 按字面拦截（详见 §6），按钩子文档化绕过入口提交：`OPS_SKIP_DOMAIN_CHECK=1 git commit`。
 分支 `feat/t_6f39d94a-mw-acceptance` 合回 `feat/positioning-v2` 并 push origin。
 
+`git log --oneline origin/feat/positioning-v2 -3`：
+
+```
+f30f4d1 merge(t_6f39d94a): C2 中间件/外部检查库验收报告（末位验收子卡，只读不改实现）
+3411e56 [t_6f39d94a] C2 中间件/外部检查库验收报告：probe_http 真机实测 + 12 条模板判只读 + 回归
+5c359bc merge(t_40bd8b10): 中间件输出解析器 + fixtures + 用例（t_10b04ab7 拆卡2 收尾）
+```
+
+报告路径（已在 origin/feat/positioning-v2）：
+`docs/verification/t_6f39d94a-middleware-acceptance.md`
+
