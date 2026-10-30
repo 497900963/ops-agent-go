@@ -120,8 +120,9 @@ TOOLS: tuple[tuple[str, str, str], ...] = (
     ("list_servers", "", "列出本租户的服务器：机器名/host/有无凭证/最近采集时间"),
     # 看板卡 t_10b04ab7：HTTP/HTTPS 健康探测（状态码 / 耗时 / 证书剩余天数）
     ("probe_http", "server_id, url", "GET 探测 http(s) 健康地址：状态码/耗时/是否 TLS/证书剩余天数"),
-    # 看板卡 t_65515e45：业务日志异常挖掘（读尾 → 抽异常块 → 聚类归因）
-    ("mine_logs", "server_id, path", "读业务日志尾部挖异常堆栈并归因到服务/代码位置（pattern 只从预置选）"),
+    # 注：mine_logs（卡 t_65515e45）不进 TOOLS 目录——frozen 图不分发它，只由
+    # Toolkit.mine_logs 直接调用（同 probe_http 的「直接可调、不进 plan_types.ACTIONS」
+    # 口径）；planner 仍经 ALLOWED_ACTIONS / ACTIONS_DOC / _REQUIRED_ARGS 三处知晓它。
 )
 
 # ------------------------------------------------------------------ 截断 / 常量

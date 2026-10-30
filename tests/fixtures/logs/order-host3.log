@@ -1,0 +1,4 @@
+2026-10-30 12:10:00.000 java.sql.SQLException: connection refused
+	at com.example.order.db.OrderRepository.save(OrderRepository.java:77)
+2026-10-30 12:11:00.000 java.lang.NullPointerException: order id is null
+	at com.example.order.service.OrderService.create(OrderService.java:42)

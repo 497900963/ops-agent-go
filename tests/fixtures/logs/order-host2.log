@@ -1,0 +1,4 @@
+2026-10-30 12:05:00.000 INFO  [order] ok
+2026-10-30 12:05:01.000 java.lang.NullPointerException: order id is null
+	at com.example.order.service.OrderService.create(OrderService.java:42)
+	at com.example.order.api.OrderController.post(OrderController.java:18)

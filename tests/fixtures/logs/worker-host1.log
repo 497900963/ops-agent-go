@@ -1,0 +1,10 @@
+2026-10-30 12:00:05.000 Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/celery/app/trace.py", line 100, in trace_task
+  File "app/worker/tasks.py", line 18, in process_order
+    result = validate(order)
+  File "app/worker/validation.py", line 30, in validate
+ValueError: invalid order id
+2026-10-30 12:00:06.000 Traceback (most recent call last):
+  File "app/worker/tasks.py", line 22, in process_order
+    raise KeyError('customer')
+KeyError: 'customer'

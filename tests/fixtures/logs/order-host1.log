@@ -1,0 +1,9 @@
+2026-10-30 12:00:00.000 INFO  [order] OrderService starting
+2026-10-30 12:00:01.000 ERROR [retry] upstream call succeeded, retry ok
+2026-10-30 12:00:02.000 java.lang.NullPointerException: order id is null
+	at com.example.order.service.OrderService.create(OrderService.java:42)
+	at com.example.order.api.OrderController.post(OrderController.java:18)
+	at java.lang.Thread.run(Thread.java:834)
+2026-10-30 12:00:03.000 java.sql.SQLException: connection refused
+	at com.example.order.db.OrderRepository.save(OrderRepository.java:77)
+	at com.zaxxer.hikari.pool.BaseHikariPool.getConnection(BaseHikariPool.java:100)
