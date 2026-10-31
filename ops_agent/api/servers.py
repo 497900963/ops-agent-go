@@ -37,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import auth, config, roles, servers, store
 from ..servers import DEFAULT_PORT
+from .tenant_scope import scope_connection
 
 router = APIRouter(prefix="/servers", tags=["servers"])
 
@@ -128,12 +129,20 @@ def tenant_id(user: auth.SessionUser = Depends(auth.current_user)) -> int:
 
 
 @contextmanager
-def _connection() -> Iterator[store.StoreConnection]:
+def _connection(user: auth.SessionUser) -> Iterator[store.StoreConnection]:
+    """读写连接 + 按会话租户设 RLS 上下文（卡 t_c5e1bac0 缺陷 B：API 层从不 set_tenant）。
+
+    服务器是**租户作用域**表（Postgres 下 ``servers`` / ``credentials`` / ``tasks`` 都挂
+    ``tenant_id = current_tenant_id()`` RLS）：连接拿到后、业务 SQL 前先
+    :func:`scope_connection` 设会话租户，否则 Postgres 下 fail-closed 一行都查不到。
+    SQLite 下 ``set_tenant`` 是空操作，行为逐字不变。
+    """
     try:
         con = servers.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(f"{exc}") from exc
     try:
+        scope_connection(con, user)
         yield con
     except store.ConstraintViolation as exc:  # 外键/唯一约束：例如会话里的 tenant 在 tenants 表里已不存在
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
@@ -202,7 +211,7 @@ def list_servers(user: auth.SessionUser = Depends(auth.current_user)) -> dict[st
     ``role_servers`` 授权给它的机器；single 版完全不按角色过滤。
     """
     tenant = tenant_id(user)
-    with _connection() as con:
+    with _connection(user) as con:
         items = servers.list_servers(con, tenant_id=tenant)
         scope = roles.server_scope(con, user)
     visible = _scope(items, scope)
@@ -210,7 +219,11 @@ def list_servers(user: auth.SessionUser = Depends(auth.current_user)) -> dict[st
 
 
 @router.post("", status_code=201, summary="登记服务器（port 默认 22）")
-def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+def create_server(
+    payload: ServerCreate,
+    tenant: int = Depends(tenant_id),
+    user: auth.SessionUser = Depends(auth.current_user),
+) -> dict[str, object]:
     # 归属租户按 mode 分口径（卡 t_09a5f9f6）：
     # - single：请求体带了 tenant_id 就按所选客户归属（先校验租户存在），否则回落会话租户；
     # - server：请求体里只要出现 tenant_id 就 422——会话租户不能被请求体覆盖（隔离不削弱）。
@@ -226,7 +239,7 @@ def create_server(payload: ServerCreate, tenant: int = Depends(tenant_id)) -> di
     else:
         owner = tenant
 
-    with _connection() as con:
+    with _connection(user) as con:
         if payload.tenant_id is not None and config.mode() == config.MODE_SINGLE:
             # 校验所选客户在 tenants 表里存在——别让 FK 异常冒成 500。
             row = con.execute(
@@ -259,7 +272,7 @@ def get_server(server_id: int, user: auth.SessionUser = Depends(auth.current_use
     否则这个 403/404 的差别就是「该机器存不存在」的探测面。
     """
     tenant = tenant_id(user)
-    with _connection() as con:
+    with _connection(user) as con:
         server = servers.get_server(con, tenant_id=tenant, server_id=server_id)
         scope = roles.server_scope(con, user)
     if server is None:
@@ -274,13 +287,14 @@ def update_server(
     server_id: int,
     payload: ServerUpdate,
     tenant: int = Depends(tenant_id),
+    user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, object]:
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise HTTPException(status_code=400, detail="请求体为空：至少给出 name / host / port / ssh_user 之一")
     if any(value is None for value in changes.values()):
         raise HTTPException(status_code=400, detail="字段不能为 null：不想改就不要传这个字段")
-    with _connection() as con:
+    with _connection(user) as con:
         # host/port 变更与 POST 同一条唯一性口径：不能把一台机器改成另一台的坐标
         if "host" in changes or "port" in changes:
             current = servers.get_server(con, tenant_id=tenant, server_id=server_id)
@@ -313,8 +327,9 @@ def delete_server(
         description="true = 连关联的 credentials 一起删；false（默认）= 有凭证就 409 拒绝",
     ),
     tenant: int = Depends(tenant_id),
+    user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, object]:
-    with _connection() as con:
+    with _connection(user) as con:
         try:
             result = servers.delete_server(
                 con,

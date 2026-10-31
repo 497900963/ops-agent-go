@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import audit, auth, db, roles, store
+from .tenant_scope import scope_connection
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +92,20 @@ def tenant_id(user: auth.SessionUser = Depends(auth.current_user)) -> int:
 
 
 @contextmanager
-def _connection() -> Generator[store.StoreConnection, None, None]:
+def _connection(user: auth.SessionUser) -> Generator[store.StoreConnection, None, None]:
+    """读写连接 + 按会话租户设 RLS 上下文（卡 t_c5e1bac0 缺陷 B：API 层从不 set_tenant）。
+
+    ``role_servers`` 自身没有 ``tenant_id`` 列，但它 JOIN ``servers`` 才有意义——机器带租户，
+    授权归属靠 JOIN。``servers`` 在 Postgres 下挂 ``tenant_id = current_tenant_id()`` RLS，
+    所以这条连接同样是租户作用域：拿到后、业务 SQL 前先 :func:`scope_connection` 设会话租户，
+    否则 Postgres 下 JOIN 出来的行被 RLS 收成空。SQLite 下 ``set_tenant`` 是空操作，行为不变。
+    """
     try:
         con = db.connect_writable()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
+        scope_connection(con, user)
         yield con
     except store.ConstraintViolation as exc:
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
@@ -161,7 +170,11 @@ def list_roles(_user: auth.SessionUser = Depends(auth.current_user)) -> dict[str
 
 
 @router.get("/{role}/servers", summary="某角色被授权的服务器 id（admin only）")
-def get_role_servers(role: str, tenant: int = Depends(tenant_id)) -> dict[str, object]:
+def get_role_servers(
+    role: str,
+    tenant: int = Depends(tenant_id),
+    user: auth.SessionUser = Depends(auth.current_user),
+) -> dict[str, object]:
     """该角色在**当前租户内**被授权的服务器 id 列表（升序）。
 
     只回 id 不回机器详情：页面上要渲染勾选框还得配合 ``GET /opsapi/servers``（admin 看全部），
@@ -176,7 +189,7 @@ def get_role_servers(role: str, tenant: int = Depends(tenant_id)) -> dict[str, o
             status_code=404,
             detail=f"角色不存在：{exc}（本版本只支持 admin / member）",
         ) from None
-    with _connection() as con:
+    with _connection(user) as con:
         ids = roles.authorized_server_ids(con, role=text, tenant_id=tenant)
     return {"role": text, "server_ids": ids, "count": len(ids)}
 
@@ -203,7 +216,7 @@ def put_role_servers(
         ) from None
 
     tenant = tenant_id(user)
-    with _connection() as con:
+    with _connection(user) as con:
         try:
             ids = roles.set_role_servers(
                 con, role=text, tenant_id=tenant, server_ids=payload.server_ids
