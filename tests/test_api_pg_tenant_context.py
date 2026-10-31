@@ -164,3 +164,32 @@ def test_create_tenant_writes_audit_and_visible(pg_app):
         assert row is not None, "建租户的审计没写进去（RETURNING/RLS 路径有问题）"
         assert row[0] == "tenant.create"
 
+
+def test_create_tenant_case_insensitive_dup_is_409(pg_app):
+    """卡 t_f4dff463（PG 缺陷 A）：``--backend postgres`` 下同名（大小写不同）→ 409，不是 500。
+
+    根因：查重原本用 SQLite 专有 ``name = ? COLLATE NOCASE``，Postgres 没有 ``NOCASE``
+    排序规则 → ``collation "nocase" for encoding "UTF8" does not exist`` → 500。仓储层
+    ``tenants.name_taken`` 已按 dialect 分支（pg 走 ``LOWER(name) = LOWER(?)``）；本用例
+    把这条修复钉在 API 层——种子里有 ``acme``，建 ``ACME`` 必须挡成 409，库里不多个租户。
+    """
+    with TestClient(create_app()) as client:
+        _login(client, "alice")
+        before = {t["name"] for t in client.get("/opsapi/tenants").json()["tenants"]}
+
+        resp = client.post("/opsapi/tenants", json={"name": "ACME"})
+        assert resp.status_code == 409, f"同名（大小写不同）该 409 不是 {resp.status_code}: {resp.text}"
+        assert "已存在" in resp.json()["detail"]
+
+        after = {t["name"] for t in client.get("/opsapi/tenants").json()["tenants"]}
+        assert after == before, f"409 不该落库: 多出了 {after - before}"
+
+
+def test_create_tenant_distinct_name_is_201(pg_app):
+    """卡 t_f4dff463：``--backend postgres`` 下不同名 → 201（与上一条 409 互为正反例）。"""
+    with TestClient(create_app()) as client:
+        _login(client, "alice")
+        resp = client.post("/opsapi/tenants", json={"name": "newcorp"})
+        assert resp.status_code == 201, f"不同名该 201 不是 {resp.status_code}: {resp.text}"
+        assert resp.json()["tenant"]["name"] == "newcorp"
+
