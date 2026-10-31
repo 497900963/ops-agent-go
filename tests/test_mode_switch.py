@@ -458,10 +458,12 @@ def test_frontend_bundle_ships_the_mode_switch():
     assert "export const DEFAULT_MODE" in api_ts
     assert "authMe" in api_ts
 
-    # 「用户」是 serverOnly；「租户」在单机版叫「客户」
+    # 「用户」是 serverOnly；口径变更（2026-10-31 拍板）后租户两条产品线都叫「租户」，
+    # singleLabel 机制与「客户」叫法一并移除。
     assert "serverOnly" in nav_tsx
-    assert "singleLabel" in nav_tsx
-    assert '"客户"' in nav_tsx
+    assert "singleLabel" not in nav_tsx, "singleLabel 机制已移除（租户两版同名）"
+    assert '"客户"' not in nav_tsx, "单机版不再有「客户」叫法"
+    assert '"租户"' in nav_tsx
     assert "visibleNavItems" in nav_tsx
 
     # 外壳拿 mode 渲染，并给单机版专属入口留了 404 页
@@ -471,5 +473,5 @@ def test_frontend_bundle_ships_the_mode_switch():
 
     chunks = config.static_dir() / "_next" / "static" / "chunks"
     bundle = "".join(p.read_text(encoding="utf-8", errors="ignore") for p in chunks.glob("*.js"))
-    assert "singleLabel" in bundle, "前端改动没重跑 scripts/build_web.sh"
+    assert "singleLabel" not in bundle, "前端改动没重跑 scripts/build_web.sh"
     assert "serverOnly" in bundle

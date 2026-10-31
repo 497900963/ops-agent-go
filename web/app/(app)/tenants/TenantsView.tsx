@@ -1,12 +1,12 @@
 "use client";
 
 /**
- * 租户 / 客户管理页（看板卡 t_5e63d763 + t_586205e6）。
+ * 租户管理页（看板卡 t_5e63d763 + t_586205e6）。
  *
- * 同一张表、两种叫法——数据源都是 `GET /opsapi/tenants`，只有 `mode` 决定它叫「租户」还是
- * 「客户」，以及列表显示哪几列：
+ * 口径变更（2026-10-31 拍板）：租户两条产品线都叫「租户」，单机版不再沿用旧的 customer
+ * 称谓。数据源都是 `GET /opsapi/tenants`，只有 `mode` 决定列表显示哪几列：
  * - `server` 租户是账号与机器的隔离单元：名称 / 服务器数 / 用户数 / 建租户时间；
- * - `single` 客户是运维自己给客户分组的标签：表单**只有 `name` 一个字段**，列表显示
+ * - `single` 租户是运维自己给机器分组的标签：表单**只有 `name` 一个字段**，列表显示
  *   服务器数 / 最近排查时间（`last_diagnose_at`，只在 single 由后端附在租户行上）。
  *
  * 数据全走 `/opsapi`：
@@ -34,7 +34,7 @@ type TenantRow = {
   created_at: string;
   servers: number;
   users: number;
-  /** 客户视图字段（卡 t_586205e6）：该客户最近一次排查的时间；`server` 下没有这个键。 */
+  /** 租户视图字段（卡 t_586205e6）：该租户最近一次排查的时间；`server` 下没有这个键。 */
   last_diagnose_at?: string | null;
 };
 
@@ -58,10 +58,8 @@ function formatLocal(iso: string | null | undefined): string {
   );
 }
 
-/** 页面上的名词：单机版叫「客户」，服务器版叫「租户」（与导航、顶栏同一口径）。 */
-function scopeWord(mode: OpsMode): string {
-  return mode === "single" ? "客户" : "租户";
-}
+/** 页面上的名词：口径变更后两条产品线都叫「租户」（与导航、顶栏同一口径）。 */
+const SCOPE_WORD = "租户";
 
 function TenantModal({
   mode,
@@ -120,7 +118,7 @@ function TenantModal({
               className="input"
               required
               maxLength={64}
-              placeholder="生产 / 测试 / 客户 A"
+              placeholder="生产 / 测试 / 业务线 A"
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
@@ -159,7 +157,8 @@ export function TenantsView() {
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
 
-  // mode 只从 /auth/me 拿（静态导出拿不到运行期配置）：它决定页面叫「客户」还是「租户」
+  // mode 只从 /auth/me 拿（静态导出拿不到运行期配置）：它决定列表显示哪几列
+  // （single 版附 last_diagnose_at，server 版显示 users / created_at）。
   useEffect(() => {
     let cancelled = false;
     authMe()
@@ -172,7 +171,7 @@ export function TenantsView() {
     };
   }, []);
 
-  const noun = scopeWord(mode);
+  const noun = SCOPE_WORD;
   const isCustomer = mode === "single";
 
   const load = useCallback(async () => {
@@ -253,7 +252,7 @@ export function TenantsView() {
           <h2 className="page-title">{noun}</h2>
           <p className="page-sub">
             {isCustomer
-              ? "单机版把租户当客户用：给客户分组，机器挂到客户下面。表单只有名称一个字段，列表显示每个客户的服务器数与最近排查时间。"
+              ? "单机版把租户当租户用：给租户分组，机器挂到租户下面。表单只有名称一个字段，列表显示每个租户的服务器数与最近排查时间。"
               : "租户是账号与机器的隔离单元。删除失败会显示后端给的计数（还有 N 台机器 / M 个账号 / K 条审计记录）。"}
           </p>
         </div>
@@ -305,7 +304,7 @@ export function TenantsView() {
             <h4 className="empty-title">还没有任何{noun}</h4>
             <p className="empty-desc">
               {isCustomer
-                ? "点右上角「新建客户」；新增服务器时要选一个客户，机器的租户归属就跟着它走。"
+                ? "点右上角「新建租户」；新增服务器时要选一个租户，机器的租户归属就跟着它走。"
                 : "点右上角「新建租户」；账号与机器都需要绑定到一个租户。"}
             </p>
           </div>

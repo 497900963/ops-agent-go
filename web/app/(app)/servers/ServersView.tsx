@@ -11,7 +11,7 @@
  *   - `DELETE /servers/{id}`      删除（有凭证默认 409，cascade 才连凭证一起删）
  *   - `POST /servers/{id}/credential`  轮换凭证
  *   - `GET|POST|PATCH|DELETE /environments`  环境增删改查（数据层 t_188945d0）
- *   - `GET  /tenants`             客户列表（单机版「当前客户」筛选 + 新增时选客户）
+ *   - `GET  /tenants`             租户列表（新增时选归属租户；切换在顶栏 t_139f5317）
  *
  * 前端**不做**业务判断：凭证状态、在线状态、错误文案（"还有 N 台关联凭证"）全部由
  * 后端下发，这里只上色和排版。环境也一样——「删除环境时该环境下还有机器」的最终
@@ -30,9 +30,10 @@
  * 表单校验（卡 t_c9024f8e）：不用 HTML5 原生必填和浏览器英文气泡，
  * 提交前统一走 `validateForm` 的中文字段级提示；后端仍是最终裁决。
  *
- * 客户维度（卡 t_586205e6，只影响 `single`）：
- * - 表头可选「当前客户」，默认**全部客户**；选择写进会话上下文（跨页面共享，见 lib/api）；
- * - 新增服务器**必须选客户**（下拉，不是手填 id）；`server` 版没有这个字段——机器挂在
+ * 租户维度（卡 t_586205e6 + t_139f5317，只影响 `single`）：
+ * - **租户切换统一在顶栏切换器**（口径变更 2026-10-31），/servers 订阅会话租户变化后
+ *   整体重拉，不再在页内重复放「当前租户」下拉；环境是租户内分组，用页内筛选（t_f0e519d0）；
+ * - 新增服务器**必须选租户**（下拉，不是手填 id）；`server` 版没有这个字段——机器挂在
  *   会话租户下，由后端决定，页面不给选（多租户隔离的边界在库，不在表单）。
  *
  * 新增弹窗一次录完表单 + 凭证：提交成功后凭证输入框立刻清空、不回显（凭证只在
@@ -67,7 +68,6 @@ import {
   listRoles,
   onActiveCustomerChange,
   renameEnvironment,
-  setActiveCustomerId,
   setRoleServers,
   type Customer,
   type Environment,
@@ -118,7 +118,7 @@ type ServerForm = {
   host: string;
   port: string;
   ssh_user: string;
-  /** 客户 id（只 `single` 用）：从下拉选，不是手填；编辑服务器时不改客户归属。 */
+  /** 租户 id（只 `single` 用）：从下拉选，不是手填；编辑服务器时不改租户归属。 */
   tenant_id: string;
   /** 环境 id（两种 mode 都是必选）：从下拉选；未选时提交按钮禁用并提示「先选环境」。 */
   environment_id: string;
@@ -173,7 +173,7 @@ function validateForm(
   const errors: FormErrors = {};
 
   if (pickCustomer && form.tenant_id.trim() === "") {
-    errors.tenant_id = "请选择客户";
+    errors.tenant_id = "请选择租户";
   }
   if (pickEnvironment && form.environment_id.trim() === "") {
     errors.environment_id = "先选环境";
@@ -233,11 +233,11 @@ function ServerFormModal({
   onCancel,
 }: {
   mode: Exclude<ModalState, null>;
-  /** `single` 下的客户下拉数据；`server` 下为空（机器挂在会话租户下，不选）。 */
+  /** `single` 下的租户下拉数据；`server` 下为空（机器挂在会话租户下，不选）。 */
   customers: Customer[];
   /** 当前租户的环境列表（新增时选归属环境；编辑时展示当前环境可改）。 */
   environments: Environment[];
-  /** 是否需要选客户（`single` 新增 = true；编辑与 `server` 版 = false）。 */
+  /** 是否需要选租户（`single` 新增 = true；编辑与 `server` 版 = false）。 */
   pickCustomer: boolean;
   onSubmit: (form: ServerForm) => Promise<void>;
   onCancel: () => void;
@@ -350,7 +350,7 @@ function ServerFormModal({
         >
           {pickCustomer ? (
             <label className="field">
-              <span>客户（机器挂在这个客户下面）</span>
+              <span>租户（机器挂在这个租户下面）</span>
               <select
                 aria-invalid={errors.tenant_id ? true : undefined}
                 aria-required="true"
@@ -362,7 +362,7 @@ function ServerFormModal({
                 onChange={(event) => patch("tenant_id", event.target.value)}
               >
                 <option value="" disabled>
-                  选择客户…
+                  选择租户…
                 </option>
                 {customers.map((customer) => (
                   <option key={customer.id} value={customer.id}>
@@ -374,7 +374,7 @@ function ServerFormModal({
               {fieldError("tenant_id")}
               {customers.length === 0 ? (
                 <span className="section-note">
-                  还没有客户：先到「客户」页建一个，再回来登记机器。
+                  还没有租户：先到「租户」页建一个，再回来登记机器。
                 </span>
               ) : null}
             </label>
@@ -1058,7 +1058,7 @@ export function ServersView() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [activeCustomer, setActiveCustomer] = useState<number | null>(null);
 
-  // mode / 角色 /「当前客户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
+  // mode / 角色 /「当前租户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
   useEffect(() => {
     let cancelled = false;
     setActiveCustomer(activeCustomerId());
@@ -1068,7 +1068,7 @@ export function ServersView() {
         if (cancelled || !body) return;
         setMode(body.mode);
         setIsAdmin(body.user.role === "admin");
-        // 客户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有客户」处理，
+        // 租户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有租户」处理，
         // 页面照旧只显示本租户的机器，不因为下拉取不到而报错。
         const list = await listCustomers().catch(() => [] as Customer[]);
         if (!cancelled) setCustomers(list);
@@ -1130,7 +1130,7 @@ export function ServersView() {
 
   const credByServer = new Map(credentials.map((c) => [c.server_id, c]));
 
-  /** 当前客户筛选：只影响显示，不改后端作用域（会话上下文由 lib/api 的切换器持有）。 */
+  /** 当前租户筛选：只影响显示，不改后端作用域（会话上下文由 lib/api 的切换器持有）。 */
   const visibleRows = useMemo(() => {
     if (activeCustomer == null) return rows;
     return rows.filter((row) => row.tenant_id === activeCustomer);
@@ -1179,11 +1179,6 @@ export function ServersView() {
     [sections],
   );
 
-  async function handleCustomerChange(value: string) {
-    const next = value === "all" ? null : Number(value);
-    void setActiveCustomerId(next);
-  }
-
   async function handleSubmit(form: ServerForm) {
     setBusy(true);
     try {
@@ -1208,7 +1203,7 @@ export function ServersView() {
         });
         serverId = saved.server.id;
       } else {
-        // 单机版新增必须选客户：客户 id 从下拉来（不是手填），跟着请求体一起送。
+        // 单机版新增必须选租户：租户 id 从下拉来（不是手填），跟着请求体一起送。
         // 服务器版不带这个字段——机器挂会话租户，后端不接受前端传 tenant_id。
         if (isCustomerScope && form.tenant_id !== "") {
           payload.tenant_id = Number(form.tenant_id);
@@ -1485,7 +1480,7 @@ export function ServersView() {
     );
   }
 
-  /** 环境切换条：全部 / 各环境。单机版多客户时按客户分过一层，条仍按环境走。 */
+  /** 环境切换条：全部 / 各环境。单机版多租户时按租户分过一层，条仍按环境走。 */
   const envBar = (
     <div className={styles.envBar} role="tablist" aria-label="环境筛选">
       <button
@@ -1576,23 +1571,8 @@ export function ServersView() {
             <p>按环境分区：名称 / host:port / ssh_user / 凭证状态 / 建机时间。</p>
           </div>
           <div className="page-actions">
-            {isCustomerScope && customers.length > 0 ? (
-              <label className="field" style={{ margin: 0, minWidth: 180 }}>
-                <span>当前客户</span>
-                <select
-                  className="input filter-select"
-                  value={activeCustomer == null ? "all" : String(activeCustomer)}
-                  onChange={(event) => void handleCustomerChange(event.target.value)}
-                >
-                  <option value="all">全部客户</option>
-                  {customers.map((customer) => (
-                    <option key={customer.id} value={customer.id}>
-                      {customer.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
+            {/* 口径变更（2026-10-31）：租户切换统一在顶栏切换器（t_139f5317），
+                /servers 不再重复放租户下拉——环境是页内分组筛选（t_f0e519d0）。 */}
             <span className="mini-tag">{loading ? "加载中" : `${visibleRows.length} 台`}</span>
           </div>
         </div>

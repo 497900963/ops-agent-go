@@ -3,12 +3,12 @@
 /**
  * 智能排查页（docs/垂直Agent开发方案.md §页面设计 2，核心页）。
  *
- * 客户描述现象 → agent 排查 → 生成报告，全过程可见：
+ * 用户描述现象 → agent 排查 → 生成报告，全过程可见：
  * - **对话框**：一句话描述现象 + 选机器 → `POST /opsapi/tasks` 发起排查；
  * - **执行时间线**（设计三原则之三：不是纯聊天）：计划 / 只读检查 / 审批 / 处置 / 报告
  *   按 seq 排成时间线，命令与输出原文可展开，历史任务可回放；
  * - **审批卡**：命中危险命令时后端把任务挂成「待审批」并返回 `pending_approval`，
- *   页面渲染审批卡，客户点「批准执行」才调 `POST /opsapi/tasks/{id}/approval`；
+ *   页面渲染审批卡，用户点「批准执行」才调 `POST /opsapi/tasks/{id}/approval`；
  * - **排查报告**：任务进入终态后 `GET /opsapi/tasks/{id}/report`，渲染后端给的
  *   sections / metrics，并可下载 markdown 原文。
  *
@@ -22,7 +22,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { ApiError, apiFetch } from "@/lib/api";
+import { ApiError, apiFetch, onActiveCustomerChange } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 import { useToast } from "@/components/Toast";
 
@@ -293,6 +293,28 @@ export default function DiagnoseView() {
       cancelled = true;
     };
   }, [loadHistory, onApiError, openTask]);
+
+  /** 切换租户（顶栏 EnvSwitcher，卡 t_139f5317）：可选目标与历史整体换成新租户的。 */
+  useEffect(() => {
+    return onActiveCustomerChange(() => {
+      setBooting(true);
+      setServers([]);
+      setServerId("");
+      setTask(null);
+      void (async () => {
+        try {
+          const body = await apiFetch<{ servers: ServerOption[] }>("/servers");
+          setServers(body.servers);
+          if (body.servers.length > 0) setServerId(String(body.servers[0].id));
+          await loadHistory();
+        } catch (err) {
+          onApiError(err, "加载页面数据失败");
+        } finally {
+          setBooting(false);
+        }
+      })();
+    });
+  }, [loadHistory, onApiError]);
 
   /** SSE：任务未结束时订阅快照直推；收到 end 关闭并补一次全量（报告此时才可生成） */
   useEffect(() => {

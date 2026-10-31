@@ -117,7 +117,7 @@ export type SessionUser = {
  * 产品线开关（后端 `OPS_AGENT_MODE`，看板卡 t_c57b1a0a）：
  * - `single` 单机版：运维装在自己电脑上，有登录（内置账号）、无用户/角色、模型全局一份；
  *   后端不注册 `/opsapi/users*` / `/opsapi/roles*`，导航里也不显示「用户」。
- * - `server` 服务器版：客户内网部署一套，多用户 + 角色 + 授权 + 每租户模型。
+ * - `server` 服务器版：租户内网部署一套，多用户 + 角色 + 授权 + 每租户模型。
  *
  * 页面是 static export，构建期不知道部署的是哪条线，mode 只能运行时从
  * `/opsapi/auth/me` 拿（静态导出的 HTML 里写不进运行期配置）。
@@ -208,7 +208,7 @@ export async function currentUser(): Promise<SessionUser | null> {
 
 /**
  * 当前会话（用户 + 产品线）。未登录返回 null（不抛异常，方便页面做重定向）。
- * 导航过滤与「租户 / 客户」文案都从这里拿 mode——后端是唯一权威。
+ * 导航过滤与「租户 / 租户」文案都从这里拿 mode——后端是唯一权威。
  */
 export async function authMe(): Promise<AuthMe | null> {
   try {
@@ -220,27 +220,27 @@ export async function authMe(): Promise<AuthMe | null> {
   }
 }
 
-// ------------------------------------------------------------------ 客户上下文
+// ------------------------------------------------------------------ 租户上下文
 //
-// 看板卡 t_586205e6：单机版把「租户」当「客户」用（分组、按客户看机器），运维需要在
-// 一套系统里切着看不同客户的服务器。会话的租户上下文由**后端**持有——业务接口
+// 看板卡 t_586205e6：单机版把「租户」当「租户」用（分组、按租户看机器），运维需要在
+// 一套系统里切着看不同租户的服务器。会话的租户上下文由**后端**持有——业务接口
 // （/servers /tasks /overview）一律不接受前端传 tenant_id（请求体 extra="forbid"，
-// 传了 422）；前端唯一的「切客户」动作是调下面的会话接口，让服务端换作用域。
+// 传了 422）；前端唯一的「切租户」动作是调下面的会话接口，让服务端换作用域。
 
-/** `GET /opsapi/tenants` 的一行。`single` 下页面把它当「客户」展示。 */
+/** `GET /opsapi/tenants` 的一行。`single` 下页面把它当「租户」展示。 */
 export type Customer = {
   id: number;
   name: string;
   created_at: string;
   servers: number;
   users: number;
-  /** 该客户最近一次排查的时间（`single` 下由后端附在租户行上；没排查过是 null）。 */
+  /** 该租户最近一次排查的时间（`single` 下由后端附在租户行上；没排查过是 null）。 */
   last_diagnose_at: string | null;
 };
 
 export type CustomerListResponse = { customers?: Customer[]; tenants: Customer[]; count: number };
 
-/** 客户列表：两种 mode 都是 `GET /tenants`，只读，不写任何业务判断。 */
+/** 租户列表：两种 mode 都是 `GET /tenants`，只读，不写任何业务判断。 */
 export async function listCustomers(): Promise<Customer[]> {
   const res = await apiFetch<CustomerListResponse>("/tenants");
   return res.tenants;
@@ -252,7 +252,7 @@ type CustomerListener = (customerId: number | null) => void;
 const listeners = new Set<CustomerListener>();
 
 /**
- * 读「当前客户」：来自本地存储（刷新后还在），不在 URL、不在 cookie 里——
+ * 读「当前租户」：来自本地存储（刷新后还在），不在 URL、不在 cookie 里——
  * 会话的租户上下文是服务端状态，本地这份只是 UI 记忆的镜像。
  */
 export function activeCustomerId(): number | null {
@@ -263,7 +263,7 @@ export function activeCustomerId(): number | null {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
-/** 订阅「当前客户」变化（跨页面的切换器共用这一个状态源）。 */
+/** 订阅「当前租户」变化（跨页面的切换器共用这一个状态源）。 */
 export function onActiveCustomerChange(listener: CustomerListener): () => void {
   listeners.add(listener);
   return () => {
@@ -276,13 +276,13 @@ function emit(customerId: number | null) {
 }
 
 /**
- * 切换当前客户：`null` = 全部客户（默认）。
+ * 切换当前租户：`null` = 全部租户（默认）。
  *
  * 两步走，顺序有讲究——先落本地再调后端：
  * 1. 写本地存储并广播，UI 立刻跟着变（不卡在接口往返上）；
  * 2. best-effort 通知后端换会话作用域（`POST /session/tenant`）。后端这套路由属于
  *    同一张卡的另一张工单，未上线时返回 404/405——**不抛错、不回滚 UI**：单机版的
- *    管理账号本来就按会话租户看数据，切客户前先看全量、再看单个，比静默失败好。
+ *    管理账号本来就按会话租户看数据，切租户前先看全量、再看单个，比静默失败好。
  */
 export async function setActiveCustomerId(customerId: number | null): Promise<void> {
   const target = customerId == null || customerId <= 0 ? null : customerId;
@@ -813,7 +813,7 @@ export async function importKnowledgeFromChecks(): Promise<{ imported: number }>
 // ------------------------------------------------------------------ 首次配置向导
 //
 // 卡 t_32b83a4d（前端）：登录后若后端需要初始化，整站进入「向导模式」——只能看到
-// 创建客户 / 选择客户，完成后才进总览。接口契约由 t_d70a7383 提供（/opsapi/setup/*），
+// 创建租户 / 选择租户，完成后才进总览。接口契约由 t_d70a7383 提供（/opsapi/setup/*），
 // 这里只照抄后端下发的形状，不做业务判断。
 //
 // `GET /setup/status` 三种分支：
@@ -822,8 +822,8 @@ export async function importKnowledgeFromChecks(): Promise<{ imported: number }>
 // - `needs_setup=true, reason="unbound_user"` → 已有租户，当前账号未绑定，列出来选。
 //
 // 提交动作两条：
-// - `POST /setup/tenant`（body `{name}`）→ 创建客户并绑定当前会话；
-// - `POST /setup/bind`（body `{tenant_id}`）→ 把当前账号绑定到已有客户。
+// - `POST /setup/tenant`（body `{name}`）→ 创建租户并绑定当前会话；
+// - `POST /setup/bind`（body `{tenant_id}`）→ 把当前账号绑定到已有租户。
 // 完成后端已把会话带上 tenant_id，前端直接跳 `/`，不需要重新登录。
 
 /** `GET /opsapi/setup/status` 的响应。 */
@@ -841,7 +841,7 @@ export async function getSetupStatus(): Promise<SetupStatus> {
   return apiFetch<SetupStatus>("/setup/status");
 }
 
-/** 创建客户（no_tenant 分支）：创建并绑定当前会话，返回新租户。 */
+/** 创建租户（no_tenant 分支）：创建并绑定当前会话，返回新租户。 */
 export async function createSetupTenant(name: string): Promise<Customer> {
   const body = await apiFetch<{ tenant: Customer } | Customer>("/setup/tenant", {
     method: "POST",
@@ -852,7 +852,7 @@ export async function createSetupTenant(name: string): Promise<Customer> {
     : (body as Customer);
 }
 
-/** 绑定当前账号到已有客户（unbound_user 分支）。 */
+/** 绑定当前账号到已有租户（unbound_user 分支）。 */
 export async function bindSetupTenant(tenantId: number): Promise<Customer> {
   const body = await apiFetch<{ tenant: Customer } | Customer>("/setup/bind", {
     method: "POST",

@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { ApiError, apiFetch } from "@/lib/api";
+import { ApiError, apiFetch, onActiveCustomerChange } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 
 import styles from "./audit.module.css";
@@ -148,6 +148,14 @@ export default function AuditLogView() {
     return () => {
       signal.cancelled = true;
     };
+  }, [load]);
+
+  // 切换租户（顶栏 EnvSwitcher，卡 t_139f5317）：审计按会话租户作用域，切换后回到第 1 页重拉。
+  useEffect(() => {
+    return onActiveCustomerChange(() => {
+      setOffset(0);
+      void load();
+    });
   }, [load]);
 
   function resetFilters() {

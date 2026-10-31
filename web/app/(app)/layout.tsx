@@ -19,17 +19,21 @@
  * - `mode === "single"` 时导航不显示服务器版专属条目（`serverOnly`，对应后端没注册的
  *   `/opsapi/users*` / `/opsapi/roles*`），直接改 URL 进来由 {@link ModeUnavailablePage}
  *   给出 404 页；
- * - 「租户」在单机版显示为「客户」（导航项、顶栏眉标、侧栏空间卡同一口径）。
+ * - 口径变更（2026-10-31 拍板）：「租户」两条产品线都叫「租户」，单机版不再沿用旧的
+ *   customer 称谓；「环境」是租户内分组（卡 t_f0e519d0），不进顶栏——顶栏加的是
+ *   {@link EnvSwitcher} 租户切换器（切换按租户走，整个空间跟着换）。
  */
 
 import { useCallback, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 
 import { Brand, SideNav, TabBar, NAV_ITEMS, visibleNavItems } from "@/components/Nav";
+import { EnvSwitcher } from "@/components/EnvSwitcher";
 import { Icon } from "@/components/Icon";
 import {
   apiFetch,
   authMe,
+  getSetupStatus,
   DEFAULT_MODE,
   type AuthMe,
   type OpsMode,
@@ -38,14 +42,14 @@ import {
 
 type Health = { status: string; service: string; version: string };
 
-type Kicker = { prefix: string; kicker: string; title: string; singleTitle?: string };
+type Kicker = { prefix: string; kicker: string; title: string };
 
-/** 各路由的顶栏眉标（与导航定义同源）；`singleTitle` 是单机版叫法 */
+/** 各路由的顶栏眉标（与导航定义同源）：租户两条产品线都叫「租户」 */
 const KICKERS: Kicker[] = [
   { prefix: "/servers/", kicker: "SERVER FLEET", title: "服务器" },
   { prefix: "/apps/", kicker: "APP ASSETS", title: "业务资产" },
   { prefix: "/users/", kicker: "USERS", title: "用户" },
-  { prefix: "/tenants/", kicker: "TENANTS", title: "租户", singleTitle: "客户" },
+  { prefix: "/tenants/", kicker: "TENANTS", title: "租户" },
   { prefix: "/diagnose/", kicker: "SMART DIAGNOSE", title: "智能排查" },
   { prefix: "/audit/", kicker: "AUDIT TRAIL", title: "审计日志" },
   { prefix: "/knowledge/", kicker: "KNOWLEDGE BASE", title: "知识库" },
@@ -56,17 +60,14 @@ function initialsOf(username: string): string {
   return username.slice(0, 2).toUpperCase();
 }
 
-/** 侧栏「当前空间」：租户 id 来自会话，未登录时不显示具体编号 */
-function TenantCard({ user, mode }: { user: SessionUser | null; mode: OpsMode }) {
-  // 同一列数据在两条产品线里叫法不同：单机版把「租户」叫「客户」
-  const scopeWord = mode === "single" ? "客户" : "租户";
-
+/** 侧栏「当前空间」：租户 id 来自会话，未登录时不显示具体编号（口径后统一叫租户） */
+function TenantCard({ user }: { user: SessionUser | null }) {
   return (
     <div className="tenant-card">
       <span className="tenant-orb" aria-hidden="true" />
       <div>
         <small>当前空间</small>
-        <strong>{user ? `${scopeWord} #${user.tenant_id ?? "—"}` : "会话同步中"}</strong>
+        <strong>{user ? `租户 #${user.tenant_id ?? "—"}` : "会话同步中"}</strong>
       </div>
       <span className="tenant-status" aria-hidden="true" />
     </div>
@@ -241,6 +242,11 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<SessionUser | null>(null);
   const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
   const [meLoading, setMeLoading] = useState(true);
+  // 卡 t_32b83a4d：向导模式标记。needs_setup=true 时整站只给 /setup，业务页一律弹回。
+  // 置位后立即重定向并渲染空壳（不闪一下内容）；失败（后端未上线）不拦正常页面。
+  const [setupRequired, setSetupRequired] = useState(false);
+  // 守卫状态是否已确认：确认前不渲染业务内容，避免「先闪一下、再弹回」。
+  const [setupChecked, setSetupChecked] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -265,6 +271,28 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     };
   }, [router]);
 
+  // 路由守卫：登录后若后端需要首次配置，任何业务页都重定向 /setup，不闪一下内容。
+  useEffect(() => {
+    let cancelled = false;
+    getSetupStatus()
+      .then((body) => {
+        if (cancelled) return;
+        if (body.needs_setup) {
+          setSetupRequired(true);
+          router.replace("/setup/");
+        }
+      })
+      .catch(() => {
+        // 接口未上线 / 网络失败：不拦正常页面（只拦确认的 needs_setup）。
+      })
+      .finally(() => {
+        if (!cancelled) setSetupChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
+
   useEffect(() => {
     if (!navOpen) return;
     const onKey = (event: KeyboardEvent) => {
@@ -275,7 +303,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   }, [navOpen]);
 
   const isAdmin = user?.role === "admin";
-  const visibleItems = visibleNavItems(NAV_ITEMS, { isAdmin, mode });
+  // 向导模式下导航隐藏（只留重定向，不渲染任何业务入口，避免点进去又被弹回）。
+  const visibleItems = setupRequired
+    ? []
+    : visibleNavItems(NAV_ITEMS, { isAdmin, mode });
 
   const meta =
     KICKERS.find((item) => pathname.startsWith(item.prefix)) ?? {
@@ -284,9 +315,8 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       title: "总览",
     };
 
-  // 页面文案跟产品线走：单机版把「租户」叫「客户」
-  const pageTitle =
-    mode === "single" && meta.singleTitle ? meta.singleTitle : meta.title;
+  // 页面标题：租户两条产品线都叫「租户」（口径变更后无 singleTitle）
+  const pageTitle = meta.title;
 
   // 管理入口的显式 403：非 admin 访问 /servers /users /tenants 直接看 403 页（不是白屏）
   const adminRoutePrefixes = NAV_ITEMS.filter((i) => i.adminOnly).map((i) => i.href);
@@ -297,6 +327,24 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const serverOnlyPrefixes = NAV_ITEMS.filter((i) => i.serverOnly).map((i) => i.href);
   const currentIsServerOnly = serverOnlyPrefixes.some((href) => pathname.startsWith(href));
   const showModeUnavailable = mode === "single" && currentIsServerOnly;
+
+  // 向导模式：不渲染外壳（导航 / 顶栏 / 页面主体都不出现），由重定向接管——不闪内容。
+  if (setupRequired) return null;
+
+  // 守卫状态确认前不渲染业务内容：只给一个居中加载态，避免「先闪一下、再弹回」。
+  if (!setupChecked) {
+    return (
+      <div className="boot-screen" aria-busy="true">
+        <div className="boot-mark">
+          <span className="spinner" aria-hidden="true" />
+        </div>
+        <div className="boot-bar">
+          <span />
+        </div>
+        <p>正在进入控制台…</p>
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -313,7 +361,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           </button>
         </div>
 
-        <TenantCard user={user} mode={mode} />
+        <TenantCard user={user} />
 
         <SideNav visibleItems={visibleItems} />
 
@@ -356,6 +404,9 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             <span>{meta.kicker}</span>
             <h1>{pageTitle}</h1>
           </div>
+          {/* 顶栏租户切换器（口径变更 2026-10-31）：切换按租户走，整个空间跟着换；
+              只有一个可见租户时不显示下拉但仍显示名称（卡面验收）。 */}
+          <EnvSwitcher />
           <TopBarRight />
         </header>
         <div className="page-content">
