@@ -1613,7 +1613,7 @@ export function ServersView() {
             </span>
             <h4 className="empty-title">还没有环境，先建一个</h4>
             <p className="empty-desc">
-              机器挂在环境之下（生产 / 测试 / CRM …），系统不代建默认环境。
+              机器挂在环境之下（生产 / 测试 / CRM …），系统不会自动帮你建。
               建好环境就能添加服务器。
             </p>
             <div className="page-actions" style={{ justifyContent: "center", marginTop: 10 }}>
