@@ -194,10 +194,24 @@ def record(
         # 0 / '0' / '' 这类「本不该出现的全局哨兵」被归一到 NULL——记下来可溯源。
         logger.debug("审计日志 tenant_id=%r 归一化为 NULL（系统级事件）", tenant_id)
 
+    params = (normalized, user_id, server_id, command, result, created_at or _now())
+    # 自增主键按 dialect 取回：SQLite 用 cur.lastrowid；Postgres 没有 lastrowid，
+    # 靠 INSERT ... RETURNING id（见 store/postgres.py PostgresCursor 注释）。
+    # 测试里常传裸 sqlite3.Connection（没有 .dialect），getattr 兜底按 SQLite 走，
+    # 与既有行为逐字一致。
+    dialect = getattr(conn, "dialect", None)
+    if dialect is not None and not dialect.is_sqlite:
+        cur = conn.execute(
+            "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            params,
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row is not None else 0
     cur = conn.execute(
         "INSERT INTO audit_logs (tenant_id, user_id, server_id, command, result, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (normalized, user_id, server_id, command, result, created_at or _now()),
+        params,
     )
     return int(cur.lastrowid)
 

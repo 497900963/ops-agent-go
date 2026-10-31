@@ -26,7 +26,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from . import db
+from . import db, store
 
 __all__ = [
     "TABLE",
@@ -118,9 +118,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
-def connect(path: str | None = None) -> sqlite3.Connection:
-    """读写连接（WAL + 外键）。库不存在时抛 ``FileNotFoundError``，由接口层转 503。"""
-    return db.connect_writable(path)
+def connect(path: str | None = None) -> store.StoreConnection:
+    """租户管理的连接：**跨租户**（Postgres 走 admin 角色，SQLite 走读写连接）。
+
+    tenants 是全仓库唯一一张没有 ``tenant_id`` 列的表（它自己就是隔离键），租户管理
+    是 admin 的全局动作，天然跨租户。Postgres 下 ``tenants`` 的 RLS 只给应用角色
+    ``SELECT``（且只看得见 ``id = current_tenant_id()`` 那一行，schema_pg.sql §8——
+    「租户是身份主体，应用角色不该自己建行」），应用角色**建不了租户**；所以这里走
+    :meth:`store.Store.connect_admin`（``ops_agent_admin`` 全租户策略，不是关 RLS，
+    是换宽一点的谓词）。SQLite 没有 RLS，``connect_writable`` 即跨租户。
+
+    库不存在时抛 ``FileNotFoundError``，由接口层转 503。
+    """
+    backend = store.get_store(path=path)
+    if hasattr(backend, "connect_admin"):
+        return backend.connect_admin()
+    return backend.connect_writable()
 
 
 def normalize_name(value: object) -> str:
@@ -173,7 +186,7 @@ def get_tenant(con: sqlite3.Connection, *, tenant_id: int) -> dict[str, Any] | N
 
 
 def name_taken(
-    con: sqlite3.Connection,
+    con: store.StoreConnection,
     *,
     name: str,
     exclude_tenant_id: int | None = None,
@@ -182,12 +195,24 @@ def name_taken(
 
     - 比较前先 :func:`normalize_name`（接口层已经去过空白，这里再兜一次），
       所以「acme」和「 acme 」算同一个名字；
-    - 用 ``COLLATE NOCASE`` 做大小写不敏感比较：租户名是给人看的显示名，
-      大小写差异不该被当成两个租户；库里没有 UNIQUE 约束，这一层是唯一兜底；
+    - 大小写不敏感：租户名是给人看的显示名，大小写差异不该被当成两个租户；
+      库里没有 UNIQUE 约束，这一层是唯一兜底；
     - ``exclude_tenant_id`` 用于改名时排除自己（改回原名不冲突）。
+
+    **实现方式 ①（按 dialect 分支）**：SQLite 用 ``name = ? COLLATE NOCASE``（大小写
+    不敏感、可走 ``name`` 索引）；Postgres 没有 ``NOCASE`` 排序规则，那句 SQL 会报
+    ``collation "nocase" for encoding "UTF8" does not exist`` → 500（验收卡 t_c9d5a7e3
+    实测），所以换 ``LOWER(name) = LOWER(?)``。选 ① 而不是 ②（两边统一 ``LOWER``）：
+    ② 会让 SQLite 也绕开 ``name`` 索引，而 tenants 表虽小，保持 SQLite 既有行为
+    （COLLATE NOCASE）逐字不变最稳——SQLite 的 409 用例已全量覆盖，不为省两行引入
+    回归面。``LOWER`` 与 ``COLLATE NOCASE`` 在 ASCII 上语义一致（两侧都归一化），
+    两条后端返回同一份「大小写不敏感查重」。
     """
     text = normalize_name(name)
-    sql = "SELECT 1 FROM tenants WHERE name = ? COLLATE NOCASE"
+    if con.dialect.is_sqlite:
+        sql = "SELECT 1 FROM tenants WHERE name = ? COLLATE NOCASE"
+    else:
+        sql = "SELECT 1 FROM tenants WHERE LOWER(name) = LOWER(?)"
     params: list[Any] = [text]
     if exclude_tenant_id is not None:
         sql += " AND id != ?"
@@ -222,7 +247,7 @@ def count_users(con: sqlite3.Connection, *, tenant_id: int) -> int:
 
 
 def create_tenant(
-    con: sqlite3.Connection,
+    con: store.StoreConnection,
     *,
     name: str,
     created_at: str | None = None,
@@ -231,13 +256,26 @@ def create_tenant(
 
     唯一性不靠数据库约束（name 没有 UNIQUE），调用方需要在同一个事务里先过
     :func:`name_taken`，再调本函数——BEGIN IMMEDIATE 已经串行化了写入，检查不会漏。
+
+    自增主键的取回按 dialect 分支：SQLite 用 ``cur.lastrowid``；Postgres 没有
+    ``lastrowid``，靠 ``INSERT ... RETURNING id``（见 store/postgres.py PostgresCursor
+    注释——本模块 INSERT 一律带 RETURNING）。SQLite 的既有行为（lastrowid）逐字不变。
     """
     text = normalize_name(name)
-    cur = con.execute(
-        f"INSERT INTO {TABLE} (name, created_at) VALUES (?, ?)",
-        (text, created_at or _now()),
-    )
-    created = get_tenant(con, tenant_id=int(cur.lastrowid or 0))
+    if con.dialect.is_sqlite:
+        cur = con.execute(
+            f"INSERT INTO {TABLE} (name, created_at) VALUES (?, ?)",
+            (text, created_at or _now()),
+        )
+        new_id = int(cur.lastrowid or 0)
+    else:
+        cur = con.execute(
+            f"INSERT INTO {TABLE} (name, created_at) VALUES (?, ?) RETURNING id",
+            (text, created_at or _now()),
+        )
+        row = cur.fetchone()
+        new_id = int(row[0]) if row is not None else 0
+    created = get_tenant(con, tenant_id=new_id)
     if created is None:  # pragma: no cover - 插入后立刻读不到只可能是库被换掉
         raise RuntimeError("租户写入后读取失败")
     return created

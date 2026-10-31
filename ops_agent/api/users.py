@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .. import audit, auth, store, users
+from .tenant_scope import scope_connection
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -116,12 +117,21 @@ def admin(user: auth.SessionUser = Depends(auth.require_admin)) -> auth.SessionU
 
 
 @contextmanager
-def _connection() -> Iterator[store.StoreConnection]:
+def _connection(user: auth.SessionUser) -> Iterator[store.StoreConnection]:
+    """读写连接 + 按会话租户设 RLS 上下文（缺陷 B：API 层从不 set_tenant）。
+
+    用户管理是**租户作用域**接口（卡 t_c5e1bac0 验收：``GET /opsapi/users`` 返回本租户
+    用户、跨租户访问 403/404）：Postgres 下连接走 ``ops_agent`` 角色 + ``set_tenant``，
+    RLS 谓词 ``tenant_id = current_tenant_id()`` 只放行本租户行；会话没绑租户 → 400
+    （:func:`tenant_scope.scope_connection`，明确报错不静默返回空）。SQLite 下
+    ``set_tenant`` 是空操作，行为不变（admin 跨租户看全部）。
+    """
     try:
         con = users.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
+        scope_connection(con, user)
         yield con
     except store.ConstraintViolation as exc:  # 唯一约束 / 外键（并发重复建号、租户被并发改掉）
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
@@ -189,10 +199,12 @@ def _record(
 
 @router.get("", summary="用户列表（admin；含所属租户名，永不返回 password_hash）")
 def list_users(_admin: auth.SessionUser = Depends(admin)) -> dict[str, object]:
-    """全量用户（admin 跨租户视角）。字段固定为 id / username / role / tenant_id /
-    tenant_name / created_at——数据层的 SELECT 就不选 password_hash，页面拿不到。
+    """本租户用户（Postgres RLS 收窄；SQLite 下 admin 跨租户视角）。
+
+    字段固定为 id / username / role / tenant_id / tenant_name / created_at——数据层的
+    SELECT 就不选 password_hash，页面拿不到。
     """
-    with _connection() as con:
+    with _connection(_admin) as con:
         rows = users.list_users(con)
         names = users.tenant_names(con, [row["tenant_id"] for row in rows])
         items = []
@@ -211,7 +223,7 @@ def create_user(payload: UserCreate, admin_user: auth.SessionUser = Depends(admi
     """
     username = payload.username  # field_validator 已经 strip 过并挡住空白/空值
     password = _require_password(payload.password)
-    with _connection() as con:
+    with _connection(admin_user) as con:
         if not users.tenant_exists(con, tenant_id=payload.tenant_id):
             raise HTTPException(
                 status_code=422,
@@ -257,7 +269,7 @@ def update_user(
             detail="请求体为空：至少给出 role / tenant_id 之一（username 不可改，传了会被拒）",
         )
 
-    with _connection() as con:
+    with _connection(admin_user) as con:
         target = users.get_user(con, user_id=user_id)
         if target is None:
             raise _not_found(user_id)
@@ -298,7 +310,7 @@ def reset_password(
     库里是新的 PBKDF2 派生值，所以用旧密码登录立刻失败（session 不受影响，要重登一次）。
     """
     new_password = _require_password(payload.password)
-    with _connection() as con:
+    with _connection(admin_user) as con:
         target = users.get_user(con, user_id=user_id)
         if target is None:
             raise _not_found(user_id)
@@ -328,7 +340,7 @@ def delete_user(
             detail="不能删除自己的账号：当前会话就是这个账号，删完就没有管理员能登录了。",
         )
 
-    with _connection() as con:
+    with _connection(admin_user) as con:
         target = users.get_user(con, user_id=user_id)
         if target is None:
             raise _not_found(user_id)
