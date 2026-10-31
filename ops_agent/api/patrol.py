@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import auth, patrol, store
+from .tenant_scope import scope_connection
 
 router = APIRouter(tags=["patrol"])
 
@@ -84,6 +85,7 @@ def _parse_day(date: str | None) -> tuple[str, str]:
 @router.get("/patrol/timeline", summary="全天时间线：合并当天五类事件，按时间升序")
 def timeline(
     date: str = Query(..., pattern=_DATE_PATTERN, description="YYYY-MM-DD"),
+    user: auth.SessionUser = Depends(auth.current_user),
     tenant: int = Depends(tenant_id),
 ) -> dict[str, Any]:
     """合并 ``[date 00:00, date 23:59:59]`` 内五类事件，按时间升序。
@@ -91,10 +93,14 @@ def timeline(
     五类：采集异常（``patrol_events``）、巡检任务（``patrol_runs`` kind=schedule）、
     阈值触发（``patrol_runs`` kind=threshold）、审批执行（``task_steps`` action=approval）、
     审计写操作（``audit_logs``，含系统级 NULL 事件）。聚合在库层一条 UNION ALL 完成。
+
+    卡 t_c5e1bac0 缺陷 B：连接拿到后先 :func:`scope_connection` 设租户上下文，
+    Postgres 下五张多租户表的 RLS 才放行本租户行；SQLite 下空操作不变。
     """
     day_start, day_end = _parse_day(date)
     con = store.connect_readonly()
     try:
+        scope_connection(con, user)
         items = store.get_store().timeline.for_day(
             con, tenant_id=tenant, day_start=day_start, day_end=day_end
         )
@@ -122,6 +128,7 @@ def daily_report(
     day_start, day_end = _parse_day(date)
     con = store.connect_writable()
     try:
+        scope_connection(con, user)
         items = store.get_store().timeline.for_day(
             con, tenant_id=tenant, day_start=day_start, day_end=day_end
         )
@@ -172,11 +179,13 @@ def _validate_server(con: store.StoreConnection, tenant: int, server_id: int | N
 
 @router.get("/patrol/thresholds", summary="阈值规则列表（仅本租户）")
 def list_thresholds(
+    user: auth.SessionUser = Depends(auth.current_user),
     tenant: int = Depends(tenant_id),
 ) -> dict[str, Any]:
     """本租户全部阈值规则（含停用），按 id 升序。"""
     con = store.connect_readonly()
     try:
+        scope_connection(con, user)
         items = store.get_store().patrol_thresholds.list_all(con, tenant_id=tenant)
     finally:
         con.close()
@@ -192,6 +201,7 @@ def create_threshold(
     """建一条规则。``server_id`` 为空 = 全部机器；指定 = 只对该机器。"""
     con = store.connect_writable()
     try:
+        scope_connection(con, user)
         _validate_server(con, tenant, payload.server_id)
         rule_id = store.get_store().patrol_thresholds.create(
             con,
@@ -224,6 +234,7 @@ def update_threshold(
     """整条替换（不带增量合并）。跨租户的 id 与不存在的一样 404。"""
     con = store.connect_writable()
     try:
+        scope_connection(con, user)
         _validate_server(con, tenant, payload.server_id)
         changed = store.get_store().patrol_thresholds.update(
             con,
@@ -260,6 +271,7 @@ def delete_threshold(
     """删除规则（带租户过滤）。跨租户的 id 与不存在的一样 404。"""
     con = store.connect_writable()
     try:
+        scope_connection(con, user)
         changed = store.get_store().patrol_thresholds.delete(con, tenant_id=tenant, threshold_id=threshold_id)
         con.commit()
     finally:

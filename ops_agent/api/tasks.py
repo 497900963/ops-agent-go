@@ -53,6 +53,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth, diagnose, model_config, roles, servers, store
+from .tenant_scope import scope_connection
 
 logger = logging.getLogger(__name__)
 from ..ssh import PREFLIGHT_COMMAND
@@ -377,8 +378,18 @@ def _tenant(user: auth.SessionUser) -> int:
 
 
 def _connect_rw() -> store.StoreConnection:
-    """写连接（建任务 / 审批落库走它）。"""
-    return diagnose.connect()
+    """写连接（建任务 / 审批落库走它）。
+
+    卡 t_c5e1bac0 缺陷 B：原走 ``diagnose.connect()`` 拿裸 ``sqlite3.Connection``——
+    没有 ``.dialect`` 属性，``scope_connection`` 内部 ``con.dialect.is_sqlite`` 会
+    AttributeError；Postgres 下也根本没有 ``set_tenant`` 这条路。改成仓储统一连接
+    （:meth:`Store.connect_writable`），SQLite 下仍是 WAL + 外键 + 行按列名取，
+    append-only 触发器在 ``init_db`` 时已落库（``CREATE TRIGGER IF NOT EXISTS``，
+    持久化），原 ``diagnose.connect`` 里那条 ``audit.ensure_schema`` 只是幂等重装，
+    换连接不改变 SQLite 的审计兜底行为。调用方拿到连接后必须先
+    :func:`scope_connection` 再执行业务 SQL。
+    """
+    return store.connect_writable()
 
 
 def _connect_ro() -> store.StoreConnection:
@@ -427,7 +438,7 @@ def _load_steps_with_server(con: store.StoreConnection, task_id: int, tenant_id:
 
 
 def _load(
-    task_id: int, tenant_id: int, allowed: list[int] | None = None
+    task_id: int, tenant_id: int, allowed: list[int] | None = None, *, user: auth.SessionUser
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """取一条任务（含步骤）。``allowed`` = 当前会话被授权的 server_id；``None`` = 不过滤。
 
@@ -439,9 +450,13 @@ def _load(
     看板卡 t_7dd725ef：顺带把 ``task_servers`` 里的多选清单读出来挂在
     ``task["_selected_servers"]`` 上（None = 老数据迁移前 / 客户级排查），:func:`_task_payload`
     取它给 ``task.servers`` 字段，避免改 ``_load`` 的返回 arity（调用方很多）。
+
+    卡 t_c5e1bac0 缺陷 B：连接拿到后先 :func:`scope_connection` 设租户上下文，Postgres
+    下 RLS 谓词 ``tenant_id = current_tenant_id()`` 才放行本租户行；SQLite 下空操作不变。
     """
     con = _connect_ro()
     try:
+        scope_connection(con, user)
         task = diagnose.load_task(con, task_id, tenant_id=tenant_id)
         if task is None:
             raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
@@ -505,9 +520,17 @@ def _scoped_page(
     return (int(total[0]) if total is not None else 0), [dict(row) for row in rows]
 
 
-def _list(tenant_id: int, limit: int, offset: int, allowed: list[int] | None = None) -> dict[str, Any]:
+def _list(
+    tenant_id: int,
+    limit: int,
+    offset: int,
+    allowed: list[int] | None = None,
+    *,
+    user: auth.SessionUser,
+) -> dict[str, Any]:
     con = _connect_ro()
     try:
+        scope_connection(con, user)
         if allowed is None:
             repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
             total = repo.count(con, tenant_id=tenant_id)
@@ -618,18 +641,23 @@ def _preflight(
     server_id: int | None,
     server_ids: list[int] | None,
     allowed: list[int] | None,
+    user: auth.SessionUser,
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     """连通性预检（建任务之前）：解析目标 + 真实 SSH 逐台并发探活。
 
     返回 ``(目标服务器行, 预检结果列表)``。失败结果也原样返回，由调用方按 ``ok`` 分流——
     预检本身不抛 422，留给 :func:`create_task` 在写完审计后统一回 ``JSONResponse``。
 
-    用读写连接（:func:`diagnose.connect`）是因为 :func:`diagnose.resolve_executor` 取凭证
-    走的就是这条路径，类型与生产一致；预检期间连接只用于建执行器（SELECT + 解密），
+    用读写连接（:func:`_connect_rw`，仓储统一连接）是因为 :func:`diagnose.resolve_executor`
+    取凭证走的就是这条路径，类型与生产一致；预检期间连接只用于建执行器（SELECT + 解密），
     并发探针阶段不再碰库。
+
+    卡 t_c5e1bac0 缺陷 B：连接拿到后先 :func:`scope_connection` 设租户上下文——
+    ``servers`` / 凭证查询都按租户收窄，Postgres RLS 不再 fail-closed。
     """
     con = _connect_rw()
     try:
+        scope_connection(con, user)
         targets = _preflight_targets(
             con,
             tenant_id=tenant_id,
@@ -677,15 +705,21 @@ def _resolve_server_selection(payload: TaskCreate) -> tuple[list[int] | None, in
     return None, None
 
 
-def _record_preflight_failures(*, tenant_id: int, user_id: int, failed: list[Any]) -> None:
+def _record_preflight_failures(
+    *, tenant_id: int, user_id: int, failed: list[Any], user: auth.SessionUser
+) -> None:
     """预检失败：每台失败服务器记一条 ``diagnose.preflight_failed`` 审计（含 server_id 与原因）。
 
     只写 ``audit_logs``（append-only），不落 ``tasks`` / ``task_steps`` / 报告——
     预检失败时任务根本没建。审计失败不阻断 422 响应（日志问题不该让客户等）。
     原因文案由 :func:`ops_agent.ssh.classify_preflight_failure` 给出，已脱敏、不含明文凭证。
+
+    卡 t_c5e1bac0 缺陷 B：``audit_logs`` 是多租户表（Postgres RLS），写之前必须
+    :func:`scope_connection` 设租户上下文，否则 INSERT 被 RLS 拦下、审计丢条目。
     """
     con = _connect_rw()
     try:
+        scope_connection(con, user)
         for r in failed:
             diagnose._audit(  # noqa: SLF001 —— 复用 SAVEPOINT+audit.record 的既有口径
                 con,
@@ -733,11 +767,14 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
         server_id=payload.server_id if server_ids is None else None,
         server_ids=server_ids,
         allowed=allowed,
+        user=user,
     )
     failed = [r for r in results if not r.ok]
     if failed:
         # 失败：只记审计（不落 tasks / task_steps / 报告），再回 422 指名哪台什么原因
-        _record_preflight_failures(tenant_id=tenant_id, user_id=int(user.user_id), failed=failed)
+        _record_preflight_failures(
+            tenant_id=tenant_id, user_id=int(user.user_id), failed=failed, user=user
+        )
         return JSONResponse(
             status_code=422,
             content={
@@ -752,6 +789,7 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     # 2) 全部通过 → 建任务 + 把预检结果落成时间线步骤（每台一条 preflight，含耗时）
     con = _connect_rw()
     try:
+        scope_connection(con, user)  # 卡 t_c5e1bac0 缺陷 B：tasks/task_steps/task_servers 都挂 RLS
         repo = store.get_store().tasks  # SQL 在仓储层，接口层不拼查询
         task_id = repo.insert(
             con,
@@ -792,7 +830,7 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     )
     thread.start()
 
-    task, steps = await run_in_threadpool(_load, task_id, tenant_id, allowed)
+    task, steps = await run_in_threadpool(_load, task_id, tenant_id, allowed, user=user)
     return {"task": _task_payload(task, steps)}
 
 
@@ -802,13 +840,17 @@ async def list_tasks(
     offset: int = Query(0, ge=0, description="翻页偏移"),
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
-    page = await run_in_threadpool(_list, _tenant(user), limit, offset, roles.server_scope_for(user))
+    page = await run_in_threadpool(
+        _list, _tenant(user), limit, offset, roles.server_scope_for(user), user=user
+    )
     return {"source": "tasks", **page}
 
 
 @router.get("/{task_id}", summary="任务详情 + 完整时间线（页面刷新/回放的数据源，未授权 404）")
 async def get_task(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
+    task, steps = await run_in_threadpool(
+        _load, task_id, _tenant(user), roles.server_scope_for(user), user=user
+    )
     return {"task": _task_payload(task, steps)}
 
 
@@ -818,7 +860,9 @@ async def list_task_steps(
     after_seq: int = Query(0, ge=0, description="只返回 seq 大于它的步骤（断点续拉/回放）"),
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
+    task, steps = await run_in_threadpool(
+        _load, task_id, _tenant(user), roles.server_scope_for(user), user=user
+    )
     status = str(task.get("status") or TASK_RUNNING)
     last_seq = steps[-1]["seq"] if steps else None
     selected = [step for step in steps if int(step.get("seq") or 0) > after_seq]
@@ -843,7 +887,7 @@ async def task_events(
 ) -> StreamingResponse:
     tenant_id = _tenant(user)
     allowed = roles.server_scope_for(user)
-    await run_in_threadpool(_load, task_id, tenant_id, allowed)  # 404 / 越权在这里先拦住
+    await run_in_threadpool(_load, task_id, tenant_id, allowed, user=user)  # 404 / 越权在这里先拦住
     # 断线重连：浏览器会带 Last-Event-ID（= 最后收到的 step 的 seq），只补推更大的 seq
     last_event_id = _last_event_id(request)
 
@@ -856,7 +900,7 @@ async def task_events(
             if await request.is_disconnected():
                 return
             try:
-                snapshot = await run_in_threadpool(_snapshot, task_id, tenant_id, allowed)
+                snapshot = await run_in_threadpool(_snapshot, task_id, tenant_id, allowed, user=user)
             except HTTPException:
                 yield _sse("end", {"task_id": task_id, "reason": "deleted"})
                 return
@@ -895,9 +939,11 @@ async def task_events(
     )
 
 
-def _snapshot(task_id: int, tenant_id: int, allowed: list[int] | None = None) -> dict[str, Any]:
+def _snapshot(
+    task_id: int, tenant_id: int, allowed: list[int] | None = None, *, user: auth.SessionUser
+) -> dict[str, Any]:
     """SSE 的一帧：整份任务快照（含全部步骤，状态已由服务端算好）。"""
-    task, steps = _load(task_id, tenant_id, allowed)
+    task, steps = _load(task_id, tenant_id, allowed, user=user)
     return {"task": _task_payload(task, steps)}
 
 
@@ -924,7 +970,9 @@ async def approve_task(
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
     tenant_id = _tenant(user)
-    task, _ = await run_in_threadpool(_load, task_id, tenant_id, roles.server_scope_for(user))
+    task, _ = await run_in_threadpool(
+        _load, task_id, tenant_id, roles.server_scope_for(user), user=user
+    )
     if task["status"] != TASK_PENDING_APPROVAL:
         raise HTTPException(
             status_code=409,
@@ -941,7 +989,9 @@ async def approve_task(
     )
     if not handled:
         raise HTTPException(status_code=409, detail="审批状态已变化（可能已被处理），请刷新任务")
-    task, steps = await run_in_threadpool(_load, task_id, tenant_id, roles.server_scope_for(user))
+    task, steps = await run_in_threadpool(
+        _load, task_id, tenant_id, roles.server_scope_for(user), user=user
+    )
     return {"task": _task_payload(task, steps)}
 
 
@@ -969,7 +1019,9 @@ def _build_report(task: dict[str, Any], steps: list[dict[str, Any]]) -> dict[str
 
 @router.get("/{task_id}/report", summary="排查报告（结构化 sections + metrics + 可读 markdown）")
 async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, Any]:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
+    task, steps = await run_in_threadpool(
+        _load, task_id, _tenant(user), roles.server_scope_for(user), user=user
+    )
     if task["status"] not in TERMINAL_STATUSES:
         raise HTTPException(
             status_code=409,
@@ -985,7 +1037,9 @@ async def get_report(task_id: int, user: auth.SessionUser = Depends(auth.current
     summary="排查报告 markdown 原文（下载/复制用）",
 )
 async def get_report_markdown(task_id: int, user: auth.SessionUser = Depends(auth.current_user)) -> PlainTextResponse:
-    task, steps = await run_in_threadpool(_load, task_id, _tenant(user), roles.server_scope_for(user))
+    task, steps = await run_in_threadpool(
+        _load, task_id, _tenant(user), roles.server_scope_for(user), user=user
+    )
     if task["status"] not in TERMINAL_STATUSES:
         raise HTTPException(status_code=409, detail="排查还没结束，结束后才能导出报告")
     report = await run_in_threadpool(_build_report, task, steps)
