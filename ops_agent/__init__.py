@@ -9,6 +9,15 @@
 依据：docs/垂直Agent数据库-SQLite模式.md §打包（uv pip install → ops-agent serve）。
 """
 
-__version__ = "0.1.0"
+try:  # 单一真源：版本只在 pyproject.toml 里写一次，这里从包元数据读
+    from importlib.metadata import PackageNotFoundError as _PkgNotFound
+    from importlib.metadata import version as _pkg_version
+
+    try:
+        __version__ = _pkg_version("ops-agent")
+    except _PkgNotFound:  # 源码目录直接跑（没装包）时回落
+        __version__ = "0.1.1"
+except Exception:  # 元数据不可用（极端裁剪环境）也不能让 import 失败
+    __version__ = "0.1.1"
 
 __all__ = ["__version__"]
