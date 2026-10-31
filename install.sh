@@ -25,6 +25,7 @@ RESET_PASSWORD=0
 ADMIN_USER="${OPS_AGENT_ADMIN_USER:-admin}"
 ADMIN_PASSWORD="${OPS_AGENT_ADMIN_PASSWORD:-}"
 ADMIN_TENANT_ID="${OPS_AGENT_ADMIN_TENANT_ID:-}"
+TENANT_NAME="${OPS_AGENT_TENANT_NAME:-默认客户}"
 ADMIN_DONE=0
 INIT_OK=0
 DB_PATH=""
@@ -54,6 +55,7 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   --no-init           不执行 ops-agent init-db（也不会创建 admin）
   --admin-user NAME   管理员登录名，默认 admin
   --admin-tenant-id ID 可选：把管理员挂到已有租户
+  --admin-tenant-name NAME 首装时库里没有租户则自动建默认租户的名字，默认「默认客户」
   --no-admin          不自动创建管理员
   --reset-password    重置管理员密码（忘记密码时用；不新建任何子命令，也不影响正常路径）
   -h, --help          显示帮助
@@ -69,6 +71,7 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   OPS_AGENT_ADMIN_USER 管理员登录名，默认 admin
   OPS_AGENT_ADMIN_PASSWORD 管理员密码（不设则终端交互输入）
   OPS_AGENT_ADMIN_TENANT_ID 可选租户 id
+  OPS_AGENT_TENANT_NAME 同 --admin-tenant-name
   OPS_AGENT_NO_ADMIN=1 跳过管理员创建
 
 安装后：
@@ -166,6 +169,38 @@ print("[ops-agent] 已重置密码：%s（登录名不变，立即生效）" % u
 ' "$DB_PATH" "$ADMIN_USER"
 }
 
+ensure_tenant() {
+  # 首装鸡生蛋：空库里没有租户时，create-user 要么因外键失败、要么建出未绑租户的
+  # 账号（登录后看不了总览），而建租户又必须先有 admin——没有可用入口。对齐
+  # deploy/install.sh 的做法：已有租户就用第一个，没有就建一个默认租户。
+  # 标准输出第一行是租户 id；本次新建时第二行输出 created。失败时无输出、
+  # 调用方退回旧行为（不绑租户），不让安装整体失败。
+  [ -n "$TOOL_PY" ] && [ -x "$TOOL_PY" ] || return 1
+  [ -n "$DB_PATH" ] || return 1
+  "$TOOL_PY" - "$DB_PATH" "$TENANT_NAME" <<'PY'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+try:
+    row = con.execute("SELECT id FROM tenants ORDER BY id LIMIT 1").fetchone()
+    if row:
+        print(row[0])
+    else:
+        cur = con.execute(
+            "INSERT INTO tenants (name, created_at) VALUES (?, datetime('now'))",
+            (sys.argv[2],),
+        )
+        con.commit()
+        print(cur.lastrowid)
+        print("created")
+except sqlite3.Error:
+    pass
+finally:
+    con.close()
+PY
+}
+
 create_admin() {
   resolve_tool_python || { warn "无法定位安装环境，跳过 admin 创建"; return 0; }
 
@@ -192,6 +227,21 @@ PY
     info "管理员已存在，跳过：${ADMIN_USER}（不会重置密码）"
     ADMIN_DONE=1
     return 0
+  fi
+
+  # 没显式指定租户时先确保库里有租户可用（首装自动建默认租户），管理员直接绑上去；
+  # 显式给了 --admin-tenant-id 就按给的来，不自动建。
+  if [ -z "$ADMIN_TENANT_ID" ]; then
+    local tenant_out
+    tenant_out="$(ensure_tenant)" || tenant_out=""
+    if [ -n "$tenant_out" ]; then
+      ADMIN_TENANT_ID="$(printf '%s\n' "$tenant_out" | head -n1)"
+      if printf '%s\n' "$tenant_out" | grep -qx 'created'; then
+        info "已建默认租户：#${ADMIN_TENANT_ID} ${TENANT_NAME}"
+      fi
+    else
+      warn "无法确认租户，管理员将不绑租户创建（登录后需先建租户再绑定）"
+    fi
   fi
 
   local -a create_args=(create-user --username "$ADMIN_USER" --db "$DB_PATH")
@@ -283,6 +333,15 @@ while [ "$#" -gt 0 ]; do
       ADMIN_TENANT_ID="${1#*=}"
       shift
       ;;
+    --admin-tenant-name)
+      [ "$#" -ge 2 ] || die "--admin-tenant-name 需要参数"
+      TENANT_NAME="$2"
+      shift 2
+      ;;
+    --admin-tenant-name=*)
+      TENANT_NAME="${1#*=}"
+      shift
+      ;;
     --no-admin)
       NO_ADMIN=1
       shift
@@ -312,6 +371,7 @@ done
 
 VERSION="${VERSION#v}"
 [ -n "$ADMIN_USER" ] || ADMIN_USER="admin"
+[ -n "$TENANT_NAME" ] || die "默认租户名不能为空（--admin-tenant-name）"
 
 # 产品线只认 single / server：拼错一个值最常见的后果是「想用 server 却装了 single」，
 # 装完才发现没有用户管理比当场报错危险得多——所以这里直接 die，不静默降级。
