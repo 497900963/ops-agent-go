@@ -224,7 +224,70 @@ PY
   }
 
   if [ "$admin_exists" = "1" ]; then
-    info "管理员已存在，跳过：${ADMIN_USER}（不会重置密码）"
+    info "管理员已存在，跳过创建：${ADMIN_USER}（不会重置密码）"
+    # 2026-10-31 补：旧版安装器建出来的 admin 可能是 member、且没绑租户。重跑安装器
+    # 不该只是跳过——顺手修好这两处，否则用户登录后看不到总览、也没有管理权限。
+    local need_tenant need_role
+    need_tenant=0
+    need_role=0
+    local probe
+    probe="$("$TOOL_PY" - "$DB_PATH" "$ADMIN_USER" <<'PROBE'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+try:
+    row = con.execute(
+        "SELECT tenant_id, role FROM users WHERE username = ?", (sys.argv[2],)
+    ).fetchone()
+    print("1" if row and row[0] is None else "0")
+    print("1" if row and row[1] != "admin" else "0")
+except sqlite3.Error:
+    print("0")
+    print("0")
+finally:
+    con.close()
+PROBE
+    )"
+    need_tenant="$(printf '%s\n' "$probe" | sed -n '1p')"
+    need_role="$(printf '%s\n' "$probe" | sed -n '2p')"
+
+    if [ "${need_role:-0}" = "1" ]; then
+      "$TOOL_PY" - "$DB_PATH" "$ADMIN_USER" <<'FIXROLE'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+con.execute("UPDATE users SET role = 'admin' WHERE username = ?", (sys.argv[2],))
+con.commit()
+con.close()
+FIXROLE
+      info "已把 ${ADMIN_USER} 的角色修成 admin（旧版安装器建成了 member）"
+    fi
+
+    if [ "${need_tenant:-0}" = "1" ]; then
+      local tenant_fix fix_id
+      tenant_fix="$(ensure_tenant)" || tenant_fix=""
+      if [ -n "$tenant_fix" ]; then
+        fix_id="$(printf '%s\n' "$tenant_fix" | head -n1)"
+        "$TOOL_PY" - "$DB_PATH" "$ADMIN_USER" "$fix_id" <<'FIXTENANT'
+import sqlite3
+import sys
+
+con = sqlite3.connect(sys.argv[1])
+con.execute(
+    "UPDATE users SET tenant_id = ? WHERE username = ? AND tenant_id IS NULL",
+    (int(sys.argv[3]), sys.argv[2]),
+)
+con.commit()
+con.close()
+FIXTENANT
+        info "已把 ${ADMIN_USER} 绑定到租户 #${fix_id}（旧版安装器建出了未绑租户的账号）"
+      else
+        warn "无法补建租户；请手工执行：sqlite3 \"$DB_PATH\" \"INSERT INTO tenants(name,created_at) VALUES('默认客户',datetime('now'));\""
+      fi
+    fi
+
     ADMIN_DONE=1
     return 0
   fi
