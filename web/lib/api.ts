@@ -158,9 +158,38 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       data && typeof data === "object" && "detail" in data
         ? (data as { detail: unknown }).detail
         : null;
+    // 卡 t_32b83a4d：任何接口返回 409 + code=setup_required → 全局拦截跳 /setup。
+    // 只在这里做一次（apiFetch 是页面唯一出口），页面不各自写重定向。
+    if (res.status === 409 && hasSetupRequiredCode(detail)) {
+      redirectToSetup();
+    }
     throw new ApiError(res.status, detailToMessage(detail, res.status), detail ?? null);
   }
   return data as T;
+}
+
+/** 409 的 `detail`（或包着它的对象）里是否带 `code === "setup_required"`。 */
+function hasSetupRequiredCode(detail: unknown): boolean {
+  if (!detail || typeof detail !== "object") return false;
+  const d = detail as Record<string, unknown>;
+  if (d.code === "setup_required") return true;
+  // 后端可能把 code 放在 detail 对象里（FastAPI HTTPException 的 detail 是对象）：
+  // 取嵌套 detail 再查一次。
+  if (d.detail && typeof d.detail === "object") {
+    return (d.detail as Record<string, unknown>).code === "setup_required";
+  }
+  return false;
+}
+
+/**
+ * 跳到 /setup：整页导航（静态导出下没有 SPA 路由，window.location 最稳）。
+ * 已经在 /setup 或 /login 上就不再跳，避免死循环（setup 状态接口本身不会 409）。
+ */
+function redirectToSetup(): void {
+  if (typeof window === "undefined") return;
+  const path = window.location.pathname;
+  if (path.startsWith("/setup") || path.startsWith("/login")) return;
+  window.location.assign("/setup/");
 }
 
 function safeJson(text: string): unknown {
@@ -325,6 +354,72 @@ export async function setRoleServers(
     method: "PUT",
     body: JSON.stringify({ server_ids: serverIds }),
   });
+}
+
+// ------------------------------------------------------------------ 环境（租户内分组）
+//
+// 看板卡 t_f0e519d0（数据层 t_188945d0）：数据模型三层「租户 → 环境 → 服务器」。
+// 环境是租户内的分组（生产 / 测试 / CRM …），不进顶栏、不跨租户；切换按租户走，
+// 整个空间跟着换。用户 2026-10-31 拍板：
+// - 环境必须显式创建，系统**不代建默认环境**——建租户 → 建环境 → 加服务器；
+// - 老库升级不造默认环境，`servers.environment_id` 为空的老机器留在「未分组」，
+//   等用户自己归位；
+// - 添加服务器必须选环境（没环境时接口 422，页面提前禁用按钮）。
+//
+// 与租户口径一致：业务接口不接受前端传 tenant_id，环境永远挂在**会话租户**下；
+// 页面唯一要做的判断是「这个环境 id 是否出现在列表里」，不存在就按未分组处理。
+
+/** `GET /opsapi/environments` 的一行（environments 表：id / tenant_id / name）。 */
+export type Environment = {
+  id: number;
+  tenant_id: number;
+  name: string;
+  created_at: string;
+  /** 该环境下的服务器数（后端列表口径附带；没有就是 0）。 */
+  servers?: number;
+};
+
+export type EnvironmentListResponse = { environments: Environment[]; count: number };
+
+/**
+ * 当前租户的环境列表。后端未上线（404）时返回**空列表**而不是抛错：
+ * 页面把它当「还没有环境」处理，走空状态引导，不整页报错。
+ */
+export async function listEnvironments(): Promise<Environment[]> {
+  const res = await apiFetch<EnvironmentListResponse>("/environments").catch((err) => {
+    if (err instanceof ApiError && err.status === 404) return null;
+    throw err;
+  });
+  return res?.environments ?? [];
+}
+
+/** 新建环境（名称必填，重名由后端 409 裁决）。 */
+export async function createEnvironment(name: string): Promise<Environment> {
+  const res = await apiFetch<{ environment: Environment }>("/environments", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+  return res.environment;
+}
+
+/** 改名（局部更新：只送 name）。 */
+export async function renameEnvironment(
+  environmentId: number,
+  name: string,
+): Promise<Environment> {
+  const res = await apiFetch<{ environment: Environment }>(
+    `/environments/${environmentId}`,
+    { method: "PATCH", body: JSON.stringify({ name }) },
+  );
+  return res.environment;
+}
+
+/**
+ * 删除环境。该环境下还有服务器时后端 409（先把机器移走或删掉），前端在按钮上
+ * 提前给禁用 + 提示，409 仍然兜底走 toast。
+ */
+export async function deleteEnvironment(environmentId: number): Promise<void> {
+  await apiFetch(`/environments/${environmentId}`, { method: "DELETE" });
 }
 
 // ------------------------------------------------------------------ 模型池
@@ -713,4 +808,57 @@ export async function deleteKnowledge(id: number): Promise<{ deleted: boolean }>
  */
 export async function importKnowledgeFromChecks(): Promise<{ imported: number }> {
   return apiFetch<{ imported: number }>("/knowledge/import", { method: "POST" });
+}
+
+// ------------------------------------------------------------------ 首次配置向导
+//
+// 卡 t_32b83a4d（前端）：登录后若后端需要初始化，整站进入「向导模式」——只能看到
+// 创建客户 / 选择客户，完成后才进总览。接口契约由 t_d70a7383 提供（/opsapi/setup/*），
+// 这里只照抄后端下发的形状，不做业务判断。
+//
+// `GET /setup/status` 三种分支：
+// - `needs_setup=false` → 正常进总览（向导不渲染）；
+// - `needs_setup=true, reason="no_tenant"` → 还没有任何租户，先建一个（表单只有名称）；
+// - `needs_setup=true, reason="unbound_user"` → 已有租户，当前账号未绑定，列出来选。
+//
+// 提交动作两条：
+// - `POST /setup/tenant`（body `{name}`）→ 创建客户并绑定当前会话；
+// - `POST /setup/bind`（body `{tenant_id}`）→ 把当前账号绑定到已有客户。
+// 完成后端已把会话带上 tenant_id，前端直接跳 `/`，不需要重新登录。
+
+/** `GET /opsapi/setup/status` 的响应。 */
+export type SetupStatus = {
+  /** true = 需要初始化，整站进向导模式。 */
+  needs_setup: boolean;
+  /** needs_setup=true 时的原因分支。 */
+  reason?: "no_tenant" | "unbound_user";
+  /** reason="unbound_user" 时后端下发的可选租户列表（选一个绑定）。 */
+  tenants?: Customer[];
+};
+
+/** 查询是否处于首次配置向导状态。 */
+export async function getSetupStatus(): Promise<SetupStatus> {
+  return apiFetch<SetupStatus>("/setup/status");
+}
+
+/** 创建客户（no_tenant 分支）：创建并绑定当前会话，返回新租户。 */
+export async function createSetupTenant(name: string): Promise<Customer> {
+  const body = await apiFetch<{ tenant: Customer } | Customer>("/setup/tenant", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+  return body && typeof body === "object" && "tenant" in body && body.tenant
+    ? (body as { tenant: Customer }).tenant
+    : (body as Customer);
+}
+
+/** 绑定当前账号到已有客户（unbound_user 分支）。 */
+export async function bindSetupTenant(tenantId: number): Promise<Customer> {
+  const body = await apiFetch<{ tenant: Customer } | Customer>("/setup/bind", {
+    method: "POST",
+    body: JSON.stringify({ tenant_id: tenantId }),
+  });
+  return body && typeof body === "object" && "tenant" in body && body.tenant
+    ? (body as { tenant: Customer }).tenant
+    : (body as Customer);
 }
