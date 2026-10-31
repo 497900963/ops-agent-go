@@ -1,0 +1,104 @@
+/*
+ * /servers 页的页面级样式（卡 t_f0e519d0：服务器按「租户 → 环境 → 服务器」三层组织）。
+ *
+ * 只补 globals.css 没有的差量——通用类（.panel / .panel-head / .table-wrap /
+ * .data-table / .mini-tag / .filter-select / .empty / .modal-* / .field / .input /
+ * .primary-button / .ghost-button / .row-actions 等）一律沿用现有 servers 页那套，
+ * 不新造组件、不重画视觉。这里只负责：
+ *   1. 环境切换条（全部 / 生产 / 测试 / … + 管理入口），标签页形态、可横向滚动；
+ *   2. 环境分区标题行（环境名 + 机器数 + 分区操作），与表格分区共存；
+ *   3. 环境管理弹窗（新建 / 改名共用一个表单）的紧凑布局；
+ *   4. 窄屏（≤720px）下切换条保持单行滚动，分区标题不换行炸版。
+ */
+
+.envBar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(9, 15, 24, 0.5);
+}
+
+.envTab {
+  flex: 0 0 auto;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.envTab:hover {
+  color: var(--text-soft);
+}
+
+.envTabActive {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--cyan);
+}
+
+.envBarActions {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  padding-left: 6px;
+}
+
+/* ── 环境分区（列表按环境分组渲染） ─────────────────────────────────────── */
+
+.envSection {
+  margin-top: 18px;
+}
+
+.envSection:first-of-type {
+  margin-top: 0;
+}
+
+.envSectionHead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 2px 2px 8px;
+}
+
+.envSectionTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--text-soft);
+}
+
+/* ── 环境管理弹窗：新建 / 改名共用的紧凑表单 ───────────────────────────── */
+
+.envForm {
+  display: grid;
+  gap: 4px;
+}
+
+/* ── 窄屏：切换条单行滚动，分区头不挤炸 ────────────────────────────────── */
+
+@media (max-width: 720px) {
+  .envBar {
+    gap: 4px;
+  }
+
+  .envTab {
+    padding: 6px 10px;
+  }
+
+  .envBarActions {
+    margin-left: 0;
+  }
+}
