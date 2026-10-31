@@ -31,6 +31,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from starlette.concurrency import run_in_threadpool
 
 from .. import auth, config, store
+from .tenant_scope import scope_connection
 
 router = APIRouter(prefix="/audit-logs", tags=["audit"])
 
@@ -75,6 +76,7 @@ def parse_bound(raw: str | None, *, name: str) -> str | None:
 def query_logs(
     *,
     tenant_id: int,
+    user: auth.SessionUser,
     server_id: int | None = None,
     since: str | None = None,
     until: str | None = None,
@@ -88,10 +90,15 @@ def query_logs(
     事件也一并返回——它们是所有租户都该看到的；``False`` 只看本租户自己的行。
 
     SQL 在仓储层（``store.AuditLogRepository``）：接口层不拼查询、不认占位符。
+
+    卡 t_c5e1bac0 缺陷 B：连接拿到后先 :func:`scope_connection` 设租户上下文，
+    Postgres 下 ``audit_logs`` 的 RLS 谓词 ``tenant_id = current_tenant_id()`` 才放行
+    本租户行（含 ``tenant_id IS NULL`` 的全局事件）；SQLite 下空操作，行为不变。
     """
     repo = store.get_store().audit_logs
     con = store.connect_readonly()  # mode=ro：写不进去，页面也不提供写入口
     try:
+        scope_connection(con, user)
         total = repo.count(
             con,
             tenant_id=tenant_id,
@@ -155,6 +162,7 @@ async def list_audit_logs(
     page = await run_in_threadpool(
         query_logs,
         tenant_id=user.tenant_id,
+        user=user,
         server_id=server_id,
         since=since_norm,
         until=until_norm,

@@ -46,6 +46,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import audit, auth, crypto, store
 from .. import model_config as mc
+from .tenant_scope import scope_connection
 
 logger = logging.getLogger(__name__)
 
@@ -159,12 +160,21 @@ def admin(user: auth.SessionUser = Depends(auth.require_admin)) -> auth.SessionU
 
 
 @contextmanager
-def _connection() -> Iterator[store.StoreConnection]:
+def _connection(user: auth.SessionUser) -> Iterator[store.StoreConnection]:
+    """读写连接（卡 t_c5e1bac0 缺陷 B）。
+
+    ``model_configs`` 是**系统级**表（无 ``tenant_id`` 列，不按租户划分），这里的接口是
+    admin 的全局管理动作，所以走 :func:`scope_connection` 的 ``cross_tenant=True`` 分支：
+    不设租户 GUC，也不要求会话绑租户——配置查询 / 启用 / 删除按全局集合走。SQLite 下
+    同样空操作，行为不变。审计写 ``audit_logs`` 时 ``is_global=True``（tenant_id 记 NULL），
+    与「模型池是平台级配置」一致。
+    """
     try:
         con = store.connect_writable()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
+        scope_connection(con, user, cross_tenant=True)
         yield con
     except store.ConstraintViolation as exc:
         # 唯一约束冲突：名字重复，或并发启用撞了部分唯一索引
@@ -417,6 +427,9 @@ def _record_failure(
         logger.warning("审计日志写入失败：command=%s（模型配置操作已失败）", command)
         return
     try:
+        # 模型池是系统级配置，审计行 tenant_id 记 NULL（is_global=True）；连接走
+        # cross_tenant 通道，不设租户 GUC（卡 t_c5e1bac0 缺陷 B）。
+        scope_connection(con, user, cross_tenant=True)
         _record_audit(
             con,
             user=user,
@@ -438,7 +451,7 @@ def _do_create(
 ) -> dict[str, Any]:
     """新增配置（默认 enabled=0，不自动顶掉当前生效那条）+ 落审计。"""
     started = time.perf_counter()
-    with _connection() as con:
+    with _connection(user) as con:
         meta = mc.create(
             con,
             name=fields["name"],
@@ -472,7 +485,7 @@ def _do_update(
 ) -> dict[str, Any]:
     """改参数（与可选的密钥轮换）+ 落审计。不动 enabled。"""
     started = time.perf_counter()
-    with _connection() as con:
+    with _connection(user) as con:
         meta = mc.update(
             con,
             config_id=config_id,
@@ -518,7 +531,7 @@ def _do_update(
 )
 def list_models(admin_user: auth.SessionUser = Depends(admin)) -> dict[str, Any]:
     """全局模型池列表（admin only）。配置很少，不分页。"""
-    with _connection() as con:
+    with _connection(admin_user) as con:
         items, active = mc.list_all(con)
     return {"items": items, "active": active}
 
@@ -590,7 +603,7 @@ async def update_model(
     try:
         payload = _read_object(await request.body(), allowed=PATCH_FIELDS, action="修改模型配置")
 
-        with _connection() as con:
+        with _connection(admin_user) as con:
             existing = mc.get_meta(con, config_id)
             if existing is None:
                 raise _not_found(config_id)
@@ -649,7 +662,7 @@ def activate_model(
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
     try:
-        with _connection() as con:
+        with _connection(admin_user) as con:
             meta = mc.get_meta(con, config_id)
             if meta is None:
                 raise _not_found(config_id)
@@ -699,7 +712,7 @@ def deactivate_model(
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
     try:
-        with _connection() as con:
+        with _connection(admin_user) as con:
             meta = mc.get_meta(con, config_id)
             if meta is None:
                 raise _not_found(config_id)
@@ -739,7 +752,7 @@ def delete_model(
     tenant_id = auth.scope_tenant_id(admin_user)
     started = time.perf_counter()
     try:
-        with _connection() as con:
+        with _connection(admin_user) as con:
             meta = mc.get_meta(con, config_id)
             if meta is None:
                 raise _not_found(config_id)
@@ -785,7 +798,7 @@ async def test_model(
     """连通性测试（admin only）：真发一次请求，不 mock。"""
     tenant_id = auth.scope_tenant_id(admin_user)
 
-    with _connection() as con:
+    with _connection(admin_user) as con:
         row = mc.get_row(con, config_id)
         if row is None:
             raise _not_found(config_id)
@@ -838,6 +851,9 @@ def _record_audit_outside(*, user: auth.SessionUser, tenant_id: int, command: st
         # 库在测试过程中被删掉了：审计写不进去，配置也没得读，返回 503 才对
         raise auth.DatabaseUnavailable(f"数据库不存在：{mc.TABLE} 表不可用") from None
     try:
+        # 模型池是系统级配置，审计行 tenant_id 记 NULL（is_global=True）；连接走
+        # cross_tenant 通道，不设租户 GUC（卡 t_c5e1bac0 缺陷 B）。
+        scope_connection(con, user, cross_tenant=True)
         _record_audit(con, user=user, tenant_id=tenant_id, command=command, result=result)
     except store.Unavailable as exc:
         raise auth.DatabaseUnavailable(f"{mc.TABLE} 表不可用：{exc}") from exc

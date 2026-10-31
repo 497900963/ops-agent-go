@@ -157,6 +157,7 @@ def build_overview(
     db_path: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    user: object | None = None,
 ) -> dict[str, Any]:
     """组装总览页 payload（**只组装该租户看到的东西**）。
 
@@ -166,6 +167,11 @@ def build_overview(
 
     ``db_path`` / ``snapshot`` 仅供测试注入；生产走 config 默认库 + 采集快照文件。
     库文件不存在时抛 ``FileNotFoundError``（接口层翻成 503 并给操作指引）。
+
+    ``user`` 仅供接口层传入会话用户以设 Postgres RLS 租户上下文（卡 t_c5e1bac0 缺陷 B）：
+    传入则对连接调 :func:`ops_agent.api.tenant_scope.scope_connection`（SQLite 下空操作，
+    Postgres 下 ``set_tenant`` 让 ``servers`` / ``audit_logs`` 的 RLS 放行本租户行）；
+    不传（测试直接调 ``build_overview(tenant_id, ...)``）则跳过，行为与之前逐字一致。
     """
     if tenant_id is None:
         raise ValueError("tenant_id is required (multi-tenant isolation key)")
@@ -176,6 +182,13 @@ def build_overview(
 
     con = db.connect_readonly(db_path)
     try:
+        if user is not None:
+            # 延迟导入：本模块是核心数据层，顶层 ``from .api.tenant_scope import`` 会经
+            # ``ops_agent/api/__init__.py`` 拉起整条 api 子模块链，与 ``api.overview``
+            # 反向依赖本模块形成循环导入。请求期调用时 api 包已加载完毕，懒导入安全。
+            from .api.tenant_scope import scope_connection
+
+            scope_connection(con, user)
         server_rows = _list_servers(con, tenant_id)
         since = _iso(moment - timedelta(hours=_alert_window_hours()))
         failed = _failed_commands(con, tenant_id, since)

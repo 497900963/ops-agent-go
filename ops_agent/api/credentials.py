@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from .. import audit, auth, credentials, crypto, store
+from .tenant_scope import scope_connection
 
 logger = logging.getLogger(__name__)
 
@@ -173,12 +174,20 @@ def _not_found(server_id: int) -> HTTPException:
 
 
 @contextmanager
-def _connection() -> Iterator[store.StoreConnection]:
+def _connection(user: auth.SessionUser) -> Iterator[store.StoreConnection]:
+    """读写连接 + 按会话租户设 RLS 上下文（卡 t_c5e1bac0 缺陷 B）。
+
+    credentials 通过 ``servers.tenant_id`` 关联租户（servers 是多租户表，Postgres RLS）：
+    连接拿到后先 :func:`scope_connection` 设租户上下文，凭证查询 / 写入 / 删除才按本租户
+    收窄；SQLite 下 ``set_tenant`` 是空操作，行为不变。会话没绑租户 → 400
+    （:data:`tenant_scope.NO_TENANT_DETAIL`，明确报错不静默返回空）。
+    """
     try:
         con = credentials.connect()
     except FileNotFoundError as exc:
         raise auth.DatabaseUnavailable(str(exc)) from exc
     try:
+        scope_connection(con, user)
         yield con
     except store.ConstraintViolation as exc:  # 例如会话里的 tenant_id 在 tenants 表里已不存在
         raise HTTPException(status_code=409, detail=f"数据约束冲突：{exc}") from exc
@@ -339,8 +348,8 @@ def _view(con: store.StoreConnection, *, tenant_id: int, server_id: int, kind: s
     }
 
 
-def _list_views(tenant_id: int) -> list[dict[str, Any]]:
-    with _connection() as con:
+def _list_views(*, user: auth.SessionUser, tenant_id: int) -> list[dict[str, Any]]:
+    with _connection(user) as con:
         rows = credentials.list_credentials(con, tenant_id=tenant_id)
         return [
             view
@@ -359,7 +368,7 @@ def _store_credential(
     ``put_credential`` 内部是 ``BEGIN IMMEDIATE`` → 删旧 → 插新 → ``COMMIT``，轮换与
     CLI 同事务；校验（encode_secret → build_secret）发生在事务之前，烂输入不会先删旧行。
     """
-    with _connection() as con:
+    with _connection(user) as con:
         try:
             credentials.put_credential(con, tenant_id=tenant_id, server_id=server_id, secret=secret)
         except credentials.CredentialNotFound:
@@ -379,7 +388,7 @@ def _store_credential(
 
 
 def _delete_credential(*, user: auth.SessionUser, tenant_id: int, server_id: int) -> dict[str, Any]:
-    with _connection() as con:
+    with _connection(user) as con:
         if not credentials.has_credential(con, tenant_id=tenant_id, server_id=server_id):
             raise _not_found(server_id)
         kind = _peek_kind(con, tenant_id=tenant_id, server_id=server_id)  # 删之前取，删了就没了
@@ -441,7 +450,7 @@ async def create_credential(
 def list_credentials(user: auth.SessionUser = Depends(auth.require_admin)) -> dict[str, Any]:
     """本租户全部凭证的元信息（admin only；kind 从密文里取，解不开时回 null）。"""
     tenant_id = _tenant_of(user)
-    return {"credentials": _list_views(tenant_id), "count": len(_list_views(tenant_id))}
+    return {"credentials": _list_views(user=user, tenant_id=tenant_id), "count": len(_list_views(user=user, tenant_id=tenant_id))}
 
 
 @router.get(
@@ -452,7 +461,7 @@ def list_credentials(user: auth.SessionUser = Depends(auth.require_admin)) -> di
 def get_credential(server_id: int, user: auth.SessionUser = Depends(auth.require_admin)) -> dict[str, Any]:
     """一台机器的凭证元信息（admin only）；跨租户与不存在一样回 404。"""
     tenant_id = _tenant_of(user)
-    with _connection() as con:
+    with _connection(user) as con:
         view = _view(con, tenant_id=tenant_id, server_id=server_id)
     if view is None:
         raise _not_found(server_id)

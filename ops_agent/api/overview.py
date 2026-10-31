@@ -113,7 +113,9 @@ def overview(user: auth.SessionUser = Depends(auth.current_user)) -> dict:
     """
     tenant = tenant_id(user)
     try:
-        payload = build_overview(tenant)
+        # 卡 t_c5e1bac0 缺陷 B：把会话用户传下去，build_overview 在拿到连接后对它
+        # scope_connection 设 Postgres RLS 租户上下文（SQLite 下空操作，行为不变）。
+        payload = build_overview(tenant, user=user)
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=503,
