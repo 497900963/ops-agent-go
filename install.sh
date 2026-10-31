@@ -478,8 +478,18 @@ fi
 # 固定 3.12：torch 有 cp39–cp313 轮子，3.12 最稳；本机没有 3.12 时 uv 会自己下载一个。
 PYTHON_PIN="${OPS_AGENT_PYTHON:-3.12}"
 
+# 2026-10-31：Intel Mac（macOS x86_64）的 torch 轮子只到 2.2.2，2.3+ 只有 arm64。
+# 不钉住版本的话 uv 会解析到 2.8/2.9（都无 x86_64 mac 轮子）→ 整包依赖解析失败。
+CONSTRAINT_ARGS=()
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "x86_64" ]; then
+  CONSTRAINTS_FILE="$TMP/torch-constraints.txt"
+  printf 'torch<=2.2.2\n' > "$CONSTRAINTS_FILE"
+  CONSTRAINT_ARGS=(-c "$CONSTRAINTS_FILE")
+  warn "检测到 Intel Mac：torch 无 2.3+ 的 x86_64 轮子，已钉 torch<=2.2.2（知识库可用，版本较旧）"
+fi
+
 # bash 3.2（macOS 自带）在 set -u 下展开空数组会报 unbound variable，用 + 保护。
-if ! uv tool install --force --python "$PYTHON_PIN" ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"; then
+if ! uv tool install --force --python "$PYTHON_PIN" ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} ${CONSTRAINT_ARGS[@]+"${CONSTRAINT_ARGS[@]}"} "$WHEEL_FILE"; then
   warn "用 Python ${PYTHON_PIN} 安装失败，最后再试一次不指定解释器（可能因 torch 轮子缺失而失败）"
   uv tool install --force ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"
 fi
