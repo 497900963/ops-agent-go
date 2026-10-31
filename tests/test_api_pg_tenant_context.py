@@ -193,3 +193,36 @@ def test_create_tenant_distinct_name_is_201(pg_app):
         assert resp.status_code == 201, f"不同名该 201 不是 {resp.status_code}: {resp.text}"
         assert resp.json()["tenant"]["name"] == "newcorp"
 
+
+def test_create_tenant_by_unbound_admin_writes_system_level_audit(pg_app):
+    """卡 t_8663b20d（PG 缺陷 C）：建租户是系统级事件，审计 ``tenant.create`` 的
+    ``tenant_id`` 落 NULL（沿用 t_4363d4e2 口径）。
+
+    服务器版的真实场景：bootstrap admin（``tenant_id=None``，未绑租户）经系统级通道
+    （``connect_admin``，不受租户 RLS 约束）建租户。审计行挂在 NULL 租户名下——
+    ``audit_logs.tenant_id`` 是真外键，挂在新租户上会让它被自己的审计行锁死、永远删不掉；
+    NULL 既不违反外键，也按系统级事件对所有租户的审计页可见。
+
+    dave 是 admin 且 ``tenant_id=None``，正好复现这条路径。
+    """
+    with TestClient(create_app()) as client:
+        _login(client, "dave")
+        resp = client.post("/opsapi/tenants", json={"name": "system-co"})
+        assert resp.status_code == 201, f"建租户失败: {resp.status_code} {resp.text}"
+        new_id = resp.json()["tenant"]["id"]
+
+    con = pg_app.store.connect_admin()
+    try:
+        row = con.execute(
+            "SELECT tenant_id, command, result FROM audit_logs WHERE command = 'tenant.create' "
+            "AND result LIKE ? ORDER BY id DESC LIMIT 1",
+            (f"id={new_id}%",),
+        ).fetchone()
+    finally:
+        con.close()
+    assert row is not None, "建租户的系统级审计未落库（connect_admin 通道 + RETURNING 路径有问题）"
+    assert row[0] is None, f"系统级建租户审计 tenant_id 应为 NULL，实际 {row[0]!r}"
+    assert row[1] == "tenant.create"
+    assert f"id={new_id}" in row[2]
+
+

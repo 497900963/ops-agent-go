@@ -517,13 +517,32 @@ BEGIN
                        'USING (true) WITH CHECK (true)', t);
     END LOOP;
 
-    -- tenants 是租户登记表本身，没有 tenant_id 列，谓词写成 id = 会话租户，
-    -- 而且只给 SELECT：租户是身份主体，谁能建谁不能建是管理员的事（走 ops_agent_admin），
-    -- 应用角色只该读「自己那一行」。
-    DROP POLICY IF EXISTS tenant_isolation  ON public.tenants;
-    DROP POLICY IF EXISTS admin_all_tenants ON public.tenants;
+    -- tenants 是租户登记表本身，没有 tenant_id 列，谓词写成 id = 会话租户。
+    -- 租户是**系统级实体**（由它派生租户上下文），增/改/删是管理动作，必须走
+    -- ops_agent_admin 全租户通道（§2——不靠关 RLS，是换宽一点的策略谓词）。
+    -- 应用角色对 tenants **只读自己那一行**：FOR SELECT 给 id = 会话租户。
+    --
+    -- 为什么还要显式挂 FOR UPDATE / FOR DELETE 的 USING (false) 策略——
+    -- Postgres 的反直觉行为：若一张表**只有 FOR SELECT 策略、没有显式 UPDATE/DELETE
+    -- 策略**，SELECT 策略的 USING 会被复用来判定 UPDATE/DELETE 的可见行
+    -- （见 PG 文档 CREATE POLICY：no UPDATE policy → SELECT policy is used）。
+    -- 于是应用角色设了租户上下文后就能 UPDATE / DELETE「自己那行租户」——
+    -- 违背「租户是系统级实体、写只能走 admin 通道」。所以这里显式给 ops_agent
+    -- 挂上 FOR UPDATE / FOR DELETE 的 USING (false) 策略：一旦存在显式 UPDATE/DELETE
+    -- 策略，SELECT 策略就不再被复用，应用角色对 tenants 的 UPDATE / DELETE 一律
+    -- 0 行（写不进去），INSERT 则因无 INSERT 策略直接 42501。**不扩大应用角色权限**，
+    -- 只是把「SELECT 策略不该管写」这件事说死。卡 t_8663b20d（PG 缺陷 C）。
+    -- ops_agent_admin 仍走下面的 admin_all_tenants（FOR ALL，USING/WITH CHECK 均 true）。
+    DROP POLICY IF EXISTS tenant_isolation        ON public.tenants;
+    DROP POLICY IF EXISTS tenant_isolation_update ON public.tenants;
+    DROP POLICY IF EXISTS tenant_isolation_delete ON public.tenants;
+    DROP POLICY IF EXISTS admin_all_tenants       ON public.tenants;
     CREATE POLICY tenant_isolation ON public.tenants FOR SELECT TO ops_agent
         USING (id = public.current_tenant_id());
+    CREATE POLICY tenant_isolation_update ON public.tenants FOR UPDATE TO ops_agent
+        USING (false) WITH CHECK (false);
+    CREATE POLICY tenant_isolation_delete ON public.tenants FOR DELETE TO ops_agent
+        USING (false);
     CREATE POLICY admin_all_tenants ON public.tenants FOR ALL TO ops_agent_admin
         USING (true) WITH CHECK (true);
 

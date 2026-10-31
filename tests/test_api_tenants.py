@@ -535,3 +535,75 @@ def test_audit_tenant_id_falls_back_to_null_when_there_is_no_referenceable_tenan
     assert _audit_tenant_id(auth.SessionUser(user_id=1, username="a", tenant_id=1), target_id=5) == 1
     assert _audit_tenant_id(auth.SessionUser(user_id=1, username="a", tenant_id=1), target_id=1) is None
     assert _audit_tenant_id(auth.SessionUser(user_id=1, username="a", tenant_id=None), target_id=5) is None
+
+
+# --------------------------------------------------------------------- 通道边界
+
+
+#: 跨租户 admin 通道的符号——出现即「绕过租户 RLS 的写/读」，必须在白名单里。
+_ADMIN_CHANNEL_SYMBOLS = (
+    "connect_admin",
+    "connect_auth",
+    "ADMIN_ROLE",
+    "ops_agent_admin",
+    "cross_tenant=True",
+)
+
+#: 业务 API 模块（按租户收窄的 CRUD）：**绝不允许**引用 admin 通道符号——一旦引用就是
+#: 「普通业务查询/写绕过租户 RLS」的回归。卡 t_8663b20d（PG 缺陷 C）的 grep 守护。
+_BUSINESS_API_MODULES = frozenset(
+    {
+        "servers.py",
+        "credentials.py",
+        "tasks.py",
+        "users.py",
+        "audit_logs.py",
+        "overview.py",
+        "roles.py",
+        "patrol.py",
+        "kb.py",
+        "version.py",
+        "__init__.py",
+    }
+)
+
+
+def test_admin_channel_only_used_for_system_level_paths():
+    """卡 t_8663b20d：跨租户 admin 通道只用于系统级操作，普通业务查询仍走 ops_agent + RLS。
+
+    grep 守住两件事：
+
+    1. **业务 API 模块不引用 admin 通道符号**——servers / credentials / tasks / users /
+       audit / overview / roles / patrol / kb 这些按租户收窄的 CRUD，一旦碰
+       ``connect_admin`` / ``ADMIN_ROLE`` / ``cross_tenant=True`` 就是「普通业务绕过租户
+       RLS」的回归，门禁直接红。
+    2. **系统级通道确实接在租户管理上**——``ops_agent/tenants.py`` 走 ``connect_admin``
+       （建/改/删租户不受租户 RLS 约束，与登录用的 ``connect_auth()`` 同思路）。这条
+       接线断了，建租户就回到「应用角色被 RLS 拒」的缺陷 C 现象。
+    """
+    import pathlib
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    api_dir = repo / "ops_agent" / "api"
+
+    # ---- 1. 业务 API 模块不许碰 admin 通道 ----
+    offenders: dict[str, list[str]] = {}
+    for path in sorted(api_dir.glob("*.py")):
+        if path.name not in _BUSINESS_API_MODULES:
+            continue
+        text = path.read_text(encoding="utf-8")
+        hits = [sym for sym in _ADMIN_CHANNEL_SYMBOLS if sym in text]
+        if hits:
+            offenders[path.name] = hits
+    assert not offenders, (
+        "业务 API 模块引用了 admin 通道符号（普通业务不许绕过租户 RLS，走 ops_agent + RLS）: "
+        f"{offenders}"
+    )
+
+    # ---- 2. 系统级通道接在租户管理上（connect_admin 是建/改/删租户的写通道）----
+    tenants_mod = (repo / "ops_agent" / "tenants.py").read_text(encoding="utf-8")
+    assert "connect_admin" in tenants_mod, (
+        "租户管理未走 admin 通道（ops_agent/tenants.py 缺 connect_admin）——"
+        "建租户会被应用角色 RLS 拒（缺陷 C 现象回归）"
+    )
+

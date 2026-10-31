@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import os
 import sqlite3
@@ -228,6 +229,83 @@ def test_admin_role_reads_across_tenants_without_disabling_rls(pg_seed_con, pg_a
     assert _count(pg_admin_con, "tenants") == 3
     assert _count(pg_admin_con, "users") == 2
     assert _count(pg_admin_con, "servers") == 3
+
+
+def test_app_role_cannot_write_tenants_only_admin_channel_can(pg_env, pg_seed_con, pg_admin_con):
+    """卡 t_8663b20d（PG 缺陷 C）：tenants 是系统级实体，应用角色对它只挂 ``FOR SELECT``
+    策略（schema_pg.sql §8——租户是身份主体，不该自己建行），INSERT / UPDATE / DELETE
+    一律被 RLS 拒；建/改/删租户必须走 ``ops_agent_admin`` 全租户通道（不是关 RLS）。
+
+    语义：租户由它自己派生租户上下文，不能要求「已有租户」才能建租户。所以即使把应用
+    角色的租户上下文设成 1（看得见自己那行 tenants），三类写照样不成立——
+
+    - INSERT：无 INSERT 策略 → 42501 ``new row violates row-level security policy``（抛错）；
+    - UPDATE / DELETE：显式 ``USING (false)`` 策略堵死了「SELECT 策略被复用」的口子
+      （否则 PG 会拿 SELECT 的 USING 放行对自己那行的改/删），结果是 0 行受影响、
+      数据原样不动——写不进去就是被拒，不靠抛错才叫被拒。
+
+    三类写的共同判据：库里的 tenants 行没多、没改、没少。
+    """
+    # 种子已灌 3 个租户（tenant-a/b/c，id 1/2/3）。pg_seed_con 是应用角色、设了租户 1。
+    app = pg_env.store.connect_writable()
+    try:
+        app.set_tenant(1)  # 设了上下文也救不了：tenants 对 ops_agent 只有 SELECT 策略
+
+        # ---- INSERT：直接被 RLS 拒（抛 42501）----
+        app.execute("BEGIN")
+        try:
+            with pytest.raises(store.Unavailable) as err:
+                app.execute("INSERT INTO tenants (name) VALUES (?)", ("app-role-tenant",))
+            # Postgres 原文：new row violates row-level security policy for table "tenants"
+            assert "row-level security" in str(err.value).lower(), str(err.value)
+        finally:
+            app.rollback()
+
+        # ---- UPDATE / DELETE：USING (false) → 0 行受影响，不抛错但写不进去 ----
+        for label, sql, params in (
+            ("UPDATE", "UPDATE tenants SET name = ? WHERE id = ?", ("tampered", 1)),
+            ("DELETE", "DELETE FROM tenants WHERE id = ?", (1,)),
+        ):
+            app.execute("BEGIN")
+            try:
+                cur = app.execute(sql, params)
+                assert cur.rowcount == 0, f"{label} 应用角色竟改/删到了 tenants 行（RLS 漏了）"
+                app.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    app.execute("ROLLBACK")
+                raise
+
+        # 应用角色只看得见自己那行（SELECT 策略 id = 会话租户）——写有没有落进去要用
+        # admin 连接核全表，不能拿 app 角色的视野断言（它本来就只看见 tenant-a）。
+    finally:
+        app.close()
+
+    # 三类写都没落进去：admin 视角下种子 3 行原样、没多出应用角色造的行
+    pg_admin_con.set_tenant(None, role=ADMIN_ROLE)
+    all_names = [r["name"] for r in pg_admin_con.execute("SELECT name FROM tenants ORDER BY id")]
+    assert all_names == ["tenant-a", "tenant-b", "tenant-c"], f"应用角色竟改/建/删了 tenants: {all_names}"
+    assert "app-role-tenant" not in all_names
+    assert "tampered" not in all_names
+
+    # ---- 系统级通道（ops_agent_admin）能建租户：全租户策略 WITH CHECK (true) 放行 ----
+    pg_admin_con.set_tenant(None, role=ADMIN_ROLE)
+    # 种子用了显式 id（1/2/3）但不推进 BIGSERIAL 序列，先 setval 到 max(id) 再自增插入，
+    # 否则下一条自增 id 撞主键（与 scripts/migrate_sqlite_to_pg.py 同一口径）。
+    pg_admin_con.execute("SELECT setval('tenants_id_seq', (SELECT MAX(id) FROM tenants))")
+    pg_admin_con.execute("BEGIN")
+    try:
+        cur = pg_admin_con.execute(
+            "INSERT INTO tenants (name) VALUES (?) RETURNING id", ("system-channel-tenant",)
+        )
+        new_id = int(cur.fetchone()[0])
+        pg_admin_con.execute("COMMIT")
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            pg_admin_con.execute("ROLLBACK")
+        raise
+    assert new_id > 0, "admin 通道建租户失败——系统级写路径断了"
+    assert _count(pg_admin_con, "tenants") == 4
 
 
 # ================================================================ 2. append-only
