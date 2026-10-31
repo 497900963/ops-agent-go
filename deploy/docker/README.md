@@ -34,22 +34,28 @@ curl -s http://127.0.0.1:8000/opsapi/version | jq # 确认 mode=server, db_backe
 # 1) 生成凭证加密用的 age 私钥（落 /data/age-identity.txt，0600）
 docker compose exec app ops-agent init-age-key
 
-# 2) 建第一个管理员账号（密码交互输入两次；或 OPS_AGENT_ADMIN_PASSWORD 注入走 --password-stdin）
-docker compose exec -it app ops-agent create-user --username admin --role admin
+# 2) 建第一个租户（**必须先建**，否则 create-user 会因外键失败）
+docker compose exec -T db psql -U ops -d ops -c \
+  "INSERT INTO tenants (name, created_at) VALUES ('默认客户', now()) RETURNING id;"
+
+# 3) 建第一个管理员账号，绑定上面的租户 id（密码交互输入两次；或注入走 --password-stdin）
+docker compose exec -it app ops-agent create-user --username admin --role admin --tenant-id 1
 ```
+
+> ⚠️ **已知限制（2026-10-31 实测）**：全新库里 `tenants` 为空时，
+> `create-user` 不带 `--tenant-id` 建出来的账号 `tenant_id` 为 NULL，登录后总览会提示
+> 「当前账号未绑定租户」；而建租户又必须登录成 admin——所以第 2 步不能省。
+> 自动建默认租户的修复在看板卡 `t_0891e419`，落地后这一步可省略。
 
 > `init-db` 由镜像入口自动跑（幂等，每次 `up` 都补缺的表 / 列 / 触发器，已有数据不动），
 > 不用手工执行。打开 `https://<反代域名>/` 登录。
 
-### 前置条件：Postgres 后端接线
+### 前置条件：Postgres 后端接线（已完成）
 
-镜像里打包的是仓库当前代码。`ops_agent/store/postgres.py`（连接池 / RLS / init_db / 类型转换）
-已落地并由 `scripts/accept_pg_robustness_e2e.py` 实测，但 **`get_store()` 把
-`postgresql://` 路由到 `PostgresStore` 这条接线**（含让 `init-db` / `serve` 走 Postgres）
-是独立的前置卡——接线落地前，`OPS_AGENT_DB_URL=postgresql://...` 在应用路径上会抛
-`BackendNotImplemented`（启动即失败、不静默降级）。`/opsapi/health` 与 `/opsapi/version`
-不碰数据库，照常返回；DB 相关接口要等接线卡合并后才可用。本文的 compose / Dockerfile /
-备份命令在接线落地后无需改动即生效。
+`get_store()` 已把 `postgresql://` 路由到 `PostgresStore`（2026-10-31 接线并实测），
+`init-db` / `create-user` / 认证查询都按 `OPS_AGENT_DB_URL` 走后端，Postgres 部署路径可用。
+实测记录：`docker compose up` 后 16 张表齐备、`create-user` 写进 Postgres、
+错误密码返回 401（不是 500）、建租户 201、同名大小写不同 409。
 
 ## 2. 数据持久化（重点）
 
