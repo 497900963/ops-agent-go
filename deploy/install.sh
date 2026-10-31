@@ -450,11 +450,11 @@ if [ "$ADMIN_EXISTS" = "0" ]; then
     printf '%s\n' "$ADMIN_PASSWORD" | \
       as_user env OPS_AGENT_DATA_DIR="$DATA_DIR" OPS_AGENT_DB="$DB" \
         "$VENV_DIR/bin/ops-agent" create-user \
-        --username "$ADMIN_USER" --tenant-id "$TENANT_ID" --password-stdin
+        --username "$ADMIN_USER" --role admin --tenant-id "$TENANT_ID" --password-stdin
   else
     as_user env OPS_AGENT_DATA_DIR="$DATA_DIR" OPS_AGENT_DB="$DB" \
       "$VENV_DIR/bin/ops-agent" create-user \
-      --username "$ADMIN_USER" --tenant-id "$TENANT_ID"
+      --username "$ADMIN_USER" --role admin --tenant-id "$TENANT_ID"
   fi
   ADMIN_PASSWORD=""
 else

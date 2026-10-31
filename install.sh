@@ -244,7 +244,9 @@ PY
     fi
   fi
 
-  local -a create_args=(create-user --username "$ADMIN_USER" --db "$DB_PATH")
+  # 首装账号必须是 admin：create-user 的 role 默认是 member（最小权限），
+  # 漏了 --role admin 会建出「能登录但什么都不能管」的账号（2026-10-31 在 dev 实测踩到）。
+  local -a create_args=(create-user --username "$ADMIN_USER" --role admin --db "$DB_PATH")
   if [ -n "$ADMIN_TENANT_ID" ]; then
     create_args+=(--tenant-id "$ADMIN_TENANT_ID")
   fi
@@ -471,8 +473,16 @@ elif [ "$TORCH_BACKEND" = "cpu" ]; then
 else
   info "安装 ops-agent（torch 后端 ${TORCH_BACKEND}，会带 CUDA 运行时，环境约 5.5G）..."
 fi
+# 2026-10-31 实测（用户 macOS x86_64 + Python 3.14）：uv 默认拿系统解释器建环境，
+# 而 torch 没有 cp314 的轮子 → 依赖解析直接失败（"No solution found"）。
+# 固定 3.12：torch 有 cp39–cp313 轮子，3.12 最稳；本机没有 3.12 时 uv 会自己下载一个。
+PYTHON_PIN="${OPS_AGENT_PYTHON:-3.12}"
+
 # bash 3.2（macOS 自带）在 set -u 下展开空数组会报 unbound variable，用 + 保护。
-uv tool install --force ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"
+if ! uv tool install --force --python "$PYTHON_PIN" ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"; then
+  warn "用 Python ${PYTHON_PIN} 安装失败，最后再试一次不指定解释器（可能因 torch 轮子缺失而失败）"
+  uv tool install --force ${TORCH_ARGS[@]+"${TORCH_ARGS[@]}"} "$WHEEL_FILE"
+fi
 export PATH="$HOME/.local/bin:$PATH"
 
 if command -v ops-agent >/dev/null 2>&1; then
