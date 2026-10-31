@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ops-agent"
-version = "0.1.0"
+version = "0.1.1"
 description = "运维垂直 Agent：界面 + 知识库 + 排查执行能力（SQLite 模式 MVP）"
 readme = "README.md"
 requires-python = ">=3.10"
