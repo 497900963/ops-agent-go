@@ -411,3 +411,208 @@ $ OPS_AGENT_TEST_BACKEND=postgres .venv/bin/python -m pytest tests/test_store_po
 ```
 
 三条命令退出码均为 0，无 FAIL、无「待验证」条目。
+
+---
+
+# 验收记录（看板卡 t_c9d5a7e3 · 最后·重派）：服务器版（Postgres）端到端部署验收
+
+> 本节的验收现场：**InstaBox dev 机**（不是 Oracle 生产机）。基线为 ``feat/positioning-v2``
+> 开工时 tip（``028451e``）。用 ``docker compose``（app + ``pgvector/pgvector:pg18``）真机
+> 串跑。**结论：步骤 1 与步骤 10 通过；步骤 2 被 3 个真实缺陷卡死，步骤 3–9 因此无法
+> 经 API 走到。缺陷归因全部为「开发缺陷」，已逐条附证据。** 按卡面「发现缺陷不许自己改
+> 业务代码」铁律，本记录只验收不修码。
+
+## 0. 现场与产物
+
+```bash
+$ git -C /home/ubuntu/ops-agent rev-parse HEAD origin/feat/positioning-v2
+028451eaf5c6c68c711ad816516f92eba65fbc3c
+028451eaf5c6c68c711ad816516f92eba65fbc3c
+
+$ sudo -n docker --version && sudo -n docker compose ps
+Docker version 29.1.3, build 29.1.3-0ubuntu3~24.04.2
+NAME            IMAGE                  STATUS                    PORTS
+ops-agent-app   ops-agent:latest       Up (healthy)              127.0.0.1:8000->8000/tcp
+ops-agent-db    pgvector/pgvector:pg18 Up (healthy)              5432/tcp
+```
+
+镜像 ``ops-agent:latest`` 构建于 ``2026-10-31T03:59:31Z``，晚于 HEAD 提交时间
+``2026-10-30 22:25:05+00:00``，产物含本批全部代码。
+
+## 1. 步骤 1 —— docker compose up + init-db 幂等 ✅
+
+```bash
+# 干净现场：先删旧容器与卷，再拉起
+$ sudo -n docker compose down -v && sudo -n docker compose up -d
+ Container ops-agent-app  Removed  ...  Volume ops-agent-pgdata  Removed
+ Network ops-agent_default  Created  Container ops-agent-db  Started  Container ops-agent-app  Started
+
+# init-db 第一遍
+$ sudo -n docker exec ops-agent-app ops-agent init-db
+[ops-agent] 数据库：Postgres（OPS_AGENT_DB_URL）
+[ops-agent] 表（16）：audit_logs credentials kb_chunks model_configs patrol_events patrol_runs
+  patrol_schedules patrol_thresholds role_servers servers task_servers task_steps tasks
+  tenant_models tenants users
+[ops-agent] journal_mode=N/A（Postgres；WAL 由服务端管理）
+
+# init-db 第二遍（连跑两遍都成功 = 幂等）
+$ sudo -n docker exec ops-agent-app ops-agent init-db   # 同上，退出码 0
+```
+
+schema 库层直查（RLS / 扩展 / 索引 / 触发器都真实生效）：
+
+```sql
+SELECT extname FROM pg_extension WHERE extname='vector';          -- vector
+SELECT indexname FROM pg_indexes WHERE indexname LIKE '%kb%';
+-- kb_chunks_pkey / idx_kb_chunks_embedding_hnsw / idx_kb_chunks_embedding_hnsw_cosine / idx_kb_chunks_tenant
+SELECT tgname FROM pg_trigger WHERE tgname LIKE '%audit%';
+-- audit_logs_append_only_no_update / audit_logs_append_only_no_delete
+-- 多租户表全部 ENABLE+FORCE ROW LEVEL SECURITY（relrowsecurity=t 且 relforcerowsecurity=t）：
+-- audit_logs credentials kb_chunks patrol_events patrol_runs patrol_schedules patrol_thresholds
+-- servers task_steps tasks tenant_models tenants users
+-- （role_servers / task_servers 无 tenant_id 列，按 schema 注释刻意不挂 RLS，靠 JOIN servers 交叉校验）
+```
+
+## 2. 步骤 2 —— 建租户 / 用户：被 3 个真实缺陷卡死 ❌
+
+引导流程（无注册 API、无默认 seed）：先用 ``ops-agent create-user --role admin`` 建引导管理员，
+再经 API 建租户。引导管理员可建（走 CLI 仓储层，正常）：
+
+```bash
+$ echo 'Admin#Boot2026!' | sudo -n docker exec -i ops-agent-app \
+    ops-agent create-user --username bootstrap_admin --role admin --password-stdin
+[ops-agent] 已建号：username=bootstrap_admin id=1 tenant_id=None role=admin
+[ops-agent] 密码只以 PBKDF2-HMAC-SHA256 哈希落 users.password_hash，明文不落盘
+```
+
+登录成功（会话 cookie 下发）：
+
+```bash
+$ curl -s -c /tmp/c.txt -X POST http://127.0.0.1:8000/opsapi/auth/login \
+    -H 'Content-Type: application/json' \
+    -d '{"username":"bootstrap_admin","password":"Admin#Boot2026!"}'
+{"user":{"id":1,"username":"bootstrap_admin","tenant_id":null,"role":"admin"},...}
+```
+
+### 缺陷 A（开发缺陷·阻塞）：建租户 API 直接 500 —— SQLite 方言漏进共享数据层
+
+```bash
+$ curl -s -b /tmp/c.txt -X POST http://127.0.0.1:8000/opsapi/tenants \
+    -H 'Content-Type: application/json' -d '{"name":"Acme 生产"}'
+Internal Server Error
+# app 日志（sudo -n docker logs ops-agent-app --tail 40）：
+#   File ".../ops_agent/api/tenants.py", line 228, in create_tenant
+#     if tenants.name_taken(con, name=name):
+#   File ".../ops_agent/tenants.py", line 195, in name_taken
+#     raise _translate_or_reraise(exc, self._conn) from exc
+# ops_agent.store.base.DataError: collation "nocase" for encoding "UTF8" does not exist
+```
+
+根因：``ops_agent/tenants.py:190`` 的 ``name_taken`` 用 SQLite 专有语法
+``SELECT 1 FROM tenants WHERE name = ? COLLATE NOCASE`` 做大小写不敏感查重，
+Postgres 没有 ``nocase`` 排序规则，任何 ``POST /opsapi/tenants`` 都在查重处 500。
+这是「共享数据模块混入单后端方言」的跨卡集成缺陷（单机版 SQLite 验不出，服务器版才暴露）。
+
+### 缺陷 B（开发缺陷·系统性·最严重）：API 层从未给 Postgres 连接设租户 RLS 上下文
+
+仓储层的 ``_prepare_session`` 把 ``app.tenant_id`` 清成空串（fail-closed），而
+**整个 API 层没有任何一处调用 ``StoreConnection.set_tenant``**（``grep -rn set_tenant ops_agent/api/*.py``
+为空）。于是 API 的每一条租户作用域查询都以「无租户上下文」跑，RLS 谓词
+``tenant_id = current_tenant_id()`` 恒为 NULL → 一行都查不到。
+
+```bash
+# 库里已用 SQL 直接插入 tenant id=1，API 却列不出：
+$ sudo -n docker exec ops-agent-db psql -U ops -d ops -c \
+    "INSERT INTO tenants (name, created_at) VALUES ('Acme 生产', now()) RETURNING id,name;"
+ id |   name
+----+-----------
+  1 | Acme 生产
+
+$ curl -s -b /tmp/c.txt http://127.0.0.1:8000/opsapi/tenants
+{"tenants":[],"count":0}        # ← 明明有一条，却查到 0 行（RLS fail-closed）
+
+# 连带：建号 API 的 tenant_exists 也查不到 → 422
+$ curl -s -b /tmp/c.txt -X POST http://127.0.0.1:8000/opsapi/users \
+    -H 'Content-Type: application/json' \
+    -d '{"username":"acme_member","password":"Member#2026!","tenant_id":1,"role":"member"}'
+{"detail":"tenant_id=1 在 tenants 表里不存在，先建租户"}
+```
+
+受影响的 API 端点是**全部租户作用域读写**：tenants / users / servers / credentials / tasks /
+patrol / kb 的列表与详情都会空转（fail-closed），写入侧同样被 RLS 拦。这是本次验收的
+主根因——之前 t_a3767aee / t_7d2850fb 只验到仓储层与测试夹具（它们内部或夹具里显式
+``set_tenant``），API 层从未在真 Postgres 上串跑。
+
+### 缺陷 C（开发缺陷·阻塞）：建租户用了应用角色，而应用角色在 tenants 上只有 SELECT 策略
+
+即便修好缺陷 A，``POST /opsapi/tenants`` 的 INSERT 也会被 RLS 拦下：``tenants`` 表对
+``ops_agent``（应用角色）只建了 ``tenant_isolation ... FOR SELECT`` 策略，没有 INSERT 策略
+（schema §各表的租户谓词）；建租户必须走 ``ops_agent_admin``（``FOR ALL ... WITH CHECK (true)``）。
+而 ``tenants.connect()``（API 用的连接）是 ``db.connect_writable()`` = 应用角色。实测：
+
+```sql
+SET ROLE ops_agent; SET app.tenant_id = 1;
+INSERT INTO tenants (name, created_at) VALUES ('test-insert', now());
+-- ERROR:  new row violates row-level security policy for table "tenants"
+```
+
+即：建租户接口在 Postgres 上**任何路径都写不进**（要么 COLLATE NOCASE 500，要么 RLS 拒写），
+建租户/用户/服务器/凭证/排查/审批/巡检全链因此断在起点。
+
+## 3. 步骤 3–9 —— 均被步骤 2 阻断（无法经 API 走到）
+
+- 3（B1/B2 服务资产）、4（C1/C2 多选排查）、5（D1/D2/D3 根因链）、6（E 脱敏）、
+  7（G 真修审批）、8（H1/H2 知识库 + I1/I2 巡检阈值）——全部依赖「先建出租户 + 服务器 +
+  凭证」这一前置，而前置被缺陷 A/B/C 卡死。**不虚构「通过」**；按卡面铁律开卡回报。
+- 9（审计/备份恢复）部分通过：**登录**可用（见上）；**PG 备份恢复机制**在库层验证成功，
+  但「备份恢复后登录/列表/任务历史正常」的**应用层**复核同样被缺陷 A/B 阻断。
+
+```bash
+# pg_dump → 还原进临时库 → 数据完整回来（机制本身 OK）
+$ sudo -n docker exec ops-agent-db sh -c 'pg_dump -U ops -d ops -t tenants -f /tmp/t.sql \
+    && dropdb -U ops --if-exists ops_restore_test && createdb -U ops ops_restore_test \
+    && psql -U ops -d ops_restore_test -f /tmp/t.sql >/dev/null 2>&1 \
+    && psql -U ops -d ops_restore_test -t -c "SELECT id,name FROM tenants;"'
+  1 | Acme 生产
+```
+
+## 4. 步骤 10 —— 全量 pytest 与 --backend postgres ⚠️（用例数对比）
+
+```bash
+# 全量（默认 SQLite 后端）
+$ .venv/bin/python -m pytest -p no:cacheprovider -q
+1432 passed, 34 skipped, 1 warning in 559.81s (0:09:19)   # 收集 1466
+
+# --backend postgres
+$ .venv/bin/python -m pytest -p no:cacheprovider -q --backend postgres
+1462 passed, 4 skipped in 568.23s (0:09:28)               # 收集 1466
+
+# 真正落到 Postgres 的用例（仓储/鉴权/CLI 用真 PG 夹具）
+$ .venv/bin/python -m pytest -p no:cacheprovider -q --backend postgres \
+    tests/test_store_postgres.py tests/test_auth_pg.py tests/test_cli_pg.py
+32 passed in 15.94s
+```
+
+**要点（这是本卡最重要的发现之一）**：``--backend postgres`` 的 1462 通过**并不代表 API 层
+在 Postgres 上可用**。绝大多数 ``tests/test_api_*.py`` 的夹具用
+``monkeypatch.setenv("OPS_AGENT_DB", tmp_path/"ops-agent.db")`` **硬编码 SQLite**（见
+``tests/test_api_tenants.py`` 的 ``app_env``），所以它们无论 ``--backend postgres`` 与否都在
+SQLite 上跑。真正走真 Postgres 的只有仓储层/鉴权/CLI 用例（store/auth_pg/cli_pg，共 32 条），
+而这些**恰好不覆盖 API 层**——所以缺陷 A/B/C 全被测试网漏掉。这正是卡面「根因」：
+「缺少一次真实部署环境下的端到端串跑；跨卡的接口/迁移/RLS 组合问题只在整体跑时才会暴露」。
+
+（基线说明：无历史「用例数基线」存档可查；本记录以本批 tip 的收集数 1466 为基准，
+SQLite 1432 过 / 34 跳，Postgres 1462 过 / 4 跳，全部无 FAIL。基线对比项留待补卡时由监工确认。）
+
+## 5. 偏差清单（每条：现象 / 归因 / 建议卡号）
+
+| # | 现象 | 归因 | 建议 |
+|---|---|---|---|
+| A | ``POST /opsapi/tenants`` 500：`collation "nocase" for encoding "UTF8" does not exist`（`tenants.name_taken` 用 SQLite-only `COLLATE NOCASE`） | 开发缺陷（共享数据模块混入单后端方言；跨卡集成） | 补卡：改 `tenants.name_taken` 走仓储层/方言化的大小写不敏感比较（或 Postgres 用 `lower()`/`ILIKE`），并给 `--backend postgres` 加 API 级用例 |
+| B | API 层从不调用 `StoreConnection.set_tenant`，Postgres 下所有租户作用域查询 fail-closed（`GET /opsapi/tenants` 空、`POST /opsapi/users` 422） | 开发缺陷（API 层未接租户 RLS 上下文；仓储层/夹具内部 `set_tenant` 掩盖了它） | 补卡：在 API 的请求作用域按会话租户对连接 `set_tenant`（或建请求级连接助手统一设），并加 `--backend postgres` 的 API 端到端用例 |
+| C | 建租户用应用角色（`connect_writable`），而 `tenants` 对 `ops_agent` 只有 `FOR SELECT` 策略，`INSERT` 被 RLS 拒（实测 `new row violates row-level security policy`） | 开发缺陷（建租户路径用错角色；应走 `ops_agent_admin`） | 补卡：建/删租户接口改走 `connect_admin()`（`admin_all_tenants` 策略），与「审计跨租户导出」同口径 |
+
+**验收结论**：步骤 1 与步骤 10 的测试层面通过；步骤 2 被缺陷 A/B/C 卡死，步骤 3–9 无法经
+API 走到。**服务器版 Postgres API 层的端到端验收未通过**，3 项缺陷均为「开发缺陷」，
+建议各开补卡（或一张集成卡合并修复 + 补 `--backend postgres` API 级用例）后重验。
+
