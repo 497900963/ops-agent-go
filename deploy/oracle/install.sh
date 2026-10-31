@@ -8,7 +8,7 @@
 # 用户仍然可以用 OPS_AGENT_VERSION / OPS_AGENT_ADMIN_PASSWORD 覆盖默认值。
 set -euo pipefail
 
-BASE_URL="${OPS_AGENT_BASE_URL:-https://wworacle.ccwu.cc:8443/ops-agent/download}"
+BASE_URL="${OPS_AGENT_BASE_URL:-https://wworacle.haren.app:8443/ops-agent/download}"
 VERSION="${OPS_AGENT_VERSION:-0.1.1}"
 
 export OPS_AGENT_BASE_URL="$BASE_URL"

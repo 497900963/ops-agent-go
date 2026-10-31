@@ -5,12 +5,12 @@ $ErrorActionPreference = "Stop"
 
 $BaseUrl = $env:OPS_AGENT_BASE_URL
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = "https://wworacle.ccwu.cc:8443/ops-agent/download"
+    $BaseUrl = "https://wworacle.haren.app:8443/ops-agent/download"
 }
 
 $Version = $env:OPS_AGENT_VERSION
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $Version = "0.1.0"
+    $Version = "0.1.1"
 }
 
 $env:OPS_AGENT_BASE_URL = $BaseUrl

@@ -30,6 +30,8 @@ $AdminUser = $env:OPS_AGENT_ADMIN_USER
 if ([string]::IsNullOrWhiteSpace($AdminUser)) { $AdminUser = "admin" }
 $AdminPassword = $env:OPS_AGENT_ADMIN_PASSWORD
 $AdminTenantId = $env:OPS_AGENT_ADMIN_TENANT_ID
+$TenantName = $env:OPS_AGENT_TENANT_NAME
+if ([string]::IsNullOrWhiteSpace($TenantName)) { $TenantName = "默认客户" }
 $AdminDone = $false
 $InitOk = $false
 
@@ -195,6 +197,40 @@ try {
                         Info "管理员已存在，跳过：${AdminUser}（不会重置密码）"
                         $AdminDone = $true
                     } else {
+                        # 没显式指定租户时先确保库里有租户可用（首装自动建默认租户），管理员直接绑上去；
+                        # 显式给了 OPS_AGENT_ADMIN_TENANT_ID 就按给的来，不自动建。对齐 install.sh 的 ensure_tenant。
+                        if ([string]::IsNullOrWhiteSpace($AdminTenantId)) {
+                            $tenantScript = @'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+try:
+    row = con.execute("SELECT id FROM tenants ORDER BY id LIMIT 1").fetchone()
+    if row:
+        print(row[0])
+    else:
+        cur = con.execute("INSERT INTO tenants (name, created_at) VALUES (?, datetime('now'))", (sys.argv[2],))
+        con.commit()
+        print(cur.lastrowid)
+        print("created")
+except sqlite3.Error:
+    pass
+finally:
+    con.close()
+'@
+                            try {
+                                $tenantOut = & $ToolPy -c $tenantScript $DbPath $TenantName
+                                if ($tenantOut) {
+                                    $AdminTenantId = ($tenantOut | Select-Object -First 1)
+                                    if ($tenantOut -contains "created") {
+                                        Info "已建默认租户：#${AdminTenantId} ${TenantName}"
+                                    }
+                                } else {
+                                    Warn "无法确认租户，管理员将不绑租户创建（登录后需先建租户再绑定）"
+                                }
+                            } catch {
+                                Warn "无法确认租户，管理员将不绑租户创建（登录后需先建租户再绑定）"
+                            }
+                        }
                         $createArgs = @("-m", "ops_agent.cli", "create-user", "--username", $AdminUser, "--db", $DbPath, "--password-stdin")
                         if (-not [string]::IsNullOrWhiteSpace($AdminTenantId)) {
                             $createArgs += @("--tenant-id", $AdminTenantId)
