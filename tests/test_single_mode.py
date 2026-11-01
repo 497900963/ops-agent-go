@@ -216,10 +216,12 @@ def test_nav_hides_users_and_adds_model_config_in_single_mode():
     assert "serverOnly" not in settings_block, "模型配置不该是 serverOnly（两版都是全局模型池）"
     assert "singleLabel" not in settings_block, "模型配置文案两版一致，不该有 singleLabel"
 
-    # 「租户」在单机版叫「客户」
+    # 口径变更（2026-10-31 拍板）：租户两条产品线都叫「租户」，singleLabel 机制移除，
+    # 单机版不再有「客户」叫法。
     tenants_block = nav_item_block(nav, "/tenants/")
     assert tenants_block, "导航里缺少「租户」"
-    assert 'singleLabel: "客户"' in tenants_block
+    assert 'label: "租户"' in tenants_block
+    assert "singleLabel" not in tenants_block, "租户文案两版一致，不该再有 singleLabel"
 
 
 def test_settings_page_carries_its_own_title():
@@ -235,12 +237,12 @@ def test_settings_page_carries_its_own_title():
 
 
 def test_customer_page_is_mode_aware():
-    """single 下客户页：表单只有 name 一个字段，列表显示服务器数 / 最近排查时间。"""
+    """single 下租户页：表单只有 name 一个字段，列表显示服务器数 / 最近排查时间。"""
     view = _read(WEB / "app" / "(app)" / "tenants" / "TenantsView.tsx")
 
-    assert "single" in view and "客户" in view
-    assert "mode === \"single\"" in view or "scopeWord" in view
-    # 客户视图的两列
+    assert "租户" in view and "客户" not in view, "口径变更后不再有「客户」叫法"
+    assert "mode === \"single\"" in view or "SCOPE_WORD" in view
+    # 租户视图的两列
     assert "服务器数" in view
     assert "最近排查时间" in view
     assert "last_diagnose_at" in view
@@ -252,27 +254,33 @@ def test_customer_page_is_mode_aware():
 
 
 def test_servers_page_groups_by_customer_and_requires_one():
-    """服务器页：当前客户可选筛选 + 按客户分组 + 新增必须选客户（下拉，不是手填 id）。"""
+    """服务器页：环境分区（页内筛选）+ 新增必须选租户（下拉，不是手填 id）。
+
+    口径变更（2026-10-31 拍板）：单机版也把租户叫「租户」；**租户切换统一在顶栏
+    切换器**（卡 t_139f5317），/servers 不再重复放租户下拉——只保留环境分组筛选
+    （卡 t_f0e519d0）与订阅会话租户变化后整体重拉。
+    """
     view = _read(WEB / "app" / "(app)" / "servers" / "ServersView.tsx")
 
-    # 客户筛选与分组
-    assert "当前客户" in view
-    assert "全部客户" in view
-    assert "grouped" in view and "tenant_id === activeCustomer" in view
+    # 租户筛选已上移顶栏：页内不再渲染「当前租户」下拉标签（只剩注释提到概念），只按环境分区
+    assert not re.search(r'>当前租户<', view), "租户下拉标签已统一到顶栏（t_139f5317）"
+    assert "全部租户" not in view
+    assert "tenant_id === activeCustomer" in view  # 仍按会话租户过滤显示
 
-    # 新增弹窗里有客户下拉（required），而不是一个手填 id 的输入框
+    # 新增弹窗里有租户下拉（required），而不是一个手填 id 的输入框
     assert 'required' in view
-    assert re.search(r'选择客户', view)
+    assert re.search(r'选择租户', view)
     assert "placeholder=\"22\"" in view  # 原有表单还在
-    assert not re.search(r'name="tenant_id"\s+type="number"', view), "客户不能是手填 id"
+    assert not re.search(r'name="tenant_id"\s+type="number"', view), "租户不能是手填 id"
 
     # 提交时才带 tenant_id，且只在 single 下带（server 版后端 extra="forbid" 会 422）
     assert "payload.tenant_id" in view
     assert "isCustomerScope" in view
 
-    # 客户上下文来自共享状态，不是每个页面自己存一份
-    for symbol in ("activeCustomerId", "onActiveCustomerChange", "setActiveCustomerId"):
+    # 会话租户上下文来自共享状态（切换由顶栏切换器触发，本页订阅后整体重拉）
+    for symbol in ("activeCustomerId", "onActiveCustomerChange"):
         assert symbol in view, f"服务器页没有接入 {symbol}"
+    assert "setActiveCustomerId" not in view, "切换动作由顶栏 EnvSwitcher 统一持有"
 
 
 def test_customer_context_lives_in_one_place():
@@ -325,14 +333,15 @@ def test_bundle_ships_the_customer_view_and_model_pool():
     bundle = "".join(p.read_text(encoding="utf-8", errors="ignore") for p in chunks.glob("*.js"))
 
     for marker in (
-        "当前客户",        # 服务器页的客户筛选
-        "全部客户",        # 筛选的默认值
-        "选择客户",        # 新增服务器的必选下拉
+        "当前租户",        # 服务器页的租户筛选（口径变更：租户仍叫租户）
+        "全部租户",        # 筛选的默认值
+        "选择租户",        # 新增服务器的必选下拉
         "模型配置",        # 导航与页标题
         "全局模型池",      # 模型配置页的口径
-        "最近排查时间",    # 客户页的客户视图列
-        "ops_agent.active_tenant",  # 客户上下文在 localStorage 里的键
-        "/session/tenant",          # 会话切客户的接口
+        "最近排查时间",    # 租户页的租户视图列
+        "ops_agent.active_tenant",  # 租户上下文在 localStorage 里的键
+        "/session/tenant",          # 会话切租户的接口
+        "tenant-switcher",          # 顶栏租户切换器（卡 t_139f5317）
     ):
         assert marker in bundle, f"产物里缺少 {marker}（改动没重跑 scripts/build_web.sh）"
 

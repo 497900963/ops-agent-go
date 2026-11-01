@@ -14,7 +14,7 @@
  * 3. 没有机器 → 空状态 + 下一步操作（登记服务器 / 采集指标）；
  * 4. 采集失败 → 顶部提示 + 每台机器卡片上的失败原因。
  *
- * 自动刷新 60 秒一次：客户开着页面就能看到机器状态变化，不用手点。
+ * 自动刷新 60 秒一次：用户开着页面就能看到机器状态变化，不用手点。
  *
  * 构成按 7442c5a 原版单页控制台（2026-10-27 监工恢复）：hero 卡（轨道视觉 +
  * 浮动 chip + 状态行）→ stat-grid 四卡 → 服务器面板 → overview-grid 双列
@@ -26,7 +26,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-import { ApiError, apiFetch } from "@/lib/api";
+import { ApiError, apiFetch, onActiveCustomerChange } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 
 import styles from "./overview.module.css";
@@ -373,6 +373,11 @@ export default function OverviewView() {
       clearInterval(timer);
     };
   }, [load, loadHealth]);
+
+  // 切换租户（顶栏 EnvSwitcher，卡 t_139f5317）：整个空间换租户，总览立即重拉。
+  useEffect(() => {
+    return onActiveCustomerChange(() => void load());
+  }, [load]);
 
   const summary = data?.summary;
   const servers = data?.servers ?? [];

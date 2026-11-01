@@ -57,11 +57,73 @@ def test_static_dir_is_real_export_not_placeholder():
     assert (STATIC / "404.html").is_file()
 
 
-#: 7 条路由：总览 / · 服务器 /servers · 用户 /users · 租户/客户 /tenants ·
-#: 智能排查 /diagnose · 审计日志 /audit · 模型 /settings。
+#: 8 条路由：总览 / · 服务器 /servers · 用户 /users · 租户/客户 /tenants ·
+#: 智能排查 /diagnose · 审计日志 /audit · 模型 /settings · 首次配置向导 /setup。
 #: t_5e63d763 加了三条管理路由，t_586205e6 加了模型配置，t_8cc14896 换成模型池
-#: （可配多套、单选启用；接口是 /opsapi/models，单机/服务器两版共用）。
-ROUTES = ("audit", "diagnose", "login", "servers", "settings", "tenants", "users")
+#: （可配多套、单选启用；接口是 /opsapi/models，单机/服务器两版共用），
+#: t_32b83a4d 加了首次配置向导 /setup。
+ROUTES = ("audit", "diagnose", "login", "servers", "settings", "setup", "tenants", "users")
+
+
+def test_topbar_tenant_switcher_landed():
+    """顶栏「租户」切换器（卡 t_139f5317，口径变更 2026-10-31：切换按租户走）。
+
+    前端验收：切换器组件存在、挂在应用外壳顶栏、数据源是 /tenants、切换复用会话上下文
+    （best-effort POST /session/tenant + localStorage 广播，不改 URL 不跳首页），
+    并且「客户」叫法已从导航/外壳清除（租户两条产品线都叫租户）。
+    """
+    switcher = WEB / "components" / "EnvSwitcher.tsx"
+    assert switcher.is_file(), "缺少 web/components/EnvSwitcher.tsx"
+    src = _read(switcher)
+
+    # 数据源与切换动作：列出租户（走 lib/api 的 listCustomers → /tenants），
+    # 切换走会话上下文（本地记忆 + 后端 best-effort POST /session/tenant）
+    assert "listCustomers" in src, "租户列表要来自 lib/api 的 listCustomers（→ /tenants）"
+    assert "setActiveCustomerId" in src, "切换要复用会话上下文（lib/api 的 setActiveCustomerId）"
+    assert "onActiveCustomerChange" in src
+    assert "activeCustomerId" in src
+    # 只有一个可见租户时不显示下拉（验收），仍显示租户名
+    assert "tenants.length > 1" in src or "tenants.length <= 1" in src
+
+    # 卡 t_e4cc8ff8：首次登录无租户时顶栏显示「未初始化」并引导去 /setup（本卡只做入口）
+    assert "未初始化" in src, "无租户时要显示「未初始化」入口"
+    assert "/setup/" in src, "「未初始化」要引导去 /setup"
+
+    # 外壳在顶栏接入切换器；「客户」叫法已清除（租户两版都叫租户）
+    layout = _read(WEB / "app" / "(app)" / "layout.tsx")
+    assert "EnvSwitcher" in layout
+    assert "客户" not in layout, "外壳里不该再有「客户」叫法"
+
+    # 深色主题样式：切换器有专属样式类（与现有顶栏同一层）
+    css = _read(WEB / "app" / "globals.css")
+    assert ".tenant-switcher" in css
+    assert ".tenant-menu" in css
+    assert ".tenant-switcher-uninit" in css, "未初始化入口要有专属样式类"
+
+
+def test_customer_word_fully_removed():
+    """卡 t_e4cc8ff8 验收：全站不再出现「客户」二字（grep -r 客户 web/ 自检）。
+
+    文案口径 2026-10-31 拍板：客户→环境、租户仍叫租户。要求「客户」两个字从
+    web/** 源码里彻底清零（含注释、样式），只扫会随包提交的源文件，跳过
+    node_modules / .next / out 这些构建产物（产物由 build_web.sh 重建后另行校验）。
+    """
+    SKIP_DIRS = {"node_modules", ".next", "out"}
+    hits: list[str] = []
+    for path in WEB.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        # 只扫文本源码：跳过二进制（图片、字体）
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if "客户" in line:
+                hits.append(f"{path.relative_to(WEB)}:{line_no}:{line.strip()}")
+    assert not hits, "web/ 里仍出现「客户」二字：\n" + "\n".join(hits[:20])
 
 
 def test_every_route_has_index_html():
@@ -95,6 +157,7 @@ def test_same_process_serves_pages_and_api():
             "/login/",
             "/servers/",
             "/settings/",
+            "/setup/",
             "/users/",
             "/tenants/",
         ):

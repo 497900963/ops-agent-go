@@ -1,33 +1,47 @@
 "use client";
 
 /**
- * 服务器管理页（看板卡 t_5e63d763 + t_586205e6）：
- * 表格 = 名称 / host:port / ssh_user / 凭证状态 / 最近采集时间 / 在线状态。
+ * 服务器管理页（看板卡 t_5e63d763 + t_586205e6 + t_f0e519d0）：
+ * 表格 = 名称 / host:port / ssh_user / 凭证状态 / 建机时间 / 操作。
  *
  * 数据全走 `/opsapi`：
  *   - `GET  /servers`             服务器列表
  *   - `POST /servers`             新增（一次录完 name / host / port / ssh_user + 凭证）
+ *   - `PATCH /servers/{id}`       局部更新（含 environment_id：未分组机器「移到环境」）
+ *   - `DELETE /servers/{id}`      删除（有凭证默认 409，cascade 才连凭证一起删）
  *   - `POST /servers/{id}/credential`  轮换凭证
- *   - `DELETE /servers/{id}`     删除（有凭证默认 409，cascade 才连凭证一起删）
- *   - `GET  /tenants`             客户列表（单机版「当前客户」筛选 + 新增时选客户）
+ *   - `GET|POST|PATCH|DELETE /environments`  环境增删改查（数据层 t_188945d0）
+ *   - `GET  /tenants`             租户列表（新增时选归属租户；切换在顶栏 t_139f5317）
  *
- * 前端**不做**业务判断：凭证状态、在线状态、错误文案（"还有 N 台关联凭证"）全部由后端下发，
- * 这里只上色和排版。
+ * 前端**不做**业务判断：凭证状态、在线状态、错误文案（"还有 N 台关联凭证"）全部由
+ * 后端下发，这里只上色和排版。环境也一样——「删除环境时该环境下还有机器」的最终
+ * 裁决在后端（409），页面只是提前把按钮禁用 + 提示，别让用户点了才知道。
+ *
+ * 三层组织（卡 t_f0e519d0，用户 2026-10-31 拍板：租户 → 环境 → 服务器）：
+ * - 顶部环境切换条：`全部 / 生产 / 测试 / …`，默认「全部」；环境是**租户内的分组**，
+ *   页面级筛选，不进顶栏。切换租户后环境条与服务器列表整体换成新租户的
+ *   （环境接口挂在会话租户下，跟着 load() 一起重拉）。
+ * - 列表按环境分区渲染：每个环境一个分区（标题 + 机器数 + 分区表格）；
+ *   `environment_id` 为空的老机器单独归入「未分组」分区，行内提供「移到环境」。
+ * - **不出现「默认环境」概念**：系统不代建。租户下没有环境 → 空状态
+ *   「还没有环境，先建一个」+ 一键新建，「新增服务器」按钮禁用（后端也是 422）。
+ * - 「添加服务器」弹窗新增**必选**环境下拉：为空时提交按钮禁用并提示「先选环境」。
  *
  * 表单校验（卡 t_c9024f8e）：不用 HTML5 原生必填和浏览器英文气泡，
  * 提交前统一走 `validateForm` 的中文字段级提示；后端仍是最终裁决。
  *
- * 客户维度（卡 t_586205e6，只影响 `single`）：
- * - 表头可选「当前客户」，默认**全部客户**；选择写进会话上下文（跨页面共享，见 lib/api）；
- * - 有多个客户时按客户分组显示，只有一个客户就平铺，不做多余的一层壳；
- * - 新增服务器**必须选客户**（下拉，不是手填 id）；`server` 版没有这个字段——机器挂在
+ * 租户维度（卡 t_586205e6 + t_139f5317，只影响 `single`）：
+ * - **租户切换统一在顶栏切换器**（口径变更 2026-10-31），/servers 订阅会话租户变化后
+ *   整体重拉，不再在页内重复放「当前租户」下拉；环境是租户内分组，用页内筛选（t_f0e519d0）；
+ * - 新增服务器**必须选租户**（下拉，不是手填 id）；`server` 版没有这个字段——机器挂在
  *   会话租户下，由后端决定，页面不给选（多租户隔离的边界在库，不在表单）。
  *
- * 新增弹窗一次录完表单四件套 + 凭证：提交成功后凭证输入框立刻清空、不回显（凭证只在
+ * 新增弹窗一次录完表单 + 凭证：提交成功后凭证输入框立刻清空、不回显（凭证只在
  * 提交瞬间出现在内存里，成功/失败都不留）。
  *
- * 视觉沿用上游 7442c5a 控制台：`.panel` + `.panel-head` + `.table-wrap` + `.audit-table`
- * + `.primary-button` / `.ghost-button` + `.modal-overlay`。
+ * 视觉沿用现有 servers 页卡片/表格样式：`.panel` + `.panel-head` + `.table-wrap` +
+ * `.data-table` + `.primary-button` / `.ghost-button` + `.modal-overlay`；
+ * 环境切换条 / 分区标题的页面级差量见 `servers.module.css`（不新造组件库）。
  */
 
 import {
@@ -45,21 +59,29 @@ import {
   activeCustomerId,
   apiFetch,
   authMe,
+  createEnvironment,
   DEFAULT_MODE,
+  deleteEnvironment,
   getRoleServers,
   listCustomers,
+  listEnvironments,
   listRoles,
   onActiveCustomerChange,
-  setActiveCustomerId,
+  renameEnvironment,
   setRoleServers,
   type Customer,
+  type Environment,
   type OpsMode,
   type RoleInfo,
 } from "@/lib/api";
 import { Icon } from "@/components/Icon";
 import { useToast } from "@/components/Toast";
+import styles from "./servers.module.css";
 
-/** GET /opsapi/servers 的一行（表结构 servers：id / name / host / port / ssh_user / created_at）。 */
+/**
+ * GET /opsapi/servers 的一行。
+ * `environment_id` 由卡 t_188945d0 加入 servers 表：null = 老数据 / 未分组。
+ */
 type ServerRow = {
   id: number;
   tenant_id: number;
@@ -68,6 +90,7 @@ type ServerRow = {
   port: number;
   ssh_user: string;
   created_at: string;
+  environment_id: number | null;
 };
 
 /** GET /opsapi/credentials 的一行（凭证元信息，不含任何明文）。 */
@@ -86,14 +109,19 @@ type LoadError = { message: string; status: number };
 /** 弹窗状态：null = 关闭；"create" = 新增；ServerRow = 编辑 */
 type ModalState = null | { mode: "create" } | { mode: "edit"; server: ServerRow };
 
+/** 环境管理弹窗：null = 关闭；create = 新建；rename = 改名。 */
+type EnvModalState = null | { mode: "create" } | { mode: "rename"; env: Environment };
+
 /** 弹窗表单的字段。凭证四字段只在内存里，提交前是本地状态，提交后立即清空。 */
 type ServerForm = {
   name: string;
   host: string;
   port: string;
   ssh_user: string;
-  /** 客户 id（只 `single` 用）：从下拉选，不是手填；编辑服务器时不改客户归属。 */
+  /** 租户 id（只 `single` 用）：从下拉选，不是手填；编辑服务器时不改租户归属。 */
   tenant_id: string;
+  /** 环境 id（两种 mode 都是必选）：从下拉选；未选时提交按钮禁用并提示「先选环境」。 */
+  environment_id: string;
   kind: "ssh_key" | "password";
   private_key: string;
   passphrase: string;
@@ -106,6 +134,7 @@ const EMPTY_FORM: ServerForm = {
   port: "22",
   ssh_user: "",
   tenant_id: "",
+  environment_id: "",
   kind: "ssh_key",
   private_key: "",
   passphrase: "",
@@ -121,6 +150,7 @@ type FormErrors = Partial<Record<keyof ServerForm, string>>;
  */
 const FIELD_ORDER: (keyof ServerForm)[] = [
   "tenant_id",
+  "environment_id",
   "name",
   "ssh_user",
   "host",
@@ -132,12 +162,21 @@ const FIELD_ORDER: (keyof ServerForm)[] = [
 /**
  * 提交前统一中文校验（卡 t_c9024f8e）：替代 HTML5 原生必填的英文气泡。
  * 后端仍是最终裁决；这里只做「不发请求就能发现」的必填与格式检查。
+ * `pickEnvironment`：有可选环境时（新增 & 租户下已有环境）才校验必选；
+ * 没建环境时「新增服务器」按钮本身就是禁用的，到不了这里。
  */
-function validateForm(form: ServerForm, pickCustomer: boolean): FormErrors {
+function validateForm(
+  form: ServerForm,
+  pickCustomer: boolean,
+  pickEnvironment: boolean,
+): FormErrors {
   const errors: FormErrors = {};
 
   if (pickCustomer && form.tenant_id.trim() === "") {
-    errors.tenant_id = "请选择客户";
+    errors.tenant_id = "请选择租户";
+  }
+  if (pickEnvironment && form.environment_id.trim() === "") {
+    errors.environment_id = "先选环境";
   }
   if (form.name.trim() === "") {
     errors.name = "请填写名称";
@@ -180,7 +219,7 @@ function formatLocal(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return iso;
   return (
     `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
-    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+    `${d.getHours()}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
   );
 }
 
@@ -188,14 +227,17 @@ function formatLocal(iso: string | null | undefined): string {
 function ServerFormModal({
   mode,
   customers,
+  environments,
   pickCustomer,
   onSubmit,
   onCancel,
 }: {
   mode: Exclude<ModalState, null>;
-  /** `single` 下的客户下拉数据；`server` 下为空（机器挂在会话租户下，不选）。 */
+  /** `single` 下的租户下拉数据；`server` 下为空（机器挂在会话租户下，不选）。 */
   customers: Customer[];
-  /** 是否需要选客户（`single` 新增 = true；编辑与 `server` 版 = false）。 */
+  /** 当前租户的环境列表（新增时选归属环境；编辑时展示当前环境可改）。 */
+  environments: Environment[];
+  /** 是否需要选租户（`single` 新增 = true；编辑与 `server` 版 = false）。 */
   pickCustomer: boolean;
   onSubmit: (form: ServerForm) => Promise<void>;
   onCancel: () => void;
@@ -208,6 +250,10 @@ function ServerFormModal({
           port: String(mode.server.port),
           ssh_user: mode.server.ssh_user,
           tenant_id: "",
+          environment_id:
+            mode.server.environment_id == null
+              ? ""
+              : String(mode.server.environment_id),
           kind: "ssh_key",
           private_key: "",
           passphrase: "",
@@ -257,7 +303,7 @@ function ServerFormModal({
     event.preventDefault();
     if (busy) return;
     // 先跑统一中文校验：有错就聚焦第一个出错字段，不发请求、不弹 toast。
-    const nextErrors = validateForm(form, pickCustomer);
+    const nextErrors = validateForm(form, pickCustomer, environments.length > 0);
     setErrors(nextErrors);
     const firstInvalid = FIELD_ORDER.find((field) => nextErrors[field]);
     if (firstInvalid) {
@@ -283,6 +329,8 @@ function ServerFormModal({
   }
 
   const title = editing ? `编辑服务器 · ${mode.server.name}` : "登记一台服务器";
+  // 环境必选（卡 t_f0e519d0）：下拉为空 = 没选 → 提交按钮禁用，下方提示「先选环境」。
+  const environmentMissing = environments.length > 0 && form.environment_id.trim() === "";
 
   return (
     <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title}>
@@ -302,7 +350,7 @@ function ServerFormModal({
         >
           {pickCustomer ? (
             <label className="field">
-              <span>客户（机器挂在这个客户下面）</span>
+              <span>租户（机器挂在这个租户下面）</span>
               <select
                 aria-invalid={errors.tenant_id ? true : undefined}
                 aria-required="true"
@@ -314,7 +362,7 @@ function ServerFormModal({
                 onChange={(event) => patch("tenant_id", event.target.value)}
               >
                 <option value="" disabled>
-                  选择客户…
+                  选择租户…
                 </option>
                 {customers.map((customer) => (
                   <option key={customer.id} value={customer.id}>
@@ -326,11 +374,40 @@ function ServerFormModal({
               {fieldError("tenant_id")}
               {customers.length === 0 ? (
                 <span className="section-note">
-                  还没有客户：先到「客户」页建一个，再回来登记机器。
+                  还没有租户：先到「租户」页建一个，再回来登记机器。
                 </span>
               ) : null}
             </label>
           ) : null}
+
+          <label className="field">
+            <span>环境（必选：同一环境的机器才是一次排查的目标）</span>
+            <select
+              aria-invalid={errors.environment_id ? true : undefined}
+              aria-required="true"
+              className="input filter-select"
+              ref={(node) => {
+                fieldRefs.current.environment_id = node;
+              }}
+              value={form.environment_id}
+              onChange={(event) => patch("environment_id", event.target.value)}
+            >
+              <option value="" disabled>
+                选择环境…
+              </option>
+              {environments.map((env) => (
+                <option key={env.id} value={env.id}>
+                  {env.name}
+                  {env.servers && env.servers > 0 ? `（${env.servers} 台机器）` : ""}
+                </option>
+              ))}
+            </select>
+            {fieldError("environment_id")}
+            {environmentMissing ? (
+              <span className="section-note">先选环境，再提交。</span>
+            ) : null}
+          </label>
+
           <div className="grid" style={{ gridTemplateColumns: "1fr 1fr", gap: 12 }}>
             <label className="field" style={{ margin: 0 }}>
               <span>名称</span>
@@ -466,13 +543,20 @@ function ServerFormModal({
 
         <div className="modal-foot">
           <span className="section-note">
-            只提交填写的字段；不填的保持原值。
+            {environmentMissing
+              ? "先选环境，才能提交。"
+              : "只提交填写的字段；不填的保持原值。"}
           </span>
           <div className="page-actions">
             <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
               取消
             </button>
-            <button className="primary-button" disabled={busy} type="submit" form="server-form">
+            <button
+              className="primary-button"
+              disabled={busy || environmentMissing}
+              type="submit"
+              form="server-form"
+            >
               {busy ? <span className="spinner" aria-hidden="true" /> : null}
               {busy ? "提交中…" : editing ? "保存修改" : "登记并录入凭证"}
             </button>
@@ -483,22 +567,225 @@ function ServerFormModal({
   );
 }
 
-/** 表格行右侧的操作按钮列 */
+/** 环境管理弹窗：新建 / 改名共用（一个输入框 + 提交）。删除走分区标题行的按钮。 */
+function EnvironmentFormModal({
+  state,
+  onSubmit,
+  onCancel,
+}: {
+  state: Exclude<EnvModalState, null>;
+  onSubmit: (name: string) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState(state.mode === "rename" ? state.env.name : "");
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const creating = state.mode === "create";
+  const title = creating ? "新建环境" : `环境改名 · ${state.env.name}`;
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onCancel]);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    if (name.trim() === "") {
+      toast.error("环境名称不能为空");
+      return;
+    }
+    setBusy(true);
+    try {
+      await onSubmit(name.trim());
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "提交失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="modal-card">
+        <div className="modal-head">
+          <h3>{title}</h3>
+          <button aria-label="关闭" className="icon-button" onClick={onCancel} type="button">
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        <form
+          id="environment-form"
+          className={`modal-body ${styles.envForm}`}
+          noValidate
+          onSubmit={(event) => void handleSubmit(event)}
+        >
+          <label className="field">
+            <span>环境名称（如：生产 / 测试 / CRM）</span>
+            <input
+              className="input"
+              maxLength={128}
+              placeholder="生产"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </label>
+        </form>
+        <div className="modal-foot">
+          <span className="section-note">
+            {creating
+              ? "环境是租户内的分组：同一应用的几台机器放同一环境。"
+              : "改名只改显示名，环境下的机器不动。"}
+          </span>
+          <div className="page-actions">
+            <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
+              取消
+            </button>
+            <button
+              className="primary-button"
+              disabled={busy || name.trim() === ""}
+              type="submit"
+              form="environment-form"
+            >
+              {busy ? "提交中…" : creating ? "创建环境" : "保存改名"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 未分组机器「移到环境」的小弹窗：一个环境下拉 + 提交（PATCH environment_id）。 */
+function MoveToEnvironmentModal({
+  server,
+  environments,
+  onSubmit,
+  onCancel,
+}: {
+  server: ServerRow;
+  environments: Environment[];
+  onSubmit: (environmentId: number) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [envId, setEnvId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const title = `移到环境 · ${server.name}`;
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onCancel]);
+
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || envId === "") return;
+    setBusy(true);
+    try {
+      await onSubmit(Number(envId));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "移动失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title}>
+      <div className="modal-card">
+        <div className="modal-head">
+          <h3>{title}</h3>
+          <button aria-label="关闭" className="icon-button" onClick={onCancel} type="button">
+            <Icon name="close" size={18} />
+          </button>
+        </div>
+        <form
+          id="move-form"
+          className={`modal-body ${styles.envForm}`}
+          noValidate
+          onSubmit={(event) => void handleSubmit(event)}
+        >
+          <label className="field">
+            <span>目标环境</span>
+            <select
+              aria-required="true"
+              className="input filter-select"
+              value={envId}
+              onChange={(event) => setEnvId(event.target.value)}
+            >
+              <option value="" disabled>
+                选择环境…
+              </option>
+              {environments.map((env) => (
+                <option key={env.id} value={env.id}>
+                  {env.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span className="section-note">
+            老数据没有归属环境，先归位；归位后它会出现在对应环境的分区里。
+          </span>
+        </form>
+        <div className="modal-foot">
+          <span className="section-note">先选环境，才能提交。</span>
+          <div className="page-actions">
+            <button className="ghost-button" disabled={busy} onClick={onCancel} type="button">
+              取消
+            </button>
+            <button
+              className="primary-button"
+              disabled={busy || envId === ""}
+              type="submit"
+              form="move-form"
+            >
+              {busy ? "移动中…" : "移到该环境"}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 表格行右侧的操作按钮列；未分组的机器多一个「移到环境」。 */
 function RowActions({
   row,
   hasCredential,
+  ungrouped,
   onEdit,
   onDelete,
   onDeleteCredential,
+  onMove,
 }: {
   row: ServerRow;
   hasCredential: boolean;
+  /** 是否未分组（environment_id 为空的老数据）：给「移到环境」入口。 */
+  ungrouped: boolean;
   onEdit: (row: ServerRow) => void;
   onDelete: (row: ServerRow) => void;
   onDeleteCredential: (row: ServerRow) => void;
+  onMove: (row: ServerRow) => void;
 }) {
   return (
     <div className="row-actions">
+      {ungrouped ? (
+        <button
+          className="ghost-button compact"
+          onClick={() => onMove(row)}
+          title="把这台机器归到某个环境"
+          type="button"
+        >
+          移到环境
+        </button>
+      ) : null}
       <button className="ghost-button compact" onClick={() => onEdit(row)} type="button">
         编辑
       </button>
@@ -750,21 +1037,28 @@ function RoleGrantPanel({ servers }: { servers: ServerRow[] }) {
   );
 }
 
+/** 一个环境分区：环境本身 + 该环境下的机器（环境 id 为 null 表示「未分组」）。 */
+type EnvSection = { environment: Environment | null; rows: ServerRow[] };
+
 export function ServersView() {
   const router = useRouter();
   const toast = useToast();
   const [rows, setRows] = useState<ServerRow[]>([]);
   const [credentials, setCredentials] = useState<CredentialMeta[]>([]);
+  const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [envFilter, setEnvFilter] = useState<"all" | number>("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<LoadError | null>(null);
   const [modal, setModal] = useState<ModalState>(null);
+  const [envModal, setEnvModal] = useState<EnvModalState>(null);
+  const [moveTarget, setMoveTarget] = useState<ServerRow | null>(null);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<OpsMode>(DEFAULT_MODE);
   const [isAdmin, setIsAdmin] = useState(false);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [activeCustomer, setActiveCustomer] = useState<number | null>(null);
 
-  // mode / 角色 /「当前客户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
+  // mode / 角色 /「当前租户」都只从后端 / 会话上下文拿：静态导出不写运行期配置
   useEffect(() => {
     let cancelled = false;
     setActiveCustomer(activeCustomerId());
@@ -774,7 +1068,7 @@ export function ServersView() {
         if (cancelled || !body) return;
         setMode(body.mode);
         setIsAdmin(body.user.role === "admin");
-        // 客户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有客户」处理，
+        // 租户下拉的数据源（/tenants）只有 admin 能读；member 拿 403 就按「没有租户」处理，
         // 页面照旧只显示本租户的机器，不因为下拉取不到而报错。
         const list = await listCustomers().catch(() => [] as Customer[]);
         if (!cancelled) setCustomers(list);
@@ -787,24 +1081,28 @@ export function ServersView() {
   }, []);
 
   const isCustomerScope = mode === "single";
-  const customerById = useMemo(
-    () => new Map(customers.map((customer) => [customer.id, customer.name])),
-    [customers],
-  );
 
+  /**
+   * 拉数据：servers + credentials + environments 一起。环境列表也挂会话租户，
+   * 切换租户后调一次 load()，环境条与服务器列表**整体**换成新租户的（卡面验收 5）。
+   */
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [serverRes, credRes] = await Promise.all([
+      const [serverRes, credRes, envRes] = await Promise.all([
         apiFetch<ServerListResponse>("/servers"),
         apiFetch<CredentialListResponse>("/credentials").catch(() => ({
           credentials: [] as CredentialMeta[],
           count: 0,
         })),
+        // 环境接口由后端卡 t_188945d0 提供；未上线时 lib/api 已把 404 折成空列表，
+        // 页面按「还没有环境」处理（空状态引导），不整页报错。
+        listEnvironments(),
       ]);
       setRows(serverRes.servers);
       setCredentials(credRes.credentials);
+      setEnvironments(envRes);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login/");
@@ -823,30 +1121,63 @@ export function ServersView() {
     void load();
   }, [load]);
 
+  // 切换租户（会话上下文变了）：环境筛选回到「全部」并整体重拉——
+  // 旧租户的环境 id 在新租户里没有意义，不能沿用。
+  useEffect(() => {
+    setEnvFilter("all");
+    void load();
+  }, [activeCustomer, load]);
+
   const credByServer = new Map(credentials.map((c) => [c.server_id, c]));
 
-  /** 当前客户筛选：只影响显示，不改后端作用域（会话上下文由 lib/api 的切换器持有）。 */
+  /** 当前租户筛选：只影响显示，不改后端作用域（会话上下文由 lib/api 的切换器持有）。 */
   const visibleRows = useMemo(() => {
     if (activeCustomer == null) return rows;
     return rows.filter((row) => row.tenant_id === activeCustomer);
   }, [rows, activeCustomer]);
 
-  /** 按客户分组（只有多个客户才分：单组分组是纯噪音）。 */
-  const grouped = useMemo(() => {
-    if (!isCustomerScope || customers.length < 2) return null;
-    const map = new Map<number, ServerRow[]>();
-    for (const row of visibleRows) {
-      const list = map.get(row.tenant_id) ?? [];
-      list.push(row);
-      map.set(row.tenant_id, list);
-    }
-    return [...map.entries()].sort((a, b) => a[0] - b[0]);
-  }, [isCustomerScope, customers, visibleRows]);
+  const envById = useMemo(
+    () => new Map(environments.map((env) => [env.id, env])),
+    [environments],
+  );
 
-  async function handleCustomerChange(value: string) {
-    const next = value === "all" ? null : Number(value);
-    void setActiveCustomerId(next);
-  }
+  /**
+   * 按环境分区（卡面验收 2）：每个环境一个分区，顺序跟环境列表一致；
+   * `environment_id` 为空（或指向已不存在的环境）的老机器单独归入「未分组」分区，
+   * 排在最后。「未分组」不是环境——没有 id、不能改名删除，只是老数据的落脚点。
+   */
+  const sections = useMemo<EnvSection[]>(() => {
+    const byEnv = new Map<number, ServerRow[]>();
+    const ungrouped: ServerRow[] = [];
+    for (const row of visibleRows) {
+      if (row.environment_id != null && envById.has(row.environment_id)) {
+        const list = byEnv.get(row.environment_id) ?? [];
+        list.push(row);
+        byEnv.set(row.environment_id, list);
+      } else {
+        ungrouped.push(row);
+      }
+    }
+    const result: EnvSection[] = environments.map((environment) => ({
+      environment,
+      rows: byEnv.get(environment.id) ?? [],
+    }));
+    if (ungrouped.length > 0) result.push({ environment: null, rows: ungrouped });
+    return result;
+  }, [environments, envById, visibleRows]);
+
+  /** 环境切换条选中某环境时只保留那个分区。 */
+  const visibleSections =
+    envFilter === "all" ? sections : sections.filter((s) => s.environment?.id === envFilter);
+
+  /** 环境下机器数：优先用后端下发的 servers 计数，列表行里数出来的更准（实时）。 */
+  const countFor = useCallback(
+    (environment: Environment): number =>
+      sections.find((s) => s.environment?.id === environment.id)?.rows.length ??
+      environment.servers ??
+      0,
+    [sections],
+  );
 
   async function handleSubmit(form: ServerForm) {
     setBusy(true);
@@ -857,6 +1188,11 @@ export function ServersView() {
         port: Number(form.port || 22),
         ssh_user: form.ssh_user.trim(),
       };
+      // 环境必选（卡 t_f0e519d0）：新增必带 environment_id（弹窗已禁用未选的提交，
+      // 这里防御性再判一次）；编辑时跟随表单当前值，改动才送。
+      if (form.environment_id.trim() !== "") {
+        payload.environment_id = Number(form.environment_id);
+      }
       let serverId: number;
 
       if (modal?.mode === "edit") {
@@ -867,7 +1203,7 @@ export function ServersView() {
         });
         serverId = saved.server.id;
       } else {
-        // 单机版新增必须选客户：客户 id 从下拉来（不是手填），跟着请求体一起送。
+        // 单机版新增必须选租户：租户 id 从下拉来（不是手填），跟着请求体一起送。
         // 服务器版不带这个字段——机器挂会话租户，后端不接受前端传 tenant_id。
         if (isCustomerScope && form.tenant_id !== "") {
           payload.tenant_id = Number(form.tenant_id);
@@ -957,9 +1293,71 @@ export function ServersView() {
     }
   }
 
-  /** 一台机器的表格行；分组渲染和平铺渲染共用这一份，避免两套列定义。 */
+  /** 未分组机器归位：PATCH environment_id（只送这一个字段，其余不动）。 */
+  async function handleMove(row: ServerRow, environmentId: number) {
+    setBusy(true);
+    try {
+      await apiFetch(`/servers/${row.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ environment_id: environmentId }),
+      });
+      setMoveTarget(null);
+      toast.success(`已把「${row.name}」移到「${envById.get(environmentId)?.name ?? "环境"}」`);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "移动失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 新建 / 改名环境：成功后重拉（列表 + 分区计数一起刷新）。 */
+  async function handleEnvSubmit(name: string) {
+    if (envModal == null) return;
+    setBusy(true);
+    try {
+      if (envModal.mode === "create") {
+        const env = await createEnvironment(name);
+        toast.success(`已创建环境「${env.name}」`);
+      } else {
+        const env = await renameEnvironment(envModal.env.id, name);
+        toast.success(`已改为「${env.name}」`);
+      }
+      setEnvModal(null);
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /**
+   * 删除环境。该环境下有机器时按钮已禁用并提示「先移走服务器」；这里仍处理后端 409
+   * （例如两台浏览器同时操作），文案直接用后端下发的。
+   */
+  async function handleEnvDelete(environment: Environment) {
+    const count = countFor(environment);
+    if (count > 0) {
+      toast.error(`环境「${environment.name}」下还有 ${count} 台服务器，先移走服务器`);
+      return;
+    }
+    if (!window.confirm(`删除环境「${environment.name}」？该环境下没有服务器。`)) return;
+    setBusy(true);
+    try {
+      await deleteEnvironment(environment.id);
+      toast.success(`已删除环境「${environment.name}」`);
+      if (envFilter === environment.id) setEnvFilter("all");
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "删除环境失败");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 一台机器的表格行；各环境分区共用这一份，避免多套列定义。 */
   function renderServerRow(row: ServerRow) {
     const cred = credByServer.get(row.id);
+    const ungrouped = row.environment_id == null || !envById.has(row.environment_id);
     return (
       <tr key={row.id}>
         <td className="data-name">{row.name}</td>
@@ -986,35 +1384,142 @@ export function ServersView() {
           <RowActions
             row={row}
             hasCredential={cred !== undefined}
+            ungrouped={ungrouped}
             onEdit={(r) => setModal({ mode: "edit", server: r })}
             onDelete={(r) => void handleDelete(r)}
             onDeleteCredential={(r) => void handleDeleteCredential(r)}
+            onMove={(r) => setMoveTarget(r)}
           />
         </td>
       </tr>
     );
   }
 
-  /** 分组头：只有按客户分组（single 且 ≥2 个客户）时才插这一行。 */
-  function renderCustomerHeader(customerId: number, name: string, count: number) {
+  /** 分区内的机器表格（含表头）：每个环境分区一份，列定义全页唯一。 */
+  function renderSectionTable(list: ServerRow[]) {
     return (
-      <tr key={`group-${customerId}`}>
-        <td
-          colSpan={6}
-          style={{
-            padding: "14px 16px 6px",
-            borderBottom: "none",
-            background: "transparent",
-          }}
-        >
-          <strong style={{ fontSize: 13, letterSpacing: "0.02em" }}>{name}</strong>
-          <span className="mini-tag" style={{ marginLeft: 10 }}>
-            {count} 台
-          </span>
-        </td>
-      </tr>
+      <div className="table-wrap">
+        <table className="data-table">
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>host:port</th>
+              <th>ssh_user</th>
+              <th>凭证状态</th>
+              <th>建机时间</th>
+              <th style={{ textAlign: "right" }}>操作</th>
+            </tr>
+          </thead>
+          <tbody>{list.map(renderServerRow)}</tbody>
+        </table>
+      </div>
     );
   }
+
+  /**
+   * 环境分区标题行：环境名 + 机器数 + 该环境的改名/删除入口。
+   * 「未分组」分区（environment === null）不给管理按钮——它不是一个环境。
+   */
+  function renderSection(section: EnvSection) {
+    const { environment, rows: list } = section;
+    const key = environment == null ? "ungrouped" : `env-${environment.id}`;
+    const count = list.length;
+    const busyDelete = environment != null && countFor(environment) > 0;
+    return (
+      <section className={styles.envSection} key={key} aria-label={environment?.name ?? "未分组"}>
+        <div className={styles.envSectionHead}>
+          <h4 className={styles.envSectionTitle}>{environment?.name ?? "未分组"}</h4>
+          <span className="mini-tag">{count} 台</span>
+          {environment == null ? (
+            <span className="section-note">
+              老数据没有归属环境；用「移到环境」归位，归位后这里就空了。
+            </span>
+          ) : (
+            <>
+              <button
+                className="ghost-button compact"
+                disabled={busy}
+                onClick={() => setEnvModal({ mode: "rename", env: environment })}
+                type="button"
+              >
+                改名
+              </button>
+              <button
+                className="ghost-button compact danger"
+                disabled={busy || busyDelete}
+                onClick={() => void handleEnvDelete(environment)}
+                title={busyDelete ? "先移走服务器，再删除环境" : "删除这个环境"}
+                type="button"
+              >
+                删除
+              </button>
+              {busyDelete ? (
+                <span className="section-note">先移走服务器，才能删除这个环境。</span>
+              ) : null}
+            </>
+          )}
+        </div>
+        {count === 0 ? (
+          <div className="empty">
+            <span className="empty-icon">
+              <Icon name="server" size={22} />
+            </span>
+            <h4 className="empty-title">
+              {environment == null ? "没有未分组的机器" : `「${environment.name}」下还没有机器`}
+            </h4>
+            <p className="empty-desc">
+              {environment == null
+                ? "老机器都归位后，这个分组自动消失。"
+                : "点右上角「新增服务器」时选这个环境，机器就会挂在这里。"}
+            </p>
+          </div>
+        ) : (
+          renderSectionTable(list)
+        )}
+      </section>
+    );
+  }
+
+  /** 环境切换条：全部 / 各环境。单机版多租户时按租户分过一层，条仍按环境走。 */
+  const envBar = (
+    <div className={styles.envBar} role="tablist" aria-label="环境筛选">
+      <button
+        aria-selected={envFilter === "all"}
+        className={`${styles.envTab} ${envFilter === "all" ? styles.envTabActive : ""}`}
+        onClick={() => setEnvFilter("all")}
+        role="tab"
+        type="button"
+      >
+        全部
+      </button>
+      {environments.map((environment) => (
+        <button
+          aria-selected={envFilter === environment.id}
+          className={`${styles.envTab} ${envFilter === environment.id ? styles.envTabActive : ""}`}
+          key={environment.id}
+          onClick={() => setEnvFilter(environment.id)}
+          role="tab"
+          type="button"
+        >
+          {environment.name}
+          <span style={{ opacity: 0.65 }}> · {countFor(environment)}</span>
+        </button>
+      ))}
+      <div className={styles.envBarActions}>
+        <button
+          className="ghost-button compact"
+          disabled={busy}
+          onClick={() => setEnvModal({ mode: "create" })}
+          type="button"
+        >
+          <Icon name="plus" size={14} />
+          新建环境
+        </button>
+      </div>
+    </div>
+  );
+
+  const noEnvironmentYet = !loading && environments.length === 0;
 
   return (
     <main className="page">
@@ -1022,8 +1527,9 @@ export function ServersView() {
         <div>
           <h2 className="page-title">服务器</h2>
           <p className="page-sub">
-            纳管机器、录入凭证。表格数据来自 <code>GET /opsapi/servers</code> 与{" "}
-            <code>GET /opsapi/credentials</code>；凭证字段永不回显。
+            按环境纳管机器、录入凭证。表格数据来自 <code>GET /opsapi/servers</code> 与{" "}
+            <code>GET /opsapi/credentials</code>；环境走 <code>/opsapi/environments</code>；
+            凭证字段永不回显。
           </p>
         </div>
         <div className="page-actions">
@@ -1031,7 +1537,15 @@ export function ServersView() {
             <Icon name="refresh" size={15} />
             {loading ? "刷新中…" : "刷新"}
           </button>
-          <button className="primary-button" disabled={busy} onClick={() => setModal({ mode: "create" })} type="button">
+          {/* 没建环境时禁用：后端对无 environment_id 的新增也是 422，
+              页面把「先建环境」提前到按钮上（卡面验收 6）。 */}
+          <button
+            className="primary-button"
+            disabled={busy || noEnvironmentYet}
+            onClick={() => setModal({ mode: "create" })}
+            title={noEnvironmentYet ? "还没有环境，先建一个" : undefined}
+            type="button"
+          >
             <Icon name="plus" size={16} />
             新增服务器
           </button>
@@ -1054,85 +1568,63 @@ export function ServersView() {
         <div className="panel-head">
           <div>
             <h3>纳管机器</h3>
-            <p>名称 / host:port / ssh_user / 凭证状态 / 建机时间。</p>
+            <p>按环境分区：名称 / host:port / ssh_user / 凭证状态 / 建机时间。</p>
           </div>
           <div className="page-actions">
-            {isCustomerScope && customers.length > 0 ? (
-              <label className="field" style={{ margin: 0, minWidth: 180 }}>
-                <span>当前客户</span>
-                <select
-                  className="input filter-select"
-                  value={activeCustomer == null ? "all" : String(activeCustomer)}
-                  onChange={(event) => void handleCustomerChange(event.target.value)}
-                >
-                  <option value="all">全部客户</option>
-                  {customers.map((customer) => (
-                    <option key={customer.id} value={customer.id}>
-                      {customer.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
+            {/* 口径变更（2026-10-31）：租户切换统一在顶栏切换器（t_139f5317），
+                /servers 不再重复放租户下拉——环境是页内分组筛选（t_f0e519d0）。 */}
             <span className="mini-tag">{loading ? "加载中" : `${visibleRows.length} 台`}</span>
           </div>
         </div>
 
-        {loading && rows.length === 0 ? (
+        {loading && rows.length === 0 && environments.length === 0 ? (
           <div className="empty" aria-busy="true">
             <span className="empty-icon">
               <Icon name="clock" size={22} />
             </span>
             <h4 className="empty-title">正在读取服务器列表…</h4>
           </div>
-        ) : rows.length === 0 ? (
+        ) : noEnvironmentYet ? (
+          /* 空状态（卡面验收 6）：系统不代建默认环境，先引导建环境。
+              「新增服务器」按钮已在上方禁用；这里再给一键新建。 */
           <div className="empty">
             <span className="empty-icon">
               <Icon name="server" size={22} />
             </span>
-            <h4 className="empty-title">还没有纳管任何机器</h4>
+            <h4 className="empty-title">还没有环境，先建一个</h4>
             <p className="empty-desc">
-              点右上角「新增服务器」，一次录完 name / host / port / ssh_user + 凭证。
-              提交后凭证字段立刻清空、不回显。
+              机器挂在环境之下（生产 / 测试 / CRM …），系统不会自动帮你建。
+              建好环境就能添加服务器。
             </p>
-          </div>
-        ) : visibleRows.length === 0 ? (
-          <div className="empty">
-            <span className="empty-icon">
-              <Icon name="server" size={22} />
-            </span>
-            <h4 className="empty-title">这个客户下还没有机器</h4>
-            <p className="empty-desc">
-              换一个客户，或点右上角「新增服务器」把机器挂到这个客户下面。
-            </p>
+            <div className="page-actions" style={{ justifyContent: "center", marginTop: 10 }}>
+              <button
+                className="primary-button"
+                disabled={busy}
+                onClick={() => setEnvModal({ mode: "create" })}
+                type="button"
+              >
+                <Icon name="plus" size={15} />
+                新建环境
+              </button>
+            </div>
           </div>
         ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>host:port</th>
-                  <th>ssh_user</th>
-                  <th>凭证状态</th>
-                  <th>建机时间</th>
-                  <th style={{ textAlign: "right" }}>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {grouped
-                  ? grouped.map(([customerId, list]) => [
-                      renderCustomerHeader(
-                        customerId,
-                        customerById.get(customerId) ?? `客户 #${customerId}`,
-                        list.length,
-                      ),
-                      ...list.map(renderServerRow),
-                    ])
-                  : visibleRows.map(renderServerRow)}
-              </tbody>
-            </table>
-          </div>
+          <>
+            {envBar}
+            {visibleSections.length === 0 ? (
+              <div className="empty">
+                <span className="empty-icon">
+                  <Icon name="server" size={22} />
+                </span>
+                <h4 className="empty-title">这个筛选下没有机器</h4>
+                <p className="empty-desc">
+                  换一个环境，或点右上角「新增服务器」把机器挂到这个环境下面。
+                </p>
+              </div>
+            ) : (
+              visibleSections.map(renderSection)
+            )}
+          </>
         )}
       </section>
 
@@ -1144,9 +1636,27 @@ export function ServersView() {
         <ServerFormModal
           mode={modal}
           customers={customers}
+          environments={environments}
           pickCustomer={isCustomerScope && modal.mode === "create"}
           onSubmit={(form) => handleSubmit(form)}
           onCancel={() => setModal(null)}
+        />
+      ) : null}
+
+      {envModal ? (
+        <EnvironmentFormModal
+          state={envModal}
+          onSubmit={(name) => handleEnvSubmit(name)}
+          onCancel={() => setEnvModal(null)}
+        />
+      ) : null}
+
+      {moveTarget ? (
+        <MoveToEnvironmentModal
+          environments={environments}
+          server={moveTarget}
+          onSubmit={(environmentId) => handleMove(moveTarget, environmentId)}
+          onCancel={() => setMoveTarget(null)}
         />
       ) : null}
     </main>

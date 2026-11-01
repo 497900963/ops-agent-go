@@ -90,17 +90,24 @@ def test_criterion1_composer_and_timeline_not_plain_chat():
     """客户描述现象 → 时间线呈现执行过程，而不是纯聊天消息流。"""
     src = _view()
 
-    # 对话框：一句话描述现象 + 选机器 + 发起排查
+    # 对话框：一句话描述现象 + 多选机器 + 发起排查（卡 t_efd396e8：单选改多选）
     assert 'className="textarea"' in src, "缺少现象描述输入框"
-    assert 'className="input"' in src, "缺少目标机器选择"
+    assert 'type="checkbox"' in src, "目标机器必须是复选列表（卡 t_efd396e8）"
+    assert "serverGroups.map" in src and "styles.serverList" in src, "复选列表按环境分组"
+    assert "全选" in src and "清空" in src, "复选列表要支持全选 / 清空"
     assert 'placeholder="例：' in src, "缺少填写示例（客户不知道能写什么）"
-    assert 'body: JSON.stringify({ server_id: Number(serverId), description: text })' in src
+    # 提交体只发 server_ids（多选），不再发单个 server_id（卡 t_efd396e8）
+    assert "createTask<" in src, "发起排查走 createTask(server_ids)"
+    assert "Array.from(selectedIds)" in src, "页面要把勾选集合转成 server_ids 数组"
+    assert "server_id: Number(serverId)" not in src, "不得再发单个 server_id"
+    assert "selectedCount === 0" in src, "一个都没选时提交按钮要禁用"
+    assert "至少选一台服务器" in src, "未选机器时要提示"
 
     # 时间线：用 <ol class="timeline"> 按 seq 渲染步骤，而不是聊天气泡列表
     # （允许标签上带 ref 等属性：时间线自动跟随滚动需要拿到 <ol> 本身）
     assert re.search(r'<ol className="timeline"[^>]*>', src), "执行过程必须是时间线（设计三原则之三）"
     assert 'className={`tl-item' in src, "每个步骤要走 tl-item（带时间轴的条目）"
-    assert 'key={step.id}' in src and 'task.steps.map' in src
+    assert 'key={step.id}' in src and "block.steps.map(renderStep)" in src, "步骤按机器分组后用 renderStep 渲染"
     assert "formatClock(step.created_at)" in src, "时间线上每一步要有时间戳"
     assert 'className="tl-time"' in src
     assert 'className="cmd"' in src and 'className="out"' in src, "命令与输出原文要可看"
@@ -109,6 +116,52 @@ def test_criterion1_composer_and_timeline_not_plain_chat():
     # 「不是纯聊天」：对话框的 bubble 只回显客户说的那句话，执行过程全部在时间线条目里
     assert len(re.findall(r"styles\.bubble\b", src)) == 1, "聊天气泡只该出现一次（回显现象描述）"
     assert "styles.chat" not in src and "ChatMessage" not in src, "执行过程不该走聊天消息流"
+
+
+# ─────────────────────────── 看板卡 t_efd396e8：多选 + 分组 + 预检失败 ───────────────────────────
+
+
+def test_card_t_efd396e8_multiselect_grouping_and_preflight_failures():
+    """诊断页目标机器改多选、按环境分组，预检失败逐条列出，时间线按机器分组。"""
+    src = _view()
+
+    # 1) 目标机器为复选列表：每行名称 + host + 在线状态，支持全选 / 清空
+    assert 'type="checkbox"' in src, "目标机器必须是 checkbox 复选"
+    assert "styles.serverOption" in src and "serverOptionName" in src
+    assert "serverOptionHost" in src, "每行要显示 host"
+    assert "STATUS_TONE" in src and "statusDot" in src, "每行要显示在线状态圆点"
+    assert "selectAllServers" in src and "clearServers" in src, "要支持全选 / 清空"
+
+    # 2) 只列当前环境的服务器：数据源按页面顶部所选环境（租户切换）过滤，列表随之刷新
+    assert "loadTargets" in src, "目标清单要随环境/租户切换重新拉取"
+    assert "serverGroups" in src and "未分组" in src, "按环境分组（后端未上线 environment_id 时归未分组）"
+
+    # 3) 提交体为 {server_ids: number[], description}，不再发送单个 server_id
+    assert "createTask<" in src
+    assert "Array.from(selectedIds)" in src
+    assert "server_id: Number(serverId)" not in src, "不得再发单个 server_id"
+    # api.ts 的 createTask 请求体只带 server_ids（提交契约在 lib 层，不在页面拼）
+    api_src = _read(WEB / "lib" / "api.ts")
+    assert 'body: JSON.stringify({ server_ids: serverIds, description })' in api_src
+
+    # 4) 预检失败（422 + failed[]）：表单区逐条列出「服务器名 — 原因」，不跳转、不渲染时间线
+    assert "extractPreflightFailures" in src
+    assert "err.status === 422" in src, "要拦下 422 预检失败"
+    assert "preflightFailures.map" in src, "要在表单区逐条渲染失败清单"
+    assert "preflightFailureName" in src and "preflightFailureReason" in src
+    assert "预检未通过" in src, "要向客户说清预检未通过"
+
+    # 5) 时间线按 server_id 分组：每台一个折叠块（details），标题为服务器名
+    assert "serverBlocks.map" in src
+    assert "styles.serverBlock" in src and "styles.serverBlockHead" in src
+    assert "serverBlockTitle" in src, "折叠块标题为服务器名"
+
+    # 6) 任务详情显示「共 N 台：成功 X / 失败 Y」
+    assert "taskSummary" in src
+    assert "共 {taskSummary.total} 台：成功 {taskSummary.success} / 失败 {taskSummary.failed}" in src
+
+    # 7) 复用现有样式，不新造组件：没有独立的新组件名
+    assert "function DiagnoseView" in src, "仍是单页组件，未拆分新组件"
 
 
 # ─────────────────────────── 验收标准 2：审批卡，客户确认才继续 ───────────────────────────

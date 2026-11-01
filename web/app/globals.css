@@ -3191,3 +3191,256 @@ input:focus-visible {
   border-color: rgba(251, 113, 133, 0.62);
   background: rgba(251, 113, 133, 0.22);
 }
+
+/* ---------------------------------------------------------------- 首次配置向导（卡 t_32b83a4d）
+   视觉沿用登录页那套卡片风格（.login-page / .login-panel），这里只补向导专属的两个件：
+   可选租户列表（unbound_user 分支）与空态提示。 */
+
+.setup-tenant-list {
+  display: grid;
+  gap: 10px;
+}
+
+.setup-tenant-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 16, 26, 0.74);
+  color: var(--text-soft);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.setup-tenant-option:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(11, 19, 31, 0.94);
+}
+
+.setup-tenant-option:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.setup-tenant-orb {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  border: 1px solid rgba(56, 189, 248, 0.14);
+  background: rgba(56, 189, 248, 0.07);
+  color: #8de3ff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.setup-tenant-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.setup-tenant-copy strong {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.setup-tenant-copy small {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.setup-empty-hint {
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+/* ---------------------------------------------------------------- 顶栏租户切换器
+ *
+ * 看板卡 t_139f5317：顶栏「租户」切换器（口径变更 2026-10-31：切换按租户走，
+ * 整个空间跟着换）。视觉沿用深色顶栏：与 `.health-pill` / `.icon-button` 同一层级，
+ * 下拉菜单绝对定位在触发器下方，移动端（860px 断点）收窄名称、菜单全宽贴边。
+ */
+
+.tenant-switcher {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tenant-switcher-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.tenant-switcher-trigger:hover {
+  border-color: var(--border-strong, rgba(255, 255, 255, 0.18));
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.tenant-switcher-trigger:focus-visible {
+  outline: 2px solid rgba(120, 160, 255, 0.5);
+  outline-offset: 1px;
+}
+
+.tenant-switcher-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+/* 未初始化入口（卡 t_e4cc8ff8）：顶栏引导去 /setup 的链接，沿用触发器视觉 + 警示色。 */
+.tenant-switcher-uninit {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 11px;
+  border: 1px solid rgba(255, 176, 92, 0.35);
+  border-radius: 999px;
+  background: rgba(255, 176, 92, 0.07);
+  color: #ffb05c;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.tenant-switcher-uninit:hover {
+  border-color: rgba(255, 176, 92, 0.6);
+  background: rgba(255, 176, 92, 0.12);
+  color: #ffc98f;
+}
+
+.tenant-switcher-uninit:focus-visible {
+  outline: 2px solid rgba(255, 176, 92, 0.5);
+  outline-offset: 1px;
+}
+
+.tenant-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 40;
+  min-width: 260px;
+  max-width: min(320px, 92vw);
+  margin: 0;
+  padding: 6px;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #0b1220;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+  animation: tenant-menu-in 0.12s ease-out;
+}
+
+@keyframes tenant-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tenant-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-soft);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tenant-menu-item:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.tenant-menu-item.is-active {
+  background: rgba(120, 160, 255, 0.12);
+  color: var(--text);
+}
+
+.tenant-menu-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  flex: 0 0 18px;
+  color: #7aa2ff;
+}
+
+.tenant-menu-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tenant-menu-copy strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tenant-menu-copy small {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+/* 移动端（860px 断点，与 tabbar 同一档）：触发器收窄、菜单贴边全宽，避免溢出。 */
+@media (max-width: 860px) {
+  .tenant-switcher-name {
+    max-width: 120px;
+  }
+
+  .tenant-menu {
+    left: auto;
+    right: 0;
+    min-width: min(260px, 86vw);
+  }
+}

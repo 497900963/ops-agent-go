@@ -5,7 +5,7 @@
  * 列表 + 新建/编辑 + 启用切换 + 测试连接。
  *
  * 全局模型池（用户 2026-10-26 定）：可配多套，启用哪个用哪个；**全局，不按租户**，
- * 两条产品线（单机版 / 服务器版）共用这一套口径，所以页面上没有任何客户/租户维度的选择器。
+ * 两条产品线（单机版 / 服务器版）共用这一套口径，所以页面上没有任何用户/租户维度的选择器。
  *
  * 数据全走 `/opsapi/models`（接口契约由 t_65f20486 提供，这里只照抄形状）：
  *   - `GET    /models`                列表（只回元数据）+ active（当前启用中那条的 id）
@@ -59,7 +59,7 @@ const PROTOCOL_OPTIONS: Array<{ value: Protocol; label: string }> = [
   { value: "openai", label: "OpenAI 兼容" },
 ];
 
-/** 切协议时给出的默认网关；客户可手改成自建 / 代理网关。 */
+/** 切协议时给出的默认网关；用户可手改成自建 / 代理网关。 */
 const DEFAULT_BASE_URLS: Record<Protocol, string> = {
   anthropic: "https://api.anthropic.com",
   openai: "https://api.openai.com/v1",
@@ -279,7 +279,7 @@ function ModelModal({
             <input
               className="input"
               maxLength={128}
-              placeholder="生产主力 / 客户自建网关"
+              placeholder="生产主力 / 用户自建网关"
               required
               value={form.name}
               onChange={(event) => patch("name", event.target.value)}
@@ -611,7 +611,7 @@ export function SettingsView() {
         <div>
           <h2 className="page-title">模型配置</h2>
           <p className="page-sub">
-            全局模型池：可以配多套模型，同一时刻只有一条启用，启用哪个用哪个——不按客户或租户划分。
+            全局模型池：可以配多套模型，同一时刻只有一条启用，启用哪个用哪个——不按用户或租户划分。
             数据来自 <code>GET /opsapi/models</code>。
           </p>
         </div>
