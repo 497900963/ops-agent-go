@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose
+
 from ops_agent.api.tasks import MODEL_REQUIRED_DETAIL
 from ops_agent.app import create_app
 

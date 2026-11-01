@@ -7,19 +7,21 @@
 答非所问。
 
 本模块把 API 的建任务线程接到引擎图（``graph.run_investigation``，``thread_id =
-tasks.id``），并保证降级**显式**：
+tasks.id``）。**只有 LLM planner，没有规则兜底**（用户 2026-11-01 定：「不要规则了，
+没配置模型或者模型报错就直接提示出来」）：
 
-1. **没有启用的模型** → 回规则路径，计划文案写「规则降级：没有启用任何模型配置」；
-2. **模型调用失败**（配置在但网关连不上 / 超时 / 报错）→ 回规则路径，计划文案写
-   「规则降级：模型调用失败（…）」——探活在做任何引擎步骤之前完成，时间线上不会
-   残留半截 LLM 计划再叠一份规则计划（不许静默混用）；
-3. 引擎本身抛异常 → 同样回规则路径，任务不 500、不卡在 running。
+1. **没有启用的模型** → 任务直接失败，时间线写明「请到 设置 → 模型 启用一套模型」；
+2. **模型调用失败**（网关连不上 / 超时 / 报错）→ 任务直接失败，写明具体错误；
+3. 引擎本身抛异常 → 任务直接失败，写明异常。
 
-规则路径本身不在这里实现（在 :mod:`ops_agent.diagnose`），本模块只决定「走 LLM 还是
-降级」并把降级原因传给 :func:`ops_agent.diagnose.start_investigation`。
+为什么不再降级：规则路径只会跑固定的 ``uptime / free -m / df -h / systemctl --failed``，
+用户问「当前运行的服务有哪些」时它照样回「基础检查未发现明显异常」——那比报错更糟，
+让人以为系统在工作。**宁可失败，也不给一个答非所问的假结论。**
 """
 
 from __future__ import annotations
+
+import os
 
 from typing import Any
 
@@ -28,7 +30,7 @@ from langgraph.errors import GraphInterrupt
 from .. import db, diagnose
 from . import graph, planner_llm, tools
 
-#: 降级原因：没有启用任何模型（与 ``model_config.active_config`` 返回 None 对应）
+#: 失败原因：没有启用任何模型（与 ``model_config.active_config`` 返回 None 对应）
 DEGRADE_NO_MODEL = "没有启用任何模型配置"
 
 #: 探活用的系统提示词前缀（只用于探测模型可不可达，不会进时间线 / 报告）。
@@ -41,6 +43,10 @@ PROBE_MESSAGES: list[dict[str, str]] = [{"role": "user", "content": "回复 OK"}
 
 __all__ = [
     "DEGRADE_NO_MODEL",
+    "RULES_OPT_IN",
+    "HINT_ENGINE_ERROR",
+    "HINT_MODEL_ERROR",
+    "HINT_NO_MODEL",
     "PROBE_MESSAGES",
     "PROBE_SYSTEM",
     "run_task_investigation",
@@ -113,22 +119,59 @@ def _planner_degrade_reason(
     return None
 
 
-def _run_rule_path(
-    *,
-    task_id: int,
-    tenant_id: int,
-    user_id: int | None,
-    description: str,
-    reason: str,
-) -> None:
-    """显式降级：走规则路径，计划文案标注「规则降级：<原因>」，绝不静默混用。"""
+#: 显式 opt-in 才走规则路径：``OPS_AGENT_PLANNER=rules``。
+#: 生产默认是 ``llm``——没模型或模型报错就**直接失败并提示**，不静默降级（用户 2026-11-01 定）。
+#: 这个开关只给两类调用方用：
+#:   - 测试：``test_api_tasks.py`` / ``test_approval_gate.py`` 里验审批闸门，不需要真模型；
+#:   - 巡检（``ops_agent.patrol``）：它自己直接调 ``start_investigation``，与本开关无关。
+RULES_OPT_IN = "rules"
+
+
+def _rules_requested() -> bool:
+    return os.environ.get("OPS_AGENT_PLANNER", "").strip().lower() == RULES_OPT_IN
+
+
+def _run_rule_path(*, task_id: int, tenant_id: int, user_id: int | None, description: str) -> None:
+    """规则路径（显式 opt-in 才走）：跑 ``diagnose.start_investigation`` 的固定检查项。"""
     diagnose.start_investigation(
         task_id=task_id,
         tenant_id=tenant_id,
         user_id=user_id,
         description=description,
-        degrade_reason=reason,
     )
+
+
+def _fail_explicitly(*, task_id: int, tenant_id: int, reason: str, hint: str) -> None:
+    """把任务置为失败，并在时间线上写清原因与下一步动作。
+
+    用户口径（2026-11-01）：「没配置模型 或者 模型报错 就直接提示出来」——
+    不再回规则路径。规则路径只会跑固定四条检查，对「当前运行的服务有哪些」这类问题
+    照样答「未发现明显异常」，比直接报错更误导。
+    """
+    con = db.connect_writable(_db_path())
+    try:
+        tools.insert_step(
+            con,
+            task_id=int(task_id),
+            action=diagnose.STEP_DECISION,
+            command=None,
+            output=f"排查未执行：{reason}\n\n{hint}",
+        )
+        tools.set_status(
+            con,
+            task_id=int(task_id),
+            tenant_id=int(tenant_id),
+            status=diagnose.TASK_FAILED,
+            finished=True,
+        )
+    finally:
+        con.close()
+
+
+#: 各类失败的下一步提示（写进时间线，用户照着做就能修）
+HINT_NO_MODEL = "请到「设置 → 模型」启用一套模型（填 base_url / model / api_key），再发起排查。"
+HINT_MODEL_ERROR = "模型已配置但调用失败：检查 base_url 与 api_key 是否有效、网络是否可达，然后重试。"
+HINT_ENGINE_ERROR = "排查引擎内部异常：详见该步骤的错误信息，修复后重试；不影响已有任务记录。"
 
 
 def run_task_investigation(
@@ -149,28 +192,34 @@ def run_task_investigation(
     ``engine_ctx`` / ``model_call``：测试注入点（假执行器 / 假模型，不起网关），
     生产路径两者都是 ``None``。
     """
+    if engine_ctx is None and model_call is None and _rules_requested():
+        # 显式 opt-in（测试 / 特殊场景）：走规则路径，不碰引擎
+        _run_rule_path(
+            task_id=task_id, tenant_id=tenant_id, user_id=user_id, description=description
+        )
+        return
+
     try:
         ctx = engine_ctx or _build_context(
             task_id=task_id, tenant_id=tenant_id, user_id=user_id, description=description
         )
     except Exception as exc:  # noqa: BLE001 —— 上下文都建不起来也降级，任务不能卡死
-        _run_rule_path(
+        _fail_explicitly(
             task_id=task_id,
             tenant_id=tenant_id,
-            user_id=user_id,
-            description=description,
-            reason=f"引擎上下文构建失败（{planner_llm.safe_error(exc)}）",
+            reason=f"排查引擎上下文构建失败（{planner_llm.safe_error(exc)}）",
+            hint=HINT_ENGINE_ERROR,
         )
         return
 
     reason = _planner_degrade_reason(ctx, model_call=model_call)
     if reason is not None:
-        _run_rule_path(
+        hint = HINT_NO_MODEL if reason == DEGRADE_NO_MODEL else HINT_MODEL_ERROR
+        _fail_explicitly(
             task_id=task_id,
             tenant_id=tenant_id,
-            user_id=user_id,
-            description=description,
             reason=reason,
+            hint=hint,
         )
         return
 
@@ -186,12 +235,11 @@ def run_task_investigation(
         # **绝不降级**（降级会把危险命令改走规则路径、绕过审批卡）。
         return
     except Exception as exc:  # noqa: BLE001 —— 引擎异常也降级（不 500、不卡住）
-        _run_rule_path(
+        _fail_explicitly(
             task_id=task_id,
             tenant_id=tenant_id,
-            user_id=user_id,
-            description=description,
-            reason=f"引擎异常（{planner_llm.safe_error(exc)}）",
+            reason=f"排查引擎异常（{planner_llm.safe_error(exc)}）",
+            hint=HINT_ENGINE_ERROR,
         )
         return
     engine.close()

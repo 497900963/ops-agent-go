@@ -175,6 +175,28 @@ def seed_enabled_model(db_file: str | Path) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _pin_rules_planner() -> Iterator[None]:
+    """整套用例默认走规则路径（卡 t_69e39537）。
+
+    生产默认是 LLM-only：没模型 / 模型报错 → 任务直接失败并在时间线提示，**不降级**。
+    但绝大多数用例验的是任务管道、审批闸门、多机时间线、租户隔离——它们不需要真模型，
+    也不该为了跑通去连网关。所以这里显式 opt-in 规则路径（``OPS_AGENT_PLANNER=rules``）。
+
+    LLM 路径由 ``tests/test_engine_runner.py`` 覆盖：那边直接注入 ``engine_ctx`` +
+    ``model_call``，绕过本开关（``run_task_investigation`` 只在两者都为 None 时才看它）。
+    """
+    prev = os.environ.get("OPS_AGENT_PLANNER")
+    os.environ["OPS_AGENT_PLANNER"] = "rules"
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("OPS_AGENT_PLANNER", None)
+        else:
+            os.environ["OPS_AGENT_PLANNER"] = prev
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _pin_server_mode() -> Iterator[None]:
     """既有用例跑在 server 模式上（卡 t_c57b1a0a 引入 OPS_AGENT_MODE 后必须显式固定）。
 

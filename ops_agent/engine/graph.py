@@ -456,6 +456,9 @@ def _run_finish(ctx: tools.EngineContext, tools_: tools.Toolkit):
                 description=state.get("description") or ctx.description,
                 db_path=ctx.db_path,
                 status=status,
+                # 卡 t_69e39537：模型的结论要进「发现」和 headline，否则报告顶部还是
+                # 「基础检查未发现明显异常」，答非所问
+                llm_conclusion=str(state.get("finish_report") or "").strip() or None,
             )
             # llm 模式的收尾补充：模型的结论摘要 + 循环上限说明（都要能指回前面的步骤）
             extras: list[str] = []

@@ -1800,10 +1800,15 @@ def build_report(
     task: Mapping[str, Any] | None,
     steps: Sequence[Mapping[str, Any]],
     description: str,
+    llm_conclusion: str | None = None,
 ) -> dict[str, Any]:
     """从任务 + 步骤重建报告（结构化 sections/metrics + 可读 markdown）。
 
     只读库里的记录，不重新执行任何命令——所以历史任务可以随时回放、导出。
+
+    ``llm_conclusion``：LLM planner 收尾时给的结论（卡 t_69e39537）。给了就用它当
+    「发现」的第一条并拼进 headline——否则用户问「当前运行的服务有哪些」，报告顶部
+    仍然回「基础检查未发现明显异常」，答非所问。
     """
     task = task or {}
     status = str(task.get("status") or TASK_RUNNING)
@@ -1887,7 +1892,11 @@ def build_report(
         if mem_pct < 70 and any(word in lowered for word in ("内存", "oom", "吃满")):
             findings.append(f"检查时内存使用率 {mem_pct}%，与描述的现象不一致。")
 
-    if not findings:
+    conclusion_text = (llm_conclusion or "").strip()
+    if conclusion_text:
+        # 模型已经答了：把它放在「发现」第一条，并且**不再**补规则兜底文案
+        findings.insert(0, conclusion_text)
+    elif not findings:
         findings.append("基础检查未发现明显异常。" if checks else "本次没有执行任何检查命令。")
 
     # ---- 文本段落
@@ -1940,7 +1949,17 @@ def build_report(
         {"key": "conclusion", "title": "结论与建议", "body": conclusion},
     ]
 
-    headline = f"{server_name} 排查{'完成' if status in TERMINAL_STATUSES else '进行中'}：{findings[0]}"
+    # headline 取「第一条发现」；有模型结论时就是模型那句话（卡 t_69e39537）
+    first_finding = next((line.strip() for line in str(findings[0]).splitlines() if line.strip()), "")
+    if len(first_finding) > 80:
+        first_finding = first_finding[:80] + "…"
+    if status == TASK_FAILED:
+        verdict = "失败"          # 失败不能写成「排查完成」（卡 t_69e39537 的提示口径）
+    elif status in TERMINAL_STATUSES:
+        verdict = "完成"
+    else:
+        verdict = "进行中"
+    headline = f"{server_name} 排查{verdict}：{first_finding}"
 
     markdown = "\n".join(
         [

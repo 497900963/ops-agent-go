@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+
 from conftest import seed_enabled_model
 from ops_agent import auth, db, diagnose, ssh
 from ops_agent.app import create_app

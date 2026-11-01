@@ -1665,6 +1665,7 @@ def build_report_text(
     description: str,
     db_path: str | Any | None = None,
     status: str | None = None,
+    llm_conclusion: str | None = None,
 ) -> str:
     """复用 :func:`ops_agent.diagnose.build_report` 生成 markdown 报告文本。
 
@@ -1679,7 +1680,11 @@ def build_report_text(
         if task is not None and status is not None:
             task = {**task, "status": status}
         return attach_report_evidence(
-            build_report(task=task, steps=steps, description=description), steps
+            build_report(
+                task=task, steps=steps, description=description,
+                llm_conclusion=llm_conclusion,
+            ),
+            steps
         )["markdown"]
     finally:
         con.close()
