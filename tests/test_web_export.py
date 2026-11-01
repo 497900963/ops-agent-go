@@ -85,6 +85,10 @@ def test_topbar_tenant_switcher_landed():
     # 只有一个可见租户时不显示下拉（验收），仍显示租户名
     assert "tenants.length > 1" in src or "tenants.length <= 1" in src
 
+    # 卡 t_e4cc8ff8：首次登录无租户时顶栏显示「未初始化」并引导去 /setup（本卡只做入口）
+    assert "未初始化" in src, "无租户时要显示「未初始化」入口"
+    assert "/setup/" in src, "「未初始化」要引导去 /setup"
+
     # 外壳在顶栏接入切换器；「客户」叫法已清除（租户两版都叫租户）
     layout = _read(WEB / "app" / "(app)" / "layout.tsx")
     assert "EnvSwitcher" in layout
@@ -94,6 +98,32 @@ def test_topbar_tenant_switcher_landed():
     css = _read(WEB / "app" / "globals.css")
     assert ".tenant-switcher" in css
     assert ".tenant-menu" in css
+    assert ".tenant-switcher-uninit" in css, "未初始化入口要有专属样式类"
+
+
+def test_customer_word_fully_removed():
+    """卡 t_e4cc8ff8 验收：全站不再出现「客户」二字（grep -r 客户 web/ 自检）。
+
+    文案口径 2026-10-31 拍板：客户→环境、租户仍叫租户。要求「客户」两个字从
+    web/** 源码里彻底清零（含注释、样式），只扫会随包提交的源文件，跳过
+    node_modules / .next / out 这些构建产物（产物由 build_web.sh 重建后另行校验）。
+    """
+    SKIP_DIRS = {"node_modules", ".next", "out"}
+    hits: list[str] = []
+    for path in WEB.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        # 只扫文本源码：跳过二进制（图片、字体）
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for line_no, line in enumerate(text.splitlines(), start=1):
+            if "客户" in line:
+                hits.append(f"{path.relative_to(WEB)}:{line_no}:{line.strip()}")
+    assert not hits, "web/ 里仍出现「客户」二字：\n" + "\n".join(hits[:20])
 
 
 def test_every_route_has_index_html():

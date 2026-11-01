@@ -23,6 +23,7 @@
  * `.tenant-menu` / `.tenant-menu-item`（见 globals.css），移动端自适应。
  */
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -42,6 +43,7 @@ export function EnvSwitcher() {
   const [sessionTenantId, setSessionTenantId] = useState<number | null>(null);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [sessionChecked, setSessionChecked] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
   // 初始：读本地记忆 + 订阅跨页面切换 + 拉租户列表 + 取会话租户 id。
@@ -53,7 +55,10 @@ export function EnvSwitcher() {
       .then((body) => {
         if (!cancelled && body) setSessionTenantId(body.user.tenant_id);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setSessionChecked(true);
+      });
     // admin 才能读 /tenants；member 拿 403 就按「无列表」处理，降级只读。
     listCustomers()
       .then((list) => {
@@ -110,6 +115,23 @@ export function EnvSwitcher() {
     return (
       <div className="tenant-switcher" aria-busy="true">
         <span className="tenant-switcher-name">租户 #—</span>
+      </div>
+    );
+  }
+
+  // 首次登录无租户（系统还没初始化）：顶栏显示「未初始化」并引导去 /setup（卡 t_e4cc8ff8）。
+  // 前提是会话租户也确认为空（member 拿 403 时 tenants 为空但会话租户非空，不算无租户）。
+  if (!loading && sessionChecked && tenants.length === 0 && sessionTenantId == null) {
+    return (
+      <div className="tenant-switcher">
+        <Link
+          className="tenant-switcher-uninit"
+          href="/setup/"
+          title="系统未初始化，去首次配置"
+        >
+          <Icon name="alert" size={14} />
+          <span className="tenant-switcher-name">未初始化</span>
+        </Link>
       </div>
     );
   }

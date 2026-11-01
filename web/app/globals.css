@@ -3322,6 +3322,35 @@ input:focus-visible {
   font-weight: 550;
 }
 
+/* 未初始化入口（卡 t_e4cc8ff8）：顶栏引导去 /setup 的链接，沿用触发器视觉 + 警示色。 */
+.tenant-switcher-uninit {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 11px;
+  border: 1px solid rgba(255, 176, 92, 0.35);
+  border-radius: 999px;
+  background: rgba(255, 176, 92, 0.07);
+  color: #ffb05c;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.tenant-switcher-uninit:hover {
+  border-color: rgba(255, 176, 92, 0.6);
+  background: rgba(255, 176, 92, 0.12);
+  color: #ffc98f;
+}
+
+.tenant-switcher-uninit:focus-visible {
+  outline: 2px solid rgba(255, 176, 92, 0.5);
+  outline-offset: 1px;
+}
+
 .tenant-menu {
   position: absolute;
   top: calc(100% + 8px);
