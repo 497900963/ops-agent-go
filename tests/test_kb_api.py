@@ -154,13 +154,15 @@ def test_search_returns_hits_written_under_other_tenants(client):
 
 
 def test_user_without_tenant_can_search_shared_pool(client):
-    """carol 没有 tenant_id：共享知识库没有隔离边界，照样 200（原来是 400）。"""
+    """carol 没有 tenant_id：整站未初始化 → 409 setup_required。
+
+    2026-11-01 口径变更（用户：「登录后没有租户应该先创建租户的，创建租户完才能继续使用」）：
+    没租户不再放行共享知识库搜索，一律由 setup 守卫拦成 409，先建租户再说。
+    """
     _login(client, "carol", "carol-password")
     resp = _search(client, "nginx")
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["shared"] is True
-    assert body["hits"]
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "setup_required"
 
 
 # ---------------------------------------------------------------- 参数与鉴权

@@ -655,6 +655,8 @@ def test_unattributable_tenant_is_a_clear_error_not_a_silent_skip(app_env):
     _write(app_env["db"], "UPDATE users SET tenant_id = NULL WHERE id IN (1, 5)")
     with _client("alice", PW_ALICE) as client:
         resp = client.delete("/opsapi/users/5")
+    # 2026-11-01 口径变更：没租户 = 未初始化，守卫直接 409 setup_required
+    # （以前是「审计没有合法锚点」的 409 文案，现在轮不到那一步）。
     assert resp.status_code == 409, resp.text
-    assert "审计" in resp.json()["detail"]
+    assert resp.json()["code"] == "setup_required"
     assert len(_rows(app_env["db"], "SELECT 1 FROM users WHERE id = 5")) == 1

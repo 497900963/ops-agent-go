@@ -460,13 +460,14 @@ def test_audit_row_for_an_unbound_admin_goes_to_null_tenant(app_env):
         con.close()
 
     client = _client(app_env, "loose")
-    created = client.post("/opsapi/tenants", json={"name": "acme-sandbox"}).json()["tenant"]
-    client.delete(f"/opsapi/tenants/{created['id']}")
+    # 2026-11-01 口径变更：没租户的账号整站不可用（409 setup_required），
+    # 连「建租户」都必须走 /opsapi/setup/tenant 这条白名单路径，
+    # 所以 /opsapi/tenants 根本到不了写审计那一步。
+    resp = client.post("/opsapi/tenants", json={"name": "acme-sandbox"})
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "setup_required"
 
-    rows = _audit_rows(db_file)
-    assert [row["command"] for row in rows] == ["tenant.create", "tenant.delete"]
-    assert all(row["tenant_id"] is None for row in rows)
-    assert all(row["user_id"] == 9 for row in rows)
+    assert _audit_rows(db_file) == []  # 守卫拦在前面，一条审计都不该写
 
 
 def test_rejected_write_leaves_no_audit_row(app_env):

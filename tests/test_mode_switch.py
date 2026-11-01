@@ -372,6 +372,13 @@ def test_model_config_scope_comes_from_one_mode_seam(world, mode):
 # ------------------------------------------ 6. 两种 mode 各跑一遍关键路径（登录 / 总览 / CRUD）
 
 
+def _ensure_environment(client) -> int:
+    """建一个环境并返回 id（2026-11-01：建服务器必须带 environment_id）。"""
+    r = client.post("/opsapi/environments", json={"name": "测试环境"})
+    assert r.status_code == 201, r.text
+    return r.json()["environment"]["id"]
+
+
 @pytest.mark.parametrize("mode", ["single", "server"])
 def test_login_and_overview_in_both_modes(world, mode):
     env = world(mode)
@@ -391,9 +398,11 @@ def test_servers_crud_round_trip_in_both_modes(world, mode):
     env = world(mode)
     client = _login(env["client"], "solo")  # 库里 role=member
 
+    env_id = _ensure_environment(client)
     created = client.post(
         "/opsapi/servers",
-        json={"name": "web-01", "host": "10.0.1.11", "port": 2200, "ssh_user": "ops"},
+        json={"name": "web-01", "host": "10.0.1.11", "port": 2200, "ssh_user": "ops",
+              "environment_id": env_id},
     )
     assert created.status_code == 201, created.text
     server = created.json()["server"]
@@ -425,9 +434,11 @@ def test_server_queries_stay_tenant_scoped(world, mode):
     env = world(mode)
     client = _login(env["client"], "solo")  # 租户 1
 
+    env_id = _ensure_environment(client)
     created = client.post(
         "/opsapi/servers",
-        json={"name": "acme-box", "host": "10.9.9.9", "ssh_user": "ops"},
+        json={"name": "acme-box", "host": "10.9.9.9", "ssh_user": "ops",
+              "environment_id": env_id},
     )
     assert created.status_code == 201, created.text
     target_id = created.json()["server"]["id"]

@@ -364,13 +364,15 @@ def test_member_is_forbidden_on_every_endpoint(env, make_client, method, path):
 
 
 def test_admin_without_tenant_cannot_write(env, make_client):
-    """admin 但没绑租户：写操作 403（审计行没有合法锚点，宁可不给）。
+    """admin 但没绑租户：读写一律 409 setup_required。
 
-    只读的列表照常放行——模型池是系统级配置，不按租户过滤，列一下不需要租户锚点。
+    2026-11-01 口径变更：没租户 = 整站未初始化，连只读也拦（以前只读列表放行，
+    现在统一走 setup 向导）。前端收到 409 跳 /setup 建租户。
     """
     client = make_client("frank")
     listing = client.get(API)
-    assert listing.status_code == 200
+    assert listing.status_code == 409
+    assert listing.json()["code"] == "setup_required"
     assert_no_key(listing.text)
 
     writes = [
@@ -383,7 +385,8 @@ def test_admin_without_tenant_cannot_write(env, make_client):
     ]
     for method, path, body in writes:
         resp = getattr(client, method)(path, json=body) if body is not None else getattr(client, method)(path)
-        assert resp.status_code == 403, (method, path, resp.status_code)
+        assert resp.status_code == 409, (method, path, resp.status_code)
+        assert resp.json()["code"] == "setup_required"
         assert_no_key(resp.text)
 
 

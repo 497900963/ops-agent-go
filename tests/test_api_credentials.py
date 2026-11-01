@@ -230,13 +230,18 @@ def test_member_is_forbidden_on_every_endpoint(env, make_client, method, path):
 
 
 def test_admin_without_tenant_is_forbidden(env, make_client):
-    """admin 但没绑租户：403，而不是「不过滤返回全部」。"""
+    """admin 但没绑租户：409 setup_required（不是「不过滤返回全部」）。
+
+    2026-11-01 口径变更：没租户的账号整站不可用，由 setup 守卫统一拦成
+    409 + code=setup_required，前端据此跳 /setup 建租户（用户原话：
+    「登录后没有租户应该先创建租户的，创建租户完才能继续使用」）。
+    """
     client = make_client("frank")
     resp = client.post(
         "/opsapi/credentials", json={"server_id": 1, "kind": "password", "password": PASSWORD}
     )
-    assert resp.status_code == 403
-    assert "租户" in resp.json()["detail"]
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "setup_required"
     assert_no_secret(resp.text)
 
 
