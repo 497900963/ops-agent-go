@@ -72,6 +72,283 @@
   padding-bottom: 1px;
 }
 
+/* ───────────────── 目标机器多选（卡 t_efd396e8）───────────────── */
+
+.serverPickHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.serverPickActions {
+  display: flex;
+  gap: 8px;
+}
+
+/* 行内小链接按钮：全选 / 清空 */
+.linkBtn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent, var(--cyan));
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.linkBtn:hover {
+  color: #8de3ff;
+}
+
+.linkBtn:disabled {
+  color: var(--faint);
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* 复选列表（按环境分组的滚动区） */
+.serverList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 2px 2px 2px 0;
+}
+
+.serverGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.serverGroupLabel {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.serverGroupCount {
+  color: var(--faint);
+  font-weight: 500;
+  text-transform: none;
+}
+
+.serverOption {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: rgba(13, 20, 32, 0.45);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.serverOption:hover {
+  border-color: var(--border-strong);
+  background: rgba(20, 31, 47, 0.8);
+}
+
+.serverOptionChecked {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.02));
+}
+
+.serverCheckbox {
+  accent-color: var(--cyan);
+  width: 14px;
+  height: 14px;
+  flex: none;
+  cursor: pointer;
+}
+
+.serverOptionBody {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.serverOptionName {
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.serverOptionHost {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 在线状态圆点：/overview 下发的 status 只负责上色，不判断含义 */
+.statusDot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+
+.statusDotOk {
+  background: var(--green);
+  box-shadow: 0 0 0 3px var(--green-soft);
+}
+
+.statusDotWarn {
+  background: var(--amber);
+  box-shadow: 0 0 0 3px var(--amber-soft);
+}
+
+.statusDotDanger {
+  background: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+
+.statusDotUnknown {
+  background: var(--faint);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.04);
+}
+
+.statusText {
+  flex: none;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+
+/* ───────────────── 预检失败清单（卡 t_efd396e8：表单区逐条列出）───────────────── */
+
+.preflightFailures {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, transparent);
+  border-radius: 10px;
+  background: var(--red-soft);
+}
+
+.preflightFailuresTitle {
+  margin: 0 0 6px;
+  color: var(--red);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.preflightFailuresList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.preflightFailure {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--red);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.preflightFailureName {
+  flex: none;
+  font-weight: 650;
+}
+
+.preflightFailureReason {
+  color: var(--red);
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+/* ───────────────── 时间线按机器分组（卡 t_efd396e8）───────────────── */
+
+.timelineWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.serverBlock {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: rgba(13, 20, 32, 0.4);
+  overflow: hidden;
+}
+
+.serverBlockHead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--text-soft);
+  font-size: 12px;
+}
+
+.serverBlockHead::-webkit-details-marker {
+  display: none;
+}
+
+.serverBlockHead::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 150ms ease;
+}
+
+.serverBlock[open] > .serverBlockHead::before {
+  transform: rotate(45deg);
+}
+
+.serverBlockTitle {
+  font-weight: 650;
+}
+
+.serverBlockHost {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.serverBlockCount {
+  margin-left: auto;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+
+.serverBlock > .timeline {
+  padding: 4px 13px 12px;
+}
+
+.summaryBadge {
+  color: var(--cyan);
+}
+
 /* ───────────────── 时间线顶部：用户说的那句话 + agent 状态 ───────────────── */
 
 .bubbleRow {

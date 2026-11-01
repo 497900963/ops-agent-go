@@ -7,12 +7,19 @@ export class ApiError extends Error {
   status: number;
   /** 原始 `detail`（FastAPI 的 detail 可能是字符串 / 数组 / 对象），保留供调试与单测断言。 */
   readonly detail: unknown;
+  /**
+   * 完整响应体（解析后的 JSON，或 null）。预检失败（422）时后端在顶层再给一份
+   * `failed: [{server_id, name, reason}]`（不在 detail 里），诊断页要逐条渲染「服务器名 —
+   * 原因」，得从这份 body 取。
+   */
+  readonly body: unknown;
 
-  constructor(status: number, message: string, detail: unknown = null) {
+  constructor(status: number, message: string, detail: unknown = null, body: unknown = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.body = body;
   }
 }
 
@@ -163,7 +170,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     if (res.status === 409 && hasSetupRequiredCode(detail)) {
       redirectToSetup();
     }
-    throw new ApiError(res.status, detailToMessage(detail, res.status), detail ?? null);
+    throw new ApiError(res.status, detailToMessage(detail, res.status), detail ?? null, data);
   }
   return data as T;
 }
@@ -420,6 +427,31 @@ export async function renameEnvironment(
  */
 export async function deleteEnvironment(environmentId: number): Promise<void> {
   await apiFetch(`/environments/${environmentId}`, { method: "DELETE" });
+}
+
+// ------------------------------------------------------------------ 智能排查
+//
+// 看板卡 t_efd396e8：诊断页「目标机器」从单选改为多选。提交体只发
+// `{server_ids: number[], description}`，不再发单个 `server_id`（后端 t_7dd725ef
+// 已支持多选：`task_servers` 落清单，引擎在每台上跑同样的检查，时间线按机器分组）。
+// `server_id` 保留作向后兼容字段，前端不再使用。
+
+/**
+ * 发起一次排查：多选服务器 + 一句话描述现象（卡 t_efd396e8）。
+ *
+ * 预检失败（422 + `failed[]`）由调用方 catch 后消费 `ApiError.body.failed`，
+ * 逐条在表单区渲染「服务器名 — 原因」，不建任务、不跳转。
+ *
+ * 返回体的 ``task`` 形状由调用方指定（页面要整份任务快照，传 ``Task``）。
+ */
+export async function createTask<T = { id: number; status: string; status_label: string; title: string }>(
+  serverIds: number[],
+  description: string,
+): Promise<{ task: T }> {
+  return apiFetch<{ task: T }>("/tasks", {
+    method: "POST",
+    body: JSON.stringify({ server_ids: serverIds, description }),
+  });
 }
 
 // ------------------------------------------------------------------ 模型池
