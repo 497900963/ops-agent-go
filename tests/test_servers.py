@@ -21,6 +21,11 @@ PASSWORD = "correct horse battery staple"
 BOB_PASSWORD = "bob-password"
 CAROL_PASSWORD = "carol-password"
 
+# 预置环境（卡 t_188945d0：租户→环境→服务器，机器必须挂在环境上）。
+# 两个租户各建一个环境，fixture 里直接落库；用例里用这两个 id 建服务器。
+ENV_ACME = 11  # 租户 1（acme）「生产」环境
+ENV_GLOBEX = 12  # 租户 2（globex）环境
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -50,6 +55,15 @@ def app_env(tmp_path, monkeypatch):
             "INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)",
             [(1, "acme", _now()), (2, "globex", _now())],
         )
+        # 租户→环境→服务器（卡 t_188945d0）：没环境时 setup 向导全局拦截 409/422，
+        # 且新建服务器必须带 environment_id。每个租户先种一个环境，用例才够「ready」。
+        con.executemany(
+            "INSERT INTO environments (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)",
+            [
+                (ENV_ACME, 1, "production", _now()),
+                (ENV_GLOBEX, 2, "globex-prod", _now()),
+            ],
+        )
         # alice 是 admin：服务器增删改本来就是管理动作（只有 admin 能加服务器），
         # 本文件验的是 CRUD / 租户隔离 / 删除时的凭证与任务拦截，不是角色授权
         con.executemany(
@@ -62,9 +76,9 @@ def app_env(tmp_path, monkeypatch):
         )
         # 租户 2 的机器：租户 1 的账号必须看不见、也改不动
         con.execute(
-            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (100, 2, "globex-db", "10.9.9.9", 22, "dba", _now()),
+            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, environment_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (100, 2, "globex-db", "10.9.9.9", 22, "dba", ENV_GLOBEX, _now()),
         )
         # bob 是 member：卡 t_2dec723c 之后 member 默认看不到任何机器，这里把这台授给他，
         # 保持「租户隔离」这条用例的原有语义（验的是跨租户 404，不是授权缺口）
@@ -101,7 +115,7 @@ def _rows(db_file) -> list[sqlite3.Row]:
     con.row_factory = sqlite3.Row
     try:
         return con.execute(
-            "SELECT id, tenant_id, name, host, port, ssh_user, created_at FROM servers ORDER BY id"
+            "SELECT id, tenant_id, name, host, port, ssh_user, environment_id, created_at FROM servers ORDER BY id"
         ).fetchall()
     finally:
         con.close()
@@ -143,8 +157,14 @@ def _add_task(db_file, *, server_id: int, tenant_id: int, user_id: int) -> int:
         con.close()
 
 
-def _create(client: TestClient, **overrides):
-    payload = {"name": "web-01", "host": "10.0.0.1", "ssh_user": "root", **overrides}
+def _create(client: TestClient, *, environment_id: int = ENV_ACME, **overrides):
+    payload = {
+        "name": "web-01",
+        "host": "10.0.0.1",
+        "ssh_user": "root",
+        "environment_id": environment_id,  # 机器必须挂环境（卡 t_188945d0）
+        **overrides,
+    }
     return client.post("/opsapi/servers", json=payload)
 
 
@@ -215,7 +235,7 @@ def test_create_rejects_tenant_id_in_body(client, app_env):
     _login(client)
     resp = client.post(
         "/opsapi/servers",
-        json={"name": "x", "host": "10.0.0.2", "ssh_user": "root", "tenant_id": 2},
+        json={"name": "x", "host": "10.0.0.2", "ssh_user": "root", "tenant_id": 2, "environment_id": ENV_ACME},
     )
     assert resp.status_code == 422
     assert [row["id"] for row in _rows(app_env["db"])] == [100]
@@ -224,16 +244,16 @@ def test_create_rejects_tenant_id_in_body(client, app_env):
 @pytest.mark.parametrize(
     "payload",
     [
-        {"host": "10.0.0.1", "ssh_user": "root"},  # 缺 name
-        {"name": "x", "ssh_user": "root"},  # 缺 host
-        {"name": "x", "host": "10.0.0.1"},  # 缺 ssh_user
-        {"name": "", "host": "10.0.0.1", "ssh_user": "root"},
-        {"name": "   ", "host": "10.0.0.1", "ssh_user": "root"},
-        {"name": "x", "host": "  ", "ssh_user": "root"},
-        {"name": "x", "host": "10.0.0.1", "ssh_user": "ro ot"},
-        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": 0},
-        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": 65536},
-        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": "not-a-port"},
+        {"host": "10.0.0.1", "ssh_user": "root", "environment_id": ENV_ACME},  # 缺 name
+        {"name": "x", "ssh_user": "root", "environment_id": ENV_ACME},  # 缺 host
+        {"name": "x", "host": "10.0.0.1", "environment_id": ENV_ACME},  # 缺 ssh_user
+        {"name": "", "host": "10.0.0.1", "ssh_user": "root", "environment_id": ENV_ACME},
+        {"name": "   ", "host": "10.0.0.1", "ssh_user": "root", "environment_id": ENV_ACME},
+        {"name": "x", "host": "  ", "ssh_user": "root", "environment_id": ENV_ACME},
+        {"name": "x", "host": "10.0.0.1", "ssh_user": "ro ot", "environment_id": ENV_ACME},
+        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": 0, "environment_id": ENV_ACME},
+        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": 65536, "environment_id": ENV_ACME},
+        {"name": "x", "host": "10.0.0.1", "ssh_user": "root", "port": "not-a-port", "environment_id": ENV_ACME},
     ],
 )
 def test_create_rejects_invalid_payload(client, app_env, payload):
@@ -405,14 +425,89 @@ def test_delete_with_tasks_is_409_even_with_cascade(client, app_env):
     assert server_id in {row["id"] for row in _rows(app_env["db"])}
 
 
+# --------------------------------------------- 卡 t_188945d0 环境层（租户→环境→服务器）
+#
+# 这些是新契约：机器必须挂在某个环境上。只改测试夹具、不动实现——环境必填是产品要求。
+
+
+def test_create_without_environment_id_is_422_and_points_at_field(client, app_env):
+    """不带 environment_id 直接 422，且校验错误落在 environment_id 字段上。
+
+    错误文案当前是 pydantic 的「Field required」（字段名 environment_id 本身就说明要选
+    环境）；若将来文案升级为「请先选环境」之类，这里的 loc 断言仍成立，不会误报。
+    """
+    _login(client)
+    resp = client.post("/opsapi/servers", json={"name": "x", "host": "10.0.0.7", "ssh_user": "root"})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert any(
+        isinstance(e, dict) and e.get("loc") and e["loc"][-1] == "environment_id"
+        for e in detail
+    ), f"422 的校验错误要指着 environment_id：{detail}"
+    # 拦截后库里只有预置的租户 2 机器
+    assert [row["id"] for row in _rows(app_env["db"])] == [100]
+
+
+def test_create_with_environment_of_other_tenant_is_404(client, app_env):
+    """environment_id 属于别的租户 → 404（同「环境不存在」，不泄露「环境存在但不属于你」）。"""
+    _login(client)
+    resp = _create(client, environment_id=ENV_GLOBEX, name="x", host="10.0.0.7")
+    assert resp.status_code == 404, resp.text
+    assert "环境不存在" in resp.json()["detail"]
+    assert [row["id"] for row in _rows(app_env["db"])] == [100]
+
+
+def test_create_with_nonexistent_environment_is_404(client, app_env):
+    """environment_id 不存在 → 404（与跨租户同一口径）。"""
+    _login(client)
+    resp = _create(client, environment_id=99999, name="x", host="10.0.0.7")
+    assert resp.status_code == 404, resp.text
+    assert "环境不存在" in resp.json()["detail"]
+    assert [row["id"] for row in _rows(app_env["db"])] == [100]
+
+
+def test_patch_move_server_to_other_tenant_environment_is_404(client, app_env):
+    """PATCH 把机器移到别家环境 → 404 且机器原地不动（环境归属校验编辑口也不放过）。"""
+    _login(client)
+    server_id = _create(client, name="x", host="10.0.0.7").json()["server"]["id"]
+    resp = client.patch(f"/opsapi/servers/{server_id}", json={"environment_id": ENV_GLOBEX})
+    assert resp.status_code == 404, resp.text
+    stored = [row for row in _rows(app_env["db"]) if row["id"] == server_id][0]
+    assert stored["environment_id"] == ENV_ACME  # 没被挪走
+
+
+def test_delete_environment_with_servers_is_409(client, app_env):
+    """删环境时下面还有服务器 → 409「先移走服务器」，机器不级联删。"""
+    _login(client)
+    env = client.post("/opsapi/environments", json={"name": "staging"}).json()["environment"]
+    server_id = _create(client, environment_id=env["id"], name="srv-1", host="10.0.0.8").json()["server"]["id"]
+
+    resp = client.delete(f"/opsapi/environments/{env['id']}")
+    assert resp.status_code == 409, resp.text
+    detail = resp.json()["detail"]
+    assert detail["servers"] == 1
+    assert "不能删除" in detail["message"]
+    # 服务器与环境都还在（不级联删机器）
+    assert server_id in {row["id"] for row in _rows(app_env["db"])}
+
+
 # ---------------------------------------------------------------- 租户 / 登录边界
 
 
-def test_account_without_tenant_is_403(client):
+def test_account_without_tenant_hits_setup_gate(client):
+    """没绑租户的账号：走首次配置向导全局拦截（409 setup_required），不做任何业务操作。
+
+    卡 t_e92d4fb5 的向导把「账号未绑租户」定为 ``needs_tenant`` 状态，非向导 /opsapi
+    一律 409；旧口径的 403 已让位给向导重定向（前端按 ``code=setup_required`` 跳 /setup）。
+    """
     _login(client, "carol", CAROL_PASSWORD)
-    assert client.get("/opsapi/servers").status_code == 403
-    assert _create(client).status_code == 403
-    assert client.get("/opsapi/servers/100").status_code == 403
+    for resp in (
+        client.get("/opsapi/servers"),
+        _create(client),
+        client.get("/opsapi/servers/100"),
+    ):
+        assert resp.status_code == 409, resp.text
+        assert resp.json().get("code") == "setup_required"
 
 
 @pytest.mark.parametrize(
@@ -494,7 +589,7 @@ def test_create_single_mode_uses_body_tenant_id_for_existing_customer(single_cli
     _login(single_client)  # alice，会话租户 = 1
     resp = single_client.post(
         "/opsapi/servers",
-        json={"name": "globex-web", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 2},
+        json={"name": "globex-web", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 2, "environment_id": ENV_GLOBEX},
     )
     assert resp.status_code == 201, resp.text
     server = resp.json()["server"]
@@ -510,7 +605,7 @@ def test_create_single_mode_rejects_nonexistent_tenant(single_client, app_env):
     _login(single_client)
     resp = single_client.post(
         "/opsapi/servers",
-        json={"name": "x", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 999},
+        json={"name": "x", "host": "10.0.0.9", "ssh_user": "root", "tenant_id": 999, "environment_id": ENV_ACME},
     )
     assert 400 <= resp.status_code < 500, resp.text
     assert resp.status_code != 500
@@ -534,7 +629,7 @@ def test_create_server_mode_still_rejects_tenant_id_in_body(client, app_env):
     _login(client)
     resp = client.post(
         "/opsapi/servers",
-        json={"name": "x", "host": "10.0.0.2", "ssh_user": "root", "tenant_id": 2},
+        json={"name": "x", "host": "10.0.0.2", "ssh_user": "root", "tenant_id": 2, "environment_id": ENV_ACME},
     )
     assert resp.status_code == 422, resp.text
     assert [row["id"] for row in _rows(app_env["db"])] == [100]

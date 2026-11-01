@@ -29,6 +29,13 @@ PASSWORD_ALICE = "alice-password"
 PASSWORD_BOB = "bob-password"
 PASSWORD_CAROL = "carol-password"
 
+# 预置环境（卡 t_188945d0：租户→环境→服务器）。每个租户至少一个环境，否则 setup 向导
+# 全局拦截 409/422；服务器 1/2 故意分在两个环境，供「跨环境建任务 400」用例用。
+ENV_ACME_PROD = 11  # 租户 1（acme）生产
+ENV_ACME_STAGING = 12  # 租户 1（acme）预发
+ENV_GLOBEX_PROD = 13  # 租户 2（globex）
+ENV_QUIETCO_PROD = 18  # 租户 8（quietco，空租户）——切过去看总览也要够 ready
+
 
 def _iso(day: str = "2026-10-23", clock: str = "09:00:00") -> str:
     """库里的 created_at 口径：UTC ISO8601（含 +00:00，微秒精度，字典序即时间序）。"""
@@ -62,6 +69,17 @@ def app_env(tmp_path, monkeypatch):
                 (8, "quietco", _iso("2026-10-01")),  # 一个完全空的租户：没有任何业务数据
             ],
         )
+        # 租户→环境→服务器（卡 t_188945d0）：每租户至少一个环境，setup 向导才放行业务接口。
+        # 租户 1 的两个环境把服务器 1 / 2 分开，专供「跨环境建任务 → 400」用例。
+        con.executemany(
+            "INSERT INTO environments (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)",
+            [
+                (ENV_ACME_PROD, 1, "production", _iso("2026-10-01")),
+                (ENV_ACME_STAGING, 1, "staging", _iso("2026-10-01")),
+                (ENV_GLOBEX_PROD, 2, "globex-prod", _iso("2026-10-01")),
+                (ENV_QUIETCO_PROD, 8, "quietco-prod", _iso("2026-10-01")),
+            ],
+        )
         con.executemany(
             "INSERT INTO users (id, username, password_hash, tenant_id, created_at) VALUES (?, ?, ?, ?, ?)",
             [
@@ -72,12 +90,12 @@ def app_env(tmp_path, monkeypatch):
             ],
         )
         con.executemany(
-            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO servers (id, tenant_id, name, host, port, ssh_user, environment_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                (1, 1, "prod-web-01", "10.0.1.11", 22, "ops", _iso("2026-10-02")),
-                (2, 1, "prod-db-01", "10.0.2.21", 2222, "ops", _iso("2026-10-02")),
-                (3, 2, "globex-db", "10.9.9.9", 22, "dba", _iso("2026-10-02")),
+                (1, 1, "prod-web-01", "10.0.1.11", 22, "ops", ENV_ACME_PROD, _iso("2026-10-02")),
+                (2, 1, "prod-db-01", "10.0.2.21", 2222, "ops", ENV_ACME_STAGING, _iso("2026-10-02")),
+                (3, 2, "globex-db", "10.9.9.9", 22, "dba", ENV_GLOBEX_PROD, _iso("2026-10-02")),
             ],
         )
         # 角色→服务器授权（卡 t_2dec723c）：member 默认看不到任何机器。本文件验的是
@@ -221,7 +239,8 @@ def test_cascade_delete_only_touches_own_tenants_credentials(client, app_env):
     """级联删凭证也只删本租户的：租户 2 挂在 server 3 上的凭证必须原地不动。"""
     _login(client)
     created = client.post(
-        "/opsapi/servers", json={"name": "cache-01", "host": "10.0.1.31", "ssh_user": "ops"}
+        "/opsapi/servers",
+        json={"name": "cache-01", "host": "10.0.1.31", "ssh_user": "ops", "environment_id": ENV_ACME_PROD},
     )
     assert created.status_code == 201, created.text
     server_id = created.json()["server"]["id"]
@@ -383,7 +402,10 @@ def test_build_overview_refuses_to_run_without_a_tenant(app_env):
 def test_tenant_id_in_request_body_is_422(client):
     """租户只从会话取：请求体里带 tenant_id 直接 422（extra="forbid"）。"""
     _login(client)
-    assert client.post("/opsapi/servers", json={"name": "x", "host": "1.2.3.4", "ssh_user": "root", "tenant_id": 2}).status_code == 422
+    assert client.post(
+        "/opsapi/servers",
+        json={"name": "x", "host": "1.2.3.4", "ssh_user": "root", "tenant_id": 2, "environment_id": ENV_ACME_PROD},
+    ).status_code == 422
     assert client.patch("/opsapi/servers/1", json={"tenant_id": 2}).status_code == 422
     assert client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满", "tenant_id": 2}).status_code == 422
     assert client.post("/opsapi/tasks/3/approval", json={"decision": "approve", "tenant_id": 2}).status_code == 422
@@ -423,16 +445,22 @@ def test_session_tenant_is_the_authority(client, app_env):
 
 
 def test_tenantless_account_is_rejected_everywhere(client):
-    """没绑租户的账号：多租户数据对它没有隔离边界，一律拒绝，不做全量兜底。"""
+    """没绑租户的账号：走首次配置向导全局拦截（409 setup_required），绝不做全量兜底。
+
+    卡 t_e92d4fb5 的向导把「账号未绑租户」定为 ``needs_tenant``：除登录 / setup 向导外
+    所有 /opsapi 一律 409 + ``code=setup_required``（前端据此跳 /setup 引导建租户）。
+    旧口径的 403/400 已让位给向导重定向。
+    """
     _login(client, "carol", PASSWORD_CAROL)
-    assert client.get("/opsapi/servers").status_code == 403
-    assert client.post("/opsapi/servers", json={"name": "x", "host": "1.2.3.4", "ssh_user": "root"}).status_code == 403
-    assert client.get("/opsapi/overview").status_code == 403
-    assert client.get("/opsapi/audit-logs").status_code == 400
-    assert client.get("/opsapi/tasks").status_code == 400
-    assert client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满"}).status_code == 400
     for endpoint in ("/opsapi/servers", "/opsapi/overview", "/opsapi/audit-logs", "/opsapi/tasks"):
-        assert "租户" in client.get(endpoint).json()["detail"], f"{endpoint} 的报错得说清是租户问题"
+        resp = client.get(endpoint)
+        assert resp.status_code == 409, f"{endpoint} 应 409，实际 {resp.status_code}: {resp.text}"
+        assert resp.json()["code"] == "setup_required"
+    assert client.post(
+        "/opsapi/servers",
+        json={"name": "x", "host": "1.2.3.4", "ssh_user": "root", "environment_id": ENV_ACME_PROD},
+    ).status_code == 409
+    assert client.post("/opsapi/tasks", json={"server_id": 1, "description": "磁盘满"}).status_code == 409
 
 
 @pytest.mark.parametrize(
