@@ -6,12 +6,13 @@ import { useRouter } from "next/navigation";
 import { Logo } from "@/components/Logo";
 import { Icon } from "@/components/Icon";
 import { useToast } from "@/components/Toast";
-import { apiFetch, ApiError, type SessionUser } from "@/lib/api";
+import { apiFetch, ApiError, getSetupStatus, type SessionUser } from "@/lib/api";
 
 /**
  * 登录页：账号由管理员建（ops-agent create-user），没有注册 / OAuth。
  * 依据 docs/垂直Agent数据库-SQLite模式.md §表结构 users 注释。
- * 登录成功由后端下发 HttpOnly session cookie，前端只负责跳回总览。
+ * 登录成功由后端下发 HttpOnly session cookie，前端随后请求 `GET /opsapi/setup/status`
+ * 分流（卡 t_32b83a4d）：`needs_setup=true` 进 `/setup` 向导，否则回总览 `/`。
  *
  * 视觉沿用上游 7442c5a 控制台：左侧品牌叙事（网格底 + 光晕 + 三条卖点），
  * 右侧登录表单（输入槽 + 渐变主按钮）。品牌只有一处画法：LogoMark。
@@ -59,7 +60,10 @@ export default function LoginPage() {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
-      router.replace("/");
+      // 卡 t_32b83a4d：登录成功后先问后端要不要初始化——needs_setup=true 直接进向导，
+      // 否则才进总览。避免先跳 / 再被 (app)/layout 的守卫弹回（少一次闪屏）。
+      const setup = await getSetupStatus();
+      router.replace(setup.needs_setup ? "/setup/" : "/");
     } catch (err) {
       // 错误文案统一走右上角 toast（卡 t_0b1d548f），不再用弹窗内嵌错误条。
       toast.error(err instanceof ApiError ? err.message : "登录失败，请稍后再试");

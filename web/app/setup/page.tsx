@@ -3,15 +3,17 @@
 /**
  * 首次配置向导（看板卡 t_32b83a4d）：登录后若需要初始化，整站进入向导模式。
  *
- * 只有两种状态（后端 `GET /opsapi/setup/status` 是唯一数据源，前端不做业务判断）：
+ * 三种状态（后端 `GET /opsapi/setup/status` 是唯一数据源，前端不做业务判断）：
  * - `reason="no_tenant"`：还没有任何租户 → 表单只有「租户名称」一个字段（默认「默认租户」）；
- * - `reason="unbound_user"`：已有租户、当前账号未绑定 → 列出已有租户供选择。
+ * - `reason="unbound_user"`：已有租户、当前账号未绑定 → 列出已有租户供选择；
+ * - `reason="no_environment"`：已绑租户但租户下还没有环境 → 表单只有「环境名称」一个字段
+ *   （系统不代建默认环境，名称必须用户提供，默认「默认环境」）。
  *
- * 提交成功 → toast「已创建租户 X」→ 跳 `/`（后端会话已带 tenant_id，不用重新登录）。
+ * 提交成功 → toast「已创建租户/环境 X」→ 跳 `/`（后端会话已带 tenant_id，不用重新登录）。
  * 视觉沿用登录页那套 `.login-page` / `.login-panel` 卡片风格，不新造组件。
  *
  * 向导模式由路由守卫（(app)/layout.tsx）与 409 全局拦截（lib/api.ts）兜着，
- * 本页只需要渲染两种表单：正常访问业务页会被弹回这里。
+ * 本页只需要渲染三种表单：正常访问业务页会被弹回这里。
  */
 
 import { useEffect, useState, type FormEvent } from "react";
@@ -23,6 +25,7 @@ import { useToast } from "@/components/Toast";
 import {
   ApiError,
   bindSetupTenant,
+  createSetupEnvironment,
   createSetupTenant,
   getSetupStatus,
   type SetupStatus,
@@ -31,6 +34,7 @@ import {
 type LoadState = "loading" | "ready" | "error";
 
 const DEFAULT_TENANT_NAME = "默认租户";
+const DEFAULT_ENV_NAME = "默认环境";
 
 export default function SetupPage() {
   const router = useRouter();
@@ -40,6 +44,7 @@ export default function SetupPage() {
   const [loadError, setLoadError] = useState("");
   const [status, setStatus] = useState<SetupStatus | null>(null);
   const [name, setName] = useState(DEFAULT_TENANT_NAME);
+  const [envName, setEnvName] = useState(DEFAULT_ENV_NAME);
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
@@ -79,6 +84,20 @@ export default function SetupPage() {
     }
   }
 
+  async function onCreateEnvironment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    try {
+      const env = await createSetupEnvironment(envName);
+      toast.success(`已创建环境 ${env.name}`);
+      router.replace("/");
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : "创建环境失败，请稍后再试");
+      setPending(false);
+    }
+  }
+
   async function onSelect(tenantId: number) {
     if (pending) return;
     setPending(true);
@@ -106,12 +125,12 @@ export default function SetupPage() {
         <div className="login-copy">
           <span className="eyebrow">ONE-TIME SETUP</span>
           <h1>
-            先建租户，
+            先建空间，
             <br />
             <span>再开始工作。</span>
           </h1>
           <p>
-            还没有绑定空间。创建你的第一个租户（或选择一个已有租户），
+            还没有就绪。创建第一个租户（或选择一个已有租户），再补一个环境，
             完成之后才能进入总览使用其他功能——这一步只需要做一次。
           </p>
         </div>
@@ -190,6 +209,39 @@ export default function SetupPage() {
                       type="text"
                       value={name}
                       onChange={(event) => setName(event.target.value)}
+                    />
+                  </div>
+                </label>
+
+                <button className="primary-button" disabled={pending} type="submit">
+                  {pending ? <span className="spinner" aria-hidden="true" /> : null}
+                  <span>{pending ? "正在创建…" : "创建并进入"}</span>
+                  {!pending ? <Icon name="arrow" size={17} /> : null}
+                </button>
+              </form>
+            </>
+          ) : reason === "no_environment" ? (
+            <>
+              <div className="login-heading">
+                <span className="eyebrow">CREATE ENVIRONMENT</span>
+                <h2>创建你的环境</h2>
+                <p>租户已就绪，先建第一个环境作为开始空间。</p>
+              </div>
+
+              <form className="login-form" onSubmit={onCreateEnvironment}>
+                <label className="field">
+                  <span>环境名称</span>
+                  <div className="input-shell">
+                    <Icon name="server" size={17} />
+                    <input
+                      autoFocus
+                      name="envName"
+                      placeholder={DEFAULT_ENV_NAME}
+                      required
+                      spellCheck={false}
+                      type="text"
+                      value={envName}
+                      onChange={(event) => setEnvName(event.target.value)}
                     />
                   </div>
                 </label>

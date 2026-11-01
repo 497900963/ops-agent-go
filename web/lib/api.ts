@@ -862,10 +862,14 @@ export async function importKnowledgeFromChecks(): Promise<{ imported: number }>
 export type SetupStatus = {
   /** true = 需要初始化，整站进向导模式。 */
   needs_setup: boolean;
+  /** 三态状态机（后端 t_e92d4fb5 下发）：needs_tenant / needs_environment / ready。 */
+  status?: "needs_tenant" | "needs_environment" | "ready";
   /** needs_setup=true 时的原因分支。 */
-  reason?: "no_tenant" | "unbound_user";
+  reason?: "no_tenant" | "unbound_user" | "no_environment";
   /** reason="unbound_user" 时后端下发的可选租户列表（选一个绑定）。 */
   tenants?: Customer[];
+  /** 当前会话租户下的环境列表（needs_environment 分支为空，未绑租户时为空）。 */
+  environments?: Environment[];
 };
 
 /** 查询是否处于首次配置向导状态。 */
@@ -882,6 +886,20 @@ export async function createSetupTenant(name: string): Promise<Customer> {
   return body && typeof body === "object" && "tenant" in body && body.tenant
     ? (body as { tenant: Customer }).tenant
     : (body as Customer);
+}
+
+/**
+ * 创建第一个环境（needs_environment 分支）：已绑租户但还没有环境，先建一个。
+ * 系统**不代建默认环境**（环境名必须用户提供），所以这里只收 name，不做默认值兜底。
+ */
+export async function createSetupEnvironment(name: string): Promise<Environment> {
+  const body = await apiFetch<{ environment: Environment } | Environment>("/setup/environment", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+  return body && typeof body === "object" && "environment" in body && body.environment
+    ? (body as { environment: Environment }).environment
+    : (body as Environment);
 }
 
 /** 绑定当前账号到已有租户（unbound_user 分支）。 */

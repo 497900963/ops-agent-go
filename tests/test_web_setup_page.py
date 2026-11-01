@@ -32,6 +32,7 @@ WEB = ROOT / "web"
 STATIC = config.static_dir()
 
 SETUP_PAGE = WEB / "app" / "setup" / "page.tsx"
+LOGIN_PAGE = WEB / "app" / "login" / "page.tsx"
 API_TS = WEB / "lib" / "api.ts"
 LAYOUT = WEB / "app" / "(app)" / "layout.tsx"
 
@@ -53,21 +54,53 @@ def _bundled_js() -> str:
 
 
 def _extract_function_body(src: str, name: str) -> str:
-    """按大括号配对抠出 `function name(...)` 的完整函数体（含嵌套块）。"""
-    start = src.find(f"function {name}")
+    """按大括号配对抠出 `function name(...)` 的完整函数体（含嵌套块）。
+
+    注意：函数体开头是**参数表之后**的第一个 `{`——默认参数（如 `init: RequestInit = {}`）
+    里的花括号不属于函数体，必须先跳过参数表（按括号深度找体括号），否则会被默认值的 `{}`
+    提前截断（apiFetch 就带 `init = {}` 默认参）。
+    """
+    needle = f"function {name}"
+    start = src.find(needle)
     assert start >= 0, f"找不到 {name} 定义"
-    brace_start = src.find("{", start)
-    assert brace_start >= 0
-    depth = 0
-    for i in range(brace_start, len(src)):
+    # 跳到参数表后：跟踪圆括号深度，深度 0 时的第一个 `{` 才是函数体开头。
+    i = start + len(needle)
+    paren = 0
+    while i < len(src):
         ch = src[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren -= 1
+        elif ch == "{" and paren == 0:
+            break
+        i += 1
+    brace_start = i
+    assert brace_start < len(src), f"{name} 找不到函数体左括号"
+    depth = 0
+    for j in range(brace_start, len(src)):
+        ch = src[j]
         if ch == "{":
             depth += 1
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return src[start : i + 1]
+                return src[start : j + 1]
     raise AssertionError(f"{name} 的大括号没有配对")
+
+
+def test_login_branches_to_setup_after_login():
+    """验收 1：登录成功后先请求 GET /setup/status，按 needs_setup 分流到 /setup 或总览。
+
+    空库 → 登录 → 落在 /setup：登录成功（/auth/login 后）必须调 getSetupStatus，
+    needs_setup=true 跳 /setup/，false 才回 /。跳转走 router.replace（客户端导航）。
+    """
+    src = _read(LOGIN_PAGE)
+    assert "getSetupStatus" in src, "登录成功后必须请求 /setup/status"
+    assert '"/auth/login"' in src and 'method: "POST"' in src
+    # 分流：needs_setup=true → /setup/，否则 → /
+    assert 'setup.needs_setup ? "/setup/" : "/"' in src, "登录后必须按 needs_setup 分流"
+    assert 'router.replace(setup.needs_setup ? "/setup/" : "/")' in src
 
 
 def test_setup_route_is_exported_and_served():
@@ -120,7 +153,6 @@ def test_setup_submit_actions_contract():
     assert "JSON.stringify({ name })" in create, "创建租户请求体必须只有 name"
 
 
-@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_setup_page_has_two_modes_and_default_name():
     """验收 1：no_tenant → 只有「租户名称」一个字段（默认「默认租户」）；
     unbound_user → 列出已有租户供选择。"""
@@ -129,9 +161,10 @@ def test_setup_page_has_two_modes_and_default_name():
     assert '"默认租户"' in src, "缺省租户名称必须是「默认租户」"
     assert 'placeholder={DEFAULT_TENANT_NAME}' in src or 'placeholder="默认租户"' in src
     assert 'name="name"' in src and "租户名称" in src
-    # unbound_user 分支：列出已有租户供选择
+    # unbound_user 分支：列出已有租户供选择（行内点击调 onSelect，内部走 bindSetupTenant）
     assert 'tenants.map((tenant) =>' in src and "选择你的租户" in src
-    assert "tenant.name" in src and "bindSetupTenant(tenant.id)" in src
+    assert "tenant.name" in src and "onSelect(tenant.id)" in src
+    assert "bindSetupTenant" in src, "选择租户要走绑定接口"
     # 完成后跳 /（后端会话已带 tenant_id，不需要重新登录）
     assert 'router.replace("/")' in src, "提交成功要跳回总览"
 
@@ -153,16 +186,15 @@ def test_route_guard_in_layout_redirects_to_setup():
     assert "正在进入控制台" in layout
 
 
-@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_nav_hidden_in_wizard_mode():
     """验收 6：导航在向导模式下隐藏，避免点进去又被弹回。"""
     layout = _read(LAYOUT)
     assert "setupRequired" in layout
-    # 向导模式下 visibleItems 置空（不渲染任何业务入口）
-    assert re.search(r"setupRequired\s*\?\s*\[\s*\]:", layout), "向导模式下导航项应为空"
+    # 向导模式下 visibleItems 置空（不渲染任何业务入口）；`:` 可能在 `[]` 换行后，
+    # 所以 `\s*` 也要放在 `:` 前。
+    assert re.search(r"setupRequired\s*\?\s*\[\s*\]\s*:", layout), "向导模式下导航项应为空"
 
 
-@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_409_global_intercept():
     """验收 5：任何接口返回 409 + code=setup_required → 全局拦截跳 /setup。"""
     api = _read(API_TS)
