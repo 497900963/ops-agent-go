@@ -10,7 +10,7 @@ if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
 
 $Version = $env:OPS_AGENT_VERSION
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    $Version = "0.1.1"
+    $Version = "0.1.2"
 }
 
 $env:OPS_AGENT_BASE_URL = $BaseUrl

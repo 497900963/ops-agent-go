@@ -9,7 +9,7 @@
 set -euo pipefail
 
 BASE_URL="${OPS_AGENT_BASE_URL:-https://wworacle.haren.app:8443/ops-agent/download}"
-VERSION="${OPS_AGENT_VERSION:-0.1.1}"
+VERSION="${OPS_AGENT_VERSION:-0.1.2}"
 
 export OPS_AGENT_BASE_URL="$BASE_URL"
 export OPS_AGENT_VERSION="$VERSION"
