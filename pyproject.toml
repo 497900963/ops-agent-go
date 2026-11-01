@@ -25,7 +25,10 @@ dependencies = [
     # SSH 执行后端（卡 t_8f1920a3）：纯 Python 的 asyncssh 取代系统 ssh + sshpass，
     # 密码型凭证与「私钥+口令」开箱可用，不再依赖宿主机预装 sshpass（约 2 MB 依赖，
     # 换来统一超时与错误映射、不写 argv / 不落盘私钥）。
-    "asyncssh>=2.18",
+    # [bcrypt] extra 必需：没有 bcrypt，asyncssh 读不了/写不了「带口令的 OpenSSH 私钥」
+    # （报 KeyExportError: OpenSSH private key encryption requires bcrypt with KDF support），
+    # 等于「带口令私钥」这条能力直接废掉——2026-11-01 全量测试 test_ssh_auth.py 撞到。
+    "asyncssh[bcrypt]>=2.18",
     # 排查引擎编排（看板卡 t_d1a8bbce，docs/垂直Agent开发方案.md §排查引擎）：
     # StateGraph + interrupt() 审批卡；检查点自己实现（ops_agent/engine/checkpoint.py），
     # 落成业务库里的一张 engine_checkpoints 表——不加缓存中间件、不引第二个数据库。

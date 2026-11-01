@@ -74,6 +74,12 @@ class _FakeSshServer(asyncssh.SSHServer):
     def password_auth_supported(self) -> bool:
         return self._password is not None
 
+    def public_key_auth_supported(self) -> bool:
+        # 基类默认返回 False —— 不显式打开的话客户端根本不会提交公钥，
+        # 带口令私钥那条用例会以 "Permission denied (publickey,password)" 失败，
+        # 看起来像实现坏了，其实是假服务器没开公钥认证（2026-11-01 撞到）。
+        return self._public_key is not None
+
     def validate_password(self, username: str, password: str) -> bool:
         return password == self._password
 
@@ -154,7 +160,7 @@ def test_passphrase_protected_key_real_ssh_success():
     pem = key.export_private_key(passphrase=FAKE_PASSPHRASE).decode()
     result = _run_scenario(
         credential=ssh.Credential(kind="key", secret=pem, passphrase=FAKE_PASSPHRASE),
-        server_public_key=key.get_public_key(),
+        server_public_key=asyncssh.import_public_key(key.export_public_key()),
     )
     assert result.exit_code == 0
     assert result.stdout == "echo ok\n"
@@ -168,7 +174,7 @@ def test_passphrase_key_rejected_without_passphrase():
     pem = key.export_private_key(passphrase=FAKE_PASSPHRASE).decode()
     result = _run_scenario(
         credential=ssh.Credential(kind="key", secret=pem),
-        server_public_key=key.get_public_key(),
+        server_public_key=asyncssh.import_public_key(key.export_public_key()),
     )
     assert result.exit_code is None or result.exit_code == ssh.SSH_FAILURE_EXIT
     assert result.note is not None
