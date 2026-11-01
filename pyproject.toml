@@ -14,10 +14,10 @@ dependencies = [
     "uvicorn>=0.27",
     # 凭证加密（age：X25519 + ChaCha20-Poly1305）——凭证明文只以密文形式进库
     "pyrage>=1.0",
-    # 知识库（RAG）：向量扩展 + 多语言 embedding（docs/垂直Agent开发方案.md §知识库）
+    # 知识库（RAG）：向量扩展（docs/垂直Agent开发方案.md §知识库）。向量库的地基 sqlite-vec
+    # 很轻（纯扩展、无 torch），留在核心；真正重的 embedding 栈（torch/sentence-transformers）
+    # 挪进 [kb] extra——默认安装不再拉几百 MB，Intel Mac 无 torch 新轮子也能一次装成功。
     "sqlite-vec>=0.1.6",
-    "sentence-transformers>=3.0",
-    "numpy>=1.26",
     # 模型客户端（模型配置卡 t_65f20486）：httpx + 自写 SSE 解析，两套协议共用同一个流解析器。
     # 刻意不引 anthropic / openai 官方 SDK——响应已归一化成内部事件，SDK 的抽象用不上；
     # 单文件部署要控体积；两个 SDK 还会各自锁 httpx/pydantic 版本，升级互相牵扯。
@@ -34,6 +34,16 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# 知识库重依赖（看板卡 t_321f4af1）：torch + sentence-transformers + numpy 都是 embedding 栈，
+# 核心安装不拉它们（默认几十 MB、秒级装完）；按需装：
+#   uv pip install 'ops-agent[kb]'   （或 pip install 'ops-agent[kb]'）
+# 缺依赖时 ops_agent/kb.py 抛 KnowledgeBaseUnavailable，接口 503、CLI 给可读提示，不白屏。
+# torch 显式声明（不靠 sentence-transformers 传递）——安装器用 --torch-backend / 约束文件选后端。
+kb = [
+    "numpy>=1.26",
+    "sentence-transformers>=3.0",
+    "torch>=1.11",
+]
 # 服务器版（Postgres + pgvector，Docker 交付）专用：连接池驱动只在这条后端用。
 # 刻意不放进 dependencies——单机版（SQLite 单文件，pip install 即跑）不该多装这两个包，
 # tests/test_packaging.py 守着这条交付形态。装法：uv pip install ops-agent[server]

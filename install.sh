@@ -9,8 +9,10 @@
 # - 只装 CLI（uv tool install），不注册 systemd/launchd；Linux 服务器常驻用 deploy/install.sh。
 # - 页面（ops_agent/static）随 wheel 分发，运行期不需要 Node。
 # - 默认装到 uv 的 tool bin（通常是 ~/.local/bin），不 sudo；数据默认在 ~/.ops-agent。
-# - 默认装 CPU 版 torch（uv --torch-backend=cpu，环境约 978M）；纯 GPU 机器设
-#   OPS_AGENT_TORCH=cuda 才回 PyPI 版（带 CUDA 运行时，约 5.5G）。
+# - 默认只装核心（秒级、几十 MB，不拉 torch/sentence-transformers/numpy）；
+#   知识库重依赖按需装：OPS_AGENT_KB=1 或 --with-kb 追加 [kb] extra（CPU 版 torch，
+#   uv --torch-backend=cpu，环境约 978M）；纯 GPU 机器再设 OPS_AGENT_TORCH=cuda
+#   才回 PyPI 版（带 CUDA 运行时，约 5.5G）。Intel Mac 无 torch 2.3+ 轮子，自动跳过知识库。
 set -euo pipefail
 
 REPO="${OPS_AGENT_REPO:-497900963/ops-agent}"
@@ -19,6 +21,7 @@ BASE_URL="${OPS_AGENT_BASE_URL:-}"
 WHEEL_FILE="${OPS_AGENT_WHEEL:-}"
 TORCH="${OPS_AGENT_TORCH:-cpu}"
 MODE="${OPS_AGENT_MODE:-single}"
+WITH_KB="${OPS_AGENT_KB:-0}"
 NO_INIT=0
 NO_ADMIN=0
 RESET_PASSWORD=0
@@ -49,8 +52,10 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   --version VERSION   指定版本（默认取 GitHub 最新 release）
   --base-url URL      wheel/SHA256SUMS 所在目录（自托管时用，需配合 --version）
   --wheel PATH        本地 wheel（离线/开发测试）
-  --torch BACKEND     torch 后端：cpu（默认，约 978M）、cuda（PyPI 版，带 CUDA 运行时，
-                      约 5.5G）、或 uv 后端名（cu126 / rocm6.3 / xpu / auto）
+  --torch BACKEND     torch 后端（装知识库时生效）：cpu（默认，约 978M）、cuda（PyPI 版，
+                      带 CUDA 运行时，约 5.5G）、或 uv 后端名（cu126 / rocm6.3 / xpu / auto）
+  --with-kb           追加知识库重依赖（[kb] extra：torch + sentence-transformers + numpy）。
+                      默认不装：核心安装几十 MB、秒级完成；Intel Mac 无 torch 新轮子会自动跳过。
   --mode MODE         产品线：single（默认，单机版）/ server（内网部署版）
   --no-init           不执行 ops-agent init-db（也不会创建 admin）
   --admin-user NAME   管理员登录名，默认 admin
@@ -67,6 +72,7 @@ ops-agent 用户级安装器（macOS / Linux / WSL）
   OPS_AGENT_WHEEL      同 --wheel
   OPS_AGENT_CACHE      wheel 缓存目录，默认 ~/.cache/ops-agent
   OPS_AGENT_TORCH      同 --torch，默认 cpu
+  OPS_AGENT_KB=1       同 --with-kb（追加知识库 [kb] extra；默认 0，只装核心）
   OPS_AGENT_MODE       同 --mode，默认 single（单机版：装完就能用，无需再跑初始化命令）
   OPS_AGENT_ADMIN_USER 管理员登录名，默认 admin
   OPS_AGENT_ADMIN_PASSWORD 管理员密码（不设则终端交互输入）
@@ -374,6 +380,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --torch=*)
       TORCH="${1#*=}"
+      shift
+      ;;
+    --with-kb)
+      WITH_KB=1
       shift
       ;;
     --no-init)

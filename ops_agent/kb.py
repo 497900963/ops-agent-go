@@ -35,8 +35,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-import numpy as np
-
 from . import vector
 
 __all__ = [
@@ -46,6 +44,7 @@ __all__ = [
     "CHUNK_MAX_CHARS",
     "CHUNK_OVERLAP_CHARS",
     "KB_SCHEMA_SQL",
+    "KB_INSTALL_HINT",
     "Chunk",
     "IngestReport",
     "KnowledgeBaseUnavailable",
@@ -84,15 +83,44 @@ KB_SCHEMA_SQL = (
     f"content TEXT, embedding FLOAT[{EMBEDDING_DIM}], tenant_id INTEGER, source TEXT)"
 )
 
+#: 缺知识库依赖时的统一提示（卡 t_321f4af1：torch/sentence-transformers/numpy 挪进 [kb] extra，
+#: 核心安装默认不拉它们）。CLI 与 /opsapi/knowledge* 都拿这一句回给用户。
+KB_INSTALL_HINT = "知识库未安装：pip install 'ops-agent[kb]'"
+
 Embedder = Callable[[Sequence[str]], "np.ndarray"]
 
 
 class KnowledgeBaseUnavailable(RuntimeError):
-    """kb_chunks 还没建（没跑 ``ops-agent init-db``）。"""
+    """知识库当前不可用。
+
+    两类触发：
+    - ``kb_chunks`` 还没建（没跑 ``ops-agent init-db``）；
+    - 知识库重依赖没装（torch / sentence-transformers / numpy，卡 t_321f4af1 起挪进
+      ``[kb]`` extra）——缺依赖时 :func:`_np` / :func:`embed_texts` 抛这个并带上
+      :data:`KB_INSTALL_HINT`，让用户一条命令补上。
+    """
 
 
 class EmbeddingUnavailable(RuntimeError):
-    """embedding 模型不可用（没装 sentence-transformers / 模型没下载下来）。"""
+    """embedding 模型不可用（模型名写错 / 没下载下来 / 维度不匹配）。"""
+
+
+def _kb_dependency_error() -> KnowledgeBaseUnavailable:
+    """缺知识库重依赖的异常：带可读的安装提示，接口层转 503、CLI 转退出码 2。"""
+    return KnowledgeBaseUnavailable(KB_INSTALL_HINT)
+
+
+def _np():
+    """延迟导入 numpy：核心安装不含 ``[kb]`` extra 时也能 ``import ops_agent``。
+
+    只在本模块真正要做向量运算（入库 / 检索 / 编码）时才 import；缺了就抛
+    :class:`KnowledgeBaseUnavailable`（带 :data:`KB_INSTALL_HINT`），不在 import 期炸掉整个包。
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - 依赖缺失时的兜底
+        raise _kb_dependency_error() from exc
+    return np
 
 
 # --------------------------------------------------------------------- 表 / 连接
@@ -170,9 +198,8 @@ def _get_model():
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:  # pragma: no cover - 依赖缺失时的兜底
-            raise EmbeddingUnavailable(
-                "缺少 sentence-transformers：pip install sentence-transformers"
-            ) from exc
+            # 卡 t_321f4af1：重依赖挪进 [kb] extra，缺了统一给可读安装提示（不是裸 ImportError）。
+            raise _kb_dependency_error() from exc
         name = model_name()
         try:
             loaded = SentenceTransformer(name)
@@ -197,7 +224,12 @@ def reset_embedder() -> None:
 
 
 def embed_texts(texts: Sequence[str]) -> np.ndarray:
-    """把文本编码成 ``(n, 768)`` 的 float32 矩阵，L2 归一化（点积即余弦相似度）。"""
+    """把文本编码成 ``(n, 768)`` 的 float32 矩阵，L2 归一化（点积即余弦相似度）。
+
+    缺 ``[kb]`` extra 时 :func:`_np` / :func:`_get_model` 抛 :class:`KnowledgeBaseUnavailable`
+    （带 :data:`KB_INSTALL_HINT`）——核心安装不拉 torch/sentence-transformers，也能 ``import ops_agent``。
+    """
+    np = _np()
     items = list(texts)
     if not items:
         return np.zeros((0, EMBEDDING_DIM), dtype=np.float32)
@@ -216,6 +248,7 @@ def embed_texts(texts: Sequence[str]) -> np.ndarray:
 
 def embedding_to_blob(row: Sequence[float] | np.ndarray) -> bytes:
     """sqlite-vec 要的是 float32 小端字节串（每维 4 字节，共 3072 字节）。"""
+    np = _np()
     arr = np.asarray(row, dtype=np.float32).reshape(-1)
     if arr.size != EMBEDDING_DIM:
         raise ValueError(f"向量维度 {arr.size} != {EMBEDDING_DIM}")
@@ -446,6 +479,8 @@ def ingest(
       删除条件也不带 ``tenant_id``，老库里按租户存的同名块会被一次重导清干净；
     - 全程单库单事务/文件：半途失败不会留下「只导了一半」的文件。
     """
+    # 缺 [kb] extra 时先炸（带可读提示），再碰库——核心安装没有 numpy 也能跑其它功能。
+    np = _np()
     # tenant_id 故意不取值：知识库是共享资源，保留参数只为兼容老调用方（排查引擎等）。
     from .db import init_db  # 延迟导入：db 依赖 kb.ensure_schema，顶层会成环
 
@@ -582,6 +617,8 @@ def search(
     是列的原值（共享池与迁移后的行都是 0，未迁移的老行仍是原来的租户 id），
     只作元数据回显，不代表过滤结果。
     """
+    # 缺 [kb] extra 时先炸（带可读提示）——接口层转 503、CLI 转退出码 2，不白屏。
+    np = _np()
     # tenant_id 故意不取值：知识库是共享资源，保留参数只为兼容老调用方（排查引擎等）。
     text = (query or "").strip()
     if not text:

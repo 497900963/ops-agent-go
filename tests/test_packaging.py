@@ -72,6 +72,42 @@ def test_postgres_backend_dependencies_are_an_optional_extra():
     assert any("psycopg-pool" in d for d in lowered), extra
 
 
+def test_kb_heavy_dependencies_are_an_optional_extra():
+    """知识库重依赖（torch / sentence-transformers / numpy）必须在 ``[kb]`` extra，不能进主依赖。
+
+    看板卡 t_321f4af1：核心安装不拉几百 MB 的 embedding 栈，Intel Mac（torch 无新轮子）
+    也能一次装成功；缺依赖时接口 503 + 可读提示、``import ops_agent`` 不炸（惰性导入）。
+    """
+    main = [d.lower() for d in _project()["dependencies"]]
+    extra = _project()["optional-dependencies"].get("kb", [])
+    lowered_extra = [d.lower() for d in extra]
+
+    for needle in ("torch", "sentence-transformers", "numpy"):
+        # 主依赖里一个都不许出现：装了 ops-agent 就等于默认带上了整个知识库栈
+        assert not any(needle in d for d in main), f"主依赖不应含 {needle}：{main}"
+        # 全部进 [kb] extra，按需安装
+        assert any(needle in d for d in lowered_extra), f"[kb] extra 应含 {needle}：{extra}"
+
+
+def test_kb_extra_declares_the_whole_embedding_stack():
+    """[kb] extra 要三件套齐：torch（显式声明，不靠 sentence-transformers 传递）+ 模型 + numpy。"""
+    extra = [d.lower() for d in _project()["optional-dependencies"].get("kb", [])]
+    for needle in ("torch", "sentence-transformers", "numpy"):
+        assert any(needle in d for d in extra), f"[kb] extra 缺 {needle}：{extra}"
+
+
+def test_install_sh_supports_kb_extra():
+    """安装器要能按需装知识库：默认只装核心，``--with-kb`` / ``OPS_AGENT_KB=1`` 追加 [kb] extra。
+
+    macOS x86_64（torch 无 2.3+ 轮子）上默认跳过知识库并给可读提示，而不是装到一半失败。
+    """
+    script = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "--with-kb" in script, "install.sh 需要 --with-kb 开关"
+    assert "OPS_AGENT_KB" in script, "install.sh 需要 OPS_AGENT_KB 环境变量"
+    assert "[kb]" in script, "install.sh 需要把 [kb] extra 拼进 uv/pip 安装目标"
+    assert "Intel Mac" in script, "Intel Mac 上要提示知识库不可用"
+
+
 def test_entry_point_is_ops_agent_serve():
     scripts = _project()["scripts"]
     assert scripts["ops-agent"] == "ops_agent.cli:main"
