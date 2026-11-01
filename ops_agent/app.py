@@ -13,12 +13,14 @@ import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
-from . import __version__, metrics
+from . import __version__, auth, metrics
 from .api import build_router
+from .api import setup as setup_api
 from .auth import install_auth
 from .config import mode, static_dir
 
@@ -64,6 +66,66 @@ async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     scheduler.stop()
 
 
+def _setup_block_response(
+    session: auth.Session, method: str, path: str
+) -> JSONResponse | None:
+    """``needs_setup=true`` 时的全局拦截判定（看板卡 t_e92d4fb5）。
+
+    返回 ``None`` = 放行（初始化已完成 / 豁免路径）；否则返回要直接回给客户端的
+    ``JSONResponse``（409 ``setup_required``，或「无环境添加服务器」的 422）。
+
+    判定走 :func:`ops_agent.api.setup.needs_setup_state`（与 ``/setup/status`` 同一份
+    逻辑，中间件与状态接口不会各判一套）；读连接走鉴权通道（``connect_auth``，
+    Postgres 下 ``ops_agent_admin`` 跨租户只读），因为 setup 状态要看的是账号绑定的
+    租户，与账号当前是否已切会话租户无关。
+    """
+    try:
+        con = auth._read_connection()  # noqa: SLF001 - 与 session.py 同一约定（复用鉴权通道）
+    except auth.DatabaseUnavailable:
+        raise
+    try:
+        needs_setup, status = setup_api.needs_setup_state(con, session.user)
+    finally:
+        con.close()
+    if not needs_setup:
+        return None
+    # 唯一的例外：无环境时「添加服务器」回 422（前端按钮禁用的依据，不是 409 重定向）。
+    if status == "needs_environment" and method == "POST" and path.rstrip("/") == "/opsapi/servers":
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "当前客户还没有环境：请先创建环境，再添加服务器"},
+        )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": setup_api.SETUP_REQUIRED_DETAIL,
+            "code": setup_api.SETUP_REQUIRED_CODE,
+        },
+    )
+
+
+async def _setup_guard(request: Request, call_next):
+    """未完成初始化时把非向导 /opsapi 请求拦成 409（setup_required）。
+
+    挂在登录守卫**内层**：必须先经过 :func:`auth.install_auth`（外层）确认会话有效并
+    把 ``request.state.session`` 设好，才能判定当前账号的 setup 状态；未登录在 auth
+    那一层已经 401，不会走到这里。
+    """
+    path = request.url.path
+    if not path.startswith("/opsapi") or setup_api.is_exempt_setup_path(path):
+        return await call_next(request)
+    session = getattr(request.state, "session", None)
+    if session is None:  # 非 /opsapi 或未登录：交给 auth 层/路由自己处理
+        return await call_next(request)
+    try:
+        blocked = await run_in_threadpool(_setup_block_response, session, request.method, path)
+    except auth.DatabaseUnavailable as exc:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
+    if blocked is not None:
+        return blocked
+    return await call_next(request)
+
+
 def create_app() -> FastAPI:
     app = FastAPI(
         title="ops-agent",
@@ -74,6 +136,11 @@ def create_app() -> FastAPI:
         openapi_url="/opsapi/openapi.json",
         lifespan=_lifespan,
     )
+
+    # 首次配置全局拦截（看板卡 t_e92d4fb5）：needs_setup=true 时非向导 /opsapi 一律 409。
+    # 必须先注册（后注册 = 更外层），登录守卫（install_auth）才在它外层先确认会话；
+    # 这样 _setup_guard 运行时 request.state.session 已经由 auth 中间件设好。
+    app.middleware("http")(_setup_guard)
 
     # 全局登录守卫：/opsapi/* 除 health / login / 接口文档外，没有有效 session cookie 一律 401
     install_auth(app)

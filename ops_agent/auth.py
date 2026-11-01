@@ -88,6 +88,7 @@ __all__ = [
     "require_admin",
     "effective_role",
     "scope_tenant_id",
+    "tenant_visible",
     "server_visibility_scope",
     "count_admin_users",
     "guard_last_admin",
@@ -248,6 +249,11 @@ class Session:
     # cookie 里没有角色字段（避免可伪造的授权凭据），这里是未确认前的下限值；
     # 真实角色由 authenticate() 回库后覆盖，读 cookie 本身拿不到 admin。
     role: str = ROLE_MEMBER
+    #: 会话级租户覆盖（卡 t_e92d4fb5）：``/opsapi/session/tenant`` 切换后，会话的
+    #: 有效作用域是它（前提是该租户对当前账号仍可见），而不是账号绑定的
+    #: ``tenant_id``。为 None 表示「未切换」，``tenant_id`` 即账号绑定的租户，
+    #: 与既有行为逐字一致——改账号绑租户立即生效的口径不因此被削弱。
+    scope_tenant_id: int | None = None
 
     @property
     def user(self) -> SessionUser:
@@ -381,12 +387,18 @@ def create_session(
     *,
     role: str = ROLE_MEMBER,
     ttl_seconds: int | None = None,
+    scope_tenant_id: int | None = None,
 ) -> tuple[str, Session]:
     """签发会话：返回 (cookie 值, Session)。签名覆盖版本 + payload，改一个字节就失效。
 
     ``role`` 只用来填返回的 Session 对象（登录响应里的 ``user.role`` 要给前端渲染用），
     **不写进签名体**：cookie 里没有角色字段，授权凭据不落 cookie；每次请求仍由
     :func:`authenticate` 回库确认。
+
+    ``scope_tenant_id``（卡 t_e92d4fb5）：会话级租户覆盖——``/opsapi/session/tenant``
+    切换后把目标租户放这里，``tenant_id`` 仍是账号绑定的租户。为 None（默认，登录 /
+    绑定 / 建租户）时签名体里**不出现** ``scope_tid`` 字段，既有 cookie 的字段集合
+    （``tests/test_auth.py::test_login_cookie_carries_no_role_claim`` 逐字断言）不受影响。
     """
     now = int(time.time())
     ttl = session_ttl() if ttl_seconds is None else int(ttl_seconds)
@@ -401,6 +413,8 @@ def create_session(
         "iat": now,
         "exp": expires_at,
     }
+    if scope_tenant_id is not None:
+        payload["scope_tid"] = int(scope_tenant_id)
     body = _b64e(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     token = f"{TOKEN_VERSION}.{body}.{_b64e(_sign(body))}"
     session = Session(
@@ -411,6 +425,7 @@ def create_session(
         issued_at=now,
         expires_at=expires_at,
         role=_normalize_role(role),
+        scope_tenant_id=scope_tenant_id,
     )
     return token, session
 
@@ -447,6 +462,11 @@ def read_session(token: str | None) -> Session | None:
         tenant_id = int(tenant_raw) if tenant_raw is not None else None
     except (TypeError, ValueError):
         return None
+    scope_raw = payload.get("scope_tid")
+    try:
+        scope_tenant_id = int(scope_raw) if scope_raw is not None else None
+    except (TypeError, ValueError):
+        scope_tenant_id = None
     if expires_at <= int(time.time()):
         return None
     if revocation_store().is_revoked(jti):
@@ -459,6 +479,7 @@ def read_session(token: str | None) -> Session | None:
         issued_at=issued_at,
         expires_at=expires_at,
         role=ROLE_MEMBER,  # 只验了签名，还没回库确认角色；authenticate() 会用库里的值覆盖
+        scope_tenant_id=scope_tenant_id,
     )
 
 
@@ -547,10 +568,65 @@ def find_user_by_id(user_id: int) -> SessionUser | None:
     )
 
 
+def tenant_visible(
+    con: StoreConnection,
+    user: SessionUser,
+    tenant_id: int | None,
+) -> bool:
+    """该租户对当前账号是否**可见**（卡 t_e92d4fb5 的可见性口径）。
+
+    - ``tenant_id`` 为 None → 不可见（不存在租户上下文）；
+    - 租户不存在 → False（不泄露存在性）；
+    - admin → 全部租户可见；
+    - member → ``role_servers`` 里至少有一台属于该租户的服务器（角色授权）；
+    - ``single`` 模式登录即 admin（:func:`effective_role`），所以这里按
+      ``effective_role(user)`` 判——单机版库里残留的 ``member`` 默认值不代表权限，
+      与 ``require_admin`` 的 single 分支同一口径。
+
+    与 :func:`_session_scope_tenant` 共用同一份判定：接口层（``/session/tenant`` /
+    ``/setup/bind``）用它回 404 / 409，会话校验用它回落默认租户——两侧不会各判一套。
+    """
+    if tenant_id is None:
+        return False
+    row = con.execute("SELECT 1 FROM tenants WHERE id = ?", (int(tenant_id),)).fetchone()
+    if row is None:
+        return False
+    if effective_role(user) == ROLE_ADMIN:
+        return True
+    # member：role_servers 里至少有一台属于该租户的服务器才算可见
+    row = con.execute(
+        "SELECT 1 FROM role_servers rs JOIN servers s ON s.id = rs.server_id "
+        "WHERE rs.role = ? AND s.tenant_id = ? LIMIT 1",
+        (user.role, int(tenant_id)),
+    ).fetchone()
+    return row is not None
+
+
+def _session_scope_tenant(
+    con: StoreConnection,
+    user: SessionUser,
+    scope_tenant_id: int | None,
+) -> int | None:
+    """校验会话级租户覆盖（卡 t_e92d4fb5），返回本请求的有效作用域租户。
+
+    - ``scope_tenant_id`` 为 None（未切换）：直接回账号绑定的 ``user.tenant_id``——
+      与既有行为逐字一致（改账号绑租户立即生效，会话不会带旧租户继续用）；
+    - 有覆盖：该租户必须**仍存在**，且对当前账号**可见**（:func:`tenant_visible`）
+      才采用；否则回落账号绑定的租户（最小权限，不泄露）。
+    """
+    if scope_tenant_id is None:
+        return user.tenant_id
+    if tenant_visible(con, user, scope_tenant_id):
+        return int(scope_tenant_id)
+    return user.tenant_id
+
+
 def authenticate(token: str | None) -> Session | None:
     """cookie → 有效会话（验签、过期、撤销、账号存在），否则 None。
 
     账号、tenant_id、role 全部以库里的值为准（cookie 里不带 role），改库即时生效。
+    会话级租户覆盖（``scope_tenant_id``）只在该租户对当前账号仍可见时生效——
+    管理员删租户 / 收回授权后，下一次请求自动回落到账号绑定的租户。
     """
     session = read_session(token)
     if session is None:
@@ -558,14 +634,26 @@ def authenticate(token: str | None) -> Session | None:
     user = find_user_by_id(session.user_id)
     if user is None:
         return None
+    effective_tenant = user.tenant_id
+    if session.scope_tenant_id is not None:
+        # 跨租户只读连接（connect_auth：Postgres 走 ops_agent_admin，不受租户 RLS 约束）
+        try:
+            con = _read_connection()
+        except DatabaseUnavailable:
+            raise
+        try:
+            effective_tenant = _session_scope_tenant(con, user, session.scope_tenant_id)
+        finally:
+            con.close()
     return Session(
         user_id=user.user_id,
         username=user.username,
-        tenant_id=user.tenant_id,
+        tenant_id=effective_tenant,
         jti=session.jti,
         issued_at=session.issued_at,
         expires_at=session.expires_at,
         role=user.role,
+        scope_tenant_id=session.scope_tenant_id,
     )
 
 

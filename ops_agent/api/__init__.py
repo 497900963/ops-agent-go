@@ -32,6 +32,8 @@ from .overview import router as overview_router
 from .patrol import router as patrol_router
 from .roles import router as roles_router
 from .servers import router as servers_router
+from .session import router as session_router
+from .setup import router as setup_router
 from .tasks import router as tasks_router
 from .tenants import router as tenants_router
 from .users import router as users_router
@@ -114,6 +116,14 @@ def build_router(mode: str | None = None) -> APIRouter:
     # 租户管理：增 / 删 / 改 / 查（admin only；name 去空白后唯一，有引用不许删）
     # 单机版也注册——「客户（租户）」在单机版用于分组
     router.include_router(tenants_router)
+
+    # 首次配置向导（看板卡 t_e92d4fb5）：三态状态机 + 建租户 / 建环境 / 绑定。
+    # 两个 mode 都注册——单机版与服务器版都要走首次初始化，行为一致。
+    router.include_router(setup_router)
+
+    # 会话租户切换（看板卡 t_e92d4fb5）：运行期切当前会话作用域租户。
+    # 两个 mode 都注册——切换是账号级能力，两条产品线都要。
+    router.include_router(session_router)
 
     if resolved == config.MODE_SERVER:
         # 用户 / 角色管理：只有 server 版有；单机版访问这些路径是 404
