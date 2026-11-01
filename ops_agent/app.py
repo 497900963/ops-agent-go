@@ -89,12 +89,19 @@ def _setup_block_response(
         con.close()
     if not needs_setup:
         return None
-    # 唯一的例外：无环境时「添加服务器」回 422（前端按钮禁用的依据，不是 409 重定向）。
-    if status == "needs_environment" and method == "POST" and path.rstrip("/") == "/opsapi/servers":
-        return JSONResponse(
-            status_code=422,
-            content={"detail": "当前客户还没有环境：请先创建环境，再添加服务器"},
-        )
+    # 口径（2026-11-01 修）：**硬拦截只针对「没有租户」**。
+    # 用户原话：「登录后没有租户应该先创建租户的，创建租户完才能继续使用」——
+    # 卡的是租户，不是环境。有租户但还没有环境时，整站照常可用，只挡「添加服务器」
+    # （用户另一句：「创建租户要添加服务器，就必须先添加环境」）。
+    # 早期实现把 needs_environment 也当未初始化、全站 409，结果：建了租户还没建环境的
+    # 用户连总览都打不开，而且所有既有测试（夹具只建租户）集体 409 → 全量 150+ failed。
+    if status == "needs_environment":
+        if method == "POST" and path.rstrip("/") == "/opsapi/servers":
+            return JSONResponse(
+                status_code=422,
+                content={"detail": "当前还没有环境：请先创建环境，再添加服务器"},
+            )
+        return None
     return JSONResponse(
         status_code=409,
         content={
