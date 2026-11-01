@@ -562,9 +562,9 @@ ops-agent credential-test --tenant-id 1 --server-id 1   # 解密并用它真连�
 ```
 
 只认这两种 `kind`，别的一律拒收（写库前就拦，不留一条永远解不开的 blob）。
-执行后端拿到的不是 JSON，而是**材料本身**：私钥写进 0700 临时目录里的 0600 文件给
-`ssh -i`（`IdentitiesOnly=yes`，用完即删）；密码与带口令私钥的口令走 `sshpass -e`
-（环境变量，不进 argv）。
+执行后端拿到的不是 JSON，而是**材料本身**，由纯 Python 的 `asyncssh` 直连（卡 t_8f1920a3）：
+私钥文本在内存里解析（不落盘），密码与「私钥+口令」统一走它的 API——不再依赖宿主机
+预装 `sshpass`，密码/口令不进 argv、不进 `ps`、不落盘。
 
 ### 租户隔离与删除口径
 

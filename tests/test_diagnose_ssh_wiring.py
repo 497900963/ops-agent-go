@@ -84,8 +84,16 @@ class FakeRunner:
         self.raises = raises
         self.calls: list[dict] = []
 
-    def __call__(self, argv, stdin_text, timeout, env=None):
-        self.calls.append({"argv": list(argv), "stdin": stdin_text, "timeout": timeout, "env": dict(env or {})})
+    def __call__(self, target, credential, command, connect_timeout, command_timeout):
+        self.calls.append(
+            {
+                "target": target,
+                "credential": credential,
+                "command": command,
+                "connect_timeout": connect_timeout,
+                "command_timeout": command_timeout,
+            }
+        )
         if self.raises is not None:
             raise self.raises
         return SimpleNamespace(returncode=self.returncode, stdout=self.stdout, stderr=self.stderr)
@@ -129,14 +137,12 @@ def test_resolve_executor_dispatches_real_ssh_argv(env):
 
     assert result.exit_code == 0
     assert "10:02:11" in result.stdout
-    assert runner.calls, "命令没有真的下发到 ssh argv"
+    assert runner.calls, "命令没有真的下发到传输层"
     call = runner.calls[0]
-    assert call["argv"][0] == "ssh"
-    assert "ops@10.0.1.11" in call["argv"]
-    assert call["argv"][-1] == "sh -s"        # 命令走 stdin，不在 argv 里做引号拼接
-    assert call["stdin"] == "uptime"
-    assert "-p" in call["argv"] and "2222" in call["argv"]
-    assert "BatchMode=yes" in call["argv"]    # 没有凭证行 → agent 主机自己的密钥
+    assert call["command"] == "uptime"                          # 命令原文传给传输层
+    assert call["target"].address == "ops@10.0.1.11"
+    assert call["target"].port == 2222
+    assert call["credential"].kind == "agent"                   # 没有凭证行 → agent 主机自己的密钥
 
 
 def test_resolve_executor_refuses_non_readonly_command_without_approval(env):

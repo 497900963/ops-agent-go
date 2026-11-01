@@ -482,24 +482,20 @@ def test_ssh_target_gives_executor_ready_credential(env):
         credentials.decrypt_blob(raw_blob(env, 1), env.identity)
 
 
-def test_ssh_executor_uses_decrypted_key_and_cleans_up(env, monkeypatch):
-    """验收②：解密出的私钥真的被 ``ssh -i`` 用到，临时密钥文件用完即删。"""
+def test_ssh_executor_uses_decrypted_key_in_memory(env, monkeypatch):
+    """验收②：解密出的私钥随凭证传给传输层（asyncssh 在内存解析），不落临时文件。"""
     put_key(env, 1, 1)
     calls: list[dict] = []
 
-    def fake_runner(argv, command, timeout, env_):
-        argv = list(argv)
-        key_path = argv[argv.index("-i") + 1]
+    def fake_runner(target, credential, command, connect_timeout, command_timeout):
         calls.append(
             {
-                "argv": argv,
+                "target": target,
+                "credential": credential,
                 "command": command,
-                "env": dict(env_ or {}),
-                "key_body": Path(key_path).read_text(encoding="utf-8"),
-                "key_path": key_path,
             }
         )
-        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="ok\n", stderr="")
 
     monkeypatch.setattr(ssh, "_default_runner", fake_runner)
     con = open_db(env)
@@ -513,27 +509,23 @@ def test_ssh_executor_uses_decrypted_key_and_cleans_up(env, monkeypatch):
 
     assert result.exit_code == 0 and result.note is None
     call = calls[0]
-    argv = call["argv"]
-    assert argv[0] == "ssh"
-    assert "-i" in argv and "IdentitiesOnly=yes" in argv and "BatchMode=yes" in argv
-    assert "deploy@10.0.0.10" in argv
-    # 执行后端拿到的就是入库前那把私钥（_write_key 会补回结尾换行）
-    assert call["key_body"] == PRIVATE_KEY
-    assert PASSWORD not in call["env"]  # 私钥登录不需要 SSHPASS
-    assert not Path(call["key_path"]).exists()  # 用完即删
+    assert call["command"] == "echo ops-agent-ok"
+    assert call["target"].address == "deploy@10.0.0.10"
+    # 执行后端拿到的就是入库前那把私钥（原样，内存解析）
+    assert call["credential"].kind == "key"
+    assert call["credential"].secret.strip() == PRIVATE_KEY.strip()
+    assert PRIVATE_KEY not in repr(call["credential"])   # repr 脱敏
+    assert not hasattr(ssh.SshExecutor, "_write_key")     # 不再写临时密钥文件
 
 
-def test_ssh_executor_password_goes_through_sshpass_env(env, monkeypatch):
-    """密码类凭证：走 ``sshpass -e`` + 环境变量，不进 argv。"""
+def test_ssh_executor_password_goes_through_credential_not_argv(env, monkeypatch):
+    """密码类凭证：走 asyncssh 连接参数（不进 argv、不进环境变量 SSHPASS）。"""
     put_password(env, 1, 2)
     calls: list[dict] = []
-    monkeypatch.setattr(
-        ssh.shutil, "which", lambda name: "/usr/bin/sshpass" if name == "sshpass" else None
-    )
 
-    def fake_runner(argv, command, timeout, env_):
-        calls.append({"argv": list(argv), "env": dict(env_ or {})})
-        return subprocess.CompletedProcess(list(argv), 0, stdout="hi\n", stderr="")
+    def fake_runner(target, credential, command, connect_timeout, command_timeout):
+        calls.append({"credential": credential, "command": command})
+        return subprocess.CompletedProcess([], 0, stdout="hi\n", stderr="")
 
     monkeypatch.setattr(ssh, "_default_runner", fake_runner)
     con = open_db(env)
@@ -551,10 +543,11 @@ def test_ssh_executor_password_goes_through_sshpass_env(env, monkeypatch):
     executor = ssh.SshExecutor(server, credential=credential, runner=fake_runner)
     assert executor.run("echo hi").exit_code == 0
 
-    argv = calls[0]["argv"]
-    assert argv[:2] == ["sshpass", "-e"]
-    assert calls[0]["env"]["SSHPASS"] == PASSWORD
-    assert PASSWORD not in " ".join(argv)  # 密码不进命令行
+    call = calls[0]
+    assert call["credential"].kind == "password"
+    assert call["credential"].secret == PASSWORD
+    assert PASSWORD not in repr(call["credential"])   # 密码不出现在 repr / 日志 / 异常栈
+    assert "SSHPASS" not in repr(call)                # 不走环境变量
 
 
 def test_ssh_load_credential_without_row_falls_back_to_agent(env):
@@ -684,31 +677,30 @@ def test_cli_credential_test_success(env, monkeypatch, capsys):
     put_key(env, 1, 1)
     calls: list[tuple] = []
 
-    def fake_runner(argv, command, timeout, env_):
-        calls.append((list(argv), command, dict(env_ or {})))
-        return subprocess.CompletedProcess(list(argv), 0, stdout="ops-agent-ok\n", stderr="")
+    def fake_runner(target, credential, command, connect_timeout, command_timeout):
+        calls.append((target, credential, command))
+        return subprocess.CompletedProcess([], 0, stdout="ops-agent-ok\n", stderr="")
 
     monkeypatch.setattr(ssh, "_default_runner", fake_runner)
     assert cli.main(["credential-test", "--tenant-id", "1", "--server-id", "1"]) == 0
     out = capsys.readouterr().out
     assert "登录成功" in out and PRIVATE_KEY not in out
 
-    argv, command, env_ = calls[0]
+    target, credential, command = calls[0]
     assert command == "echo ops-agent-ok"
-    assert argv[0] == "ssh" and "-i" in argv and "BatchMode=yes" in argv
+    assert credential.kind == "key"
+    assert credential.secret.strip() == PRIVATE_KEY.strip()
+    assert PRIVATE_KEY not in repr(credential)     # 私钥不进日志 / 异常栈
 
 
 def test_cli_credential_test_redacts_secret_on_failure(env, monkeypatch, capsys):
     """连不上时屏幕上的原因文案也不能带出密码。"""
     put_password(env, 1, 2)
     monkeypatch.setattr(
-        ssh.shutil, "which", lambda name: "/usr/bin/sshpass" if name == "sshpass" else None
-    )
-    monkeypatch.setattr(
         ssh,
         "_default_runner",
-        lambda argv, command, timeout, env_: subprocess.CompletedProcess(
-            list(argv), 255, stdout="", stderr=f"Permission denied (publickey,password) {PASSWORD}\n"
+        lambda target, credential, command, connect_timeout, command_timeout: subprocess.CompletedProcess(
+            [], 255, stdout="", stderr=f"Permission denied (publickey,password) {PASSWORD}\n"
         ),
     )
 

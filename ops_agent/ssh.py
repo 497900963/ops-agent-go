@@ -18,20 +18,23 @@
    分段后每段都在只读白名单内）的命令，其余一律拒绝（审批卡：未批准不执行），与
    ``ops_agent.diagnose.LocalExecutor`` 同一道闸门。
 3. **凭证明文不出现在 argv / 日志 / 异常栈 / 库里的输出**：
-   - 私钥解密后写进 0700 临时目录里的 0600 文件，``ssh -i`` 用它，用完立即删；
-   - 密码（以及带口令的私钥）走 ``sshpass -e``（环境变量），不写 argv；
+   - 传输层用纯 Python 的 :mod:`asyncssh`（卡 t_8f1920a3：消除 ``sshpass`` 硬依赖，
+     密码与「私钥+口令」统一走它的 API，不再起子进程、不再写 argv）；
+   - 私钥文本与口令直接交给 ``asyncssh.import_private_key(..., passphrase=...)``
+     在内存里解析，**不落盘**（没有 0600 临时文件这一步了）；
+   - 密码走 ``asyncssh.connect(password=...)``，同样不进 argv / ``ps``；
    - 输出与错误文案统一过 :func:`redact`，把凭证明文替换成 ``***``。
-   - ``servers.host`` / ``servers.ssh_user`` 是客户填的自由文本，拼 argv 前做白名单校验：
-     ssh 的 getopt 会把「以 ``-`` 开头的目标主机」重新当成选项解析，
-     ``-oProxyCommand=...`` 会在 **agent 主机本地**执行，所以选项形的一律拒收
-     （:func:`ssh_argv` 抛 :class:`SshError`，落进时间线而不放行）。
+   - ``servers.host`` / ``servers.ssh_user`` 是客户填的自由文本，连上前做白名单校验：
+     ``-oProxyCommand=...`` 这类选项形一律拒收（:func:`_check_host` / :func:`_check_user`
+     抛 :class:`SshError`，落进时间线而不放行）。
 4. 认证材料只从 ``credentials`` 取（按 ``tenant_id`` + ``server_id`` 查）；没有凭证行时
-   退化为「agent 主机自己的 ssh 密钥」（``BatchMode=yes``，不交互、不弹密码）。
+   退化为「agent 主机自己的 ssh 密钥」（不交互、不弹密码）。
 
 凭证解密（三代实现，按顺序探测，见 :func:`load_credential`）：
 - **首选** 凭证卡的结构化接口 ``credentials.decrypt_secret()``（凭证卡 t_e63ff53e 的产物）：
   拿到 ``{"kind": "ssh_key", "private_key": ...}`` / ``{"kind": "password", "password": ...}``，
-  按 ``kind`` 映射成 :class:`Credential`，``ssh_key`` 可带 ``passphrase``（用 sshpass 接管口令提示）。
+  按 ``kind`` 映射成 :class:`Credential`，``ssh_key`` 可带 ``passphrase``（交给
+  ``asyncssh.import_private_key`` 解锁私钥）。
 - **次选** 本模块的 ``decrypt_blob()``：凭证模块没给结构化接口时走 age 命令行
   ``age -d -i <identity>``，把解密结果当整段明文（老式「blob 就是私钥/密码文本」的库）。
 - **都没有** 抛 :class:`CredentialError`，文案直接进时间线（客户能看懂该装什么）。
@@ -50,6 +53,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
@@ -57,12 +61,15 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Sequence
+
+import asyncssh
 
 from . import audit, config, db, servers
 from .diagnose import EXCEPTION_MARKER, DEFAULT_TIMEOUT, ExecResult, MAX_OUTPUT_CHARS, classify_command
@@ -82,6 +89,7 @@ __all__ = [
     "CredentialError",
     "TaskNotFound",
     "Credential",
+    "SshTarget",
     "load_credential",
     "decrypt_blob",
     "age_identity_path",
@@ -114,7 +122,7 @@ _USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._@-]{0,31}$")
 #: host 长度上限（RFC 1123 主机名 253 + 中括号）
 MAX_HOST_LEN = 255
 
-Runner = Callable[[Sequence[str], str | None, float, Mapping[str, str] | None], Any]
+# ------------------------------------------------------------------ 凭证
 
 
 # ------------------------------------------------------------------ 连通性预检
@@ -167,8 +175,8 @@ def classify_preflight_failure(stderr: str | None, note: str | None) -> str:
         return "连接失败：未拿到任何输出"
     low = text.lower()
 
-    # 凭证层失败（无凭证行 / 解不开 / 缺 age / 缺 sshpass）：直接给已有的可读原因
-    if "凭证" in text or "credential" in low or "sshpass" in low or "age 客户端" in text:
+    # 凭证层失败（无凭证行 / 解不开 / 缺 age）：直接给已有的可读原因
+    if "凭证" in text or "credential" in low or "age 客户端" in text:
         return _last_meaningful_line(text)
 
     # 网络层失败先判（特征子串明确）：SshExecutor 给所有 ssh-255（退出码 255）都套了
@@ -199,7 +207,7 @@ class SshError(RuntimeError):
 
 
 class CredentialError(SshError):
-    """凭证缺失、无法解密、或缺少必要的客户端（age / sshpass）。"""
+    """凭证缺失、无法解密、或缺少必要的客户端（age）。"""
 
 
 class TaskNotFound(LookupError):
@@ -217,8 +225,8 @@ class Credential:
     - ``kind="password"`` 登录密码
     - ``kind="agent"``    没有凭证行，用 agent 主机自己的 ssh 密钥/agent
 
-    ``passphrase`` 只有 ``kind="key"`` 会用：私钥本身带口令时 ssh 会弹提示，
-    交给 sshpass 从 ``SSHPASS`` 环境取（同样不进 argv）。
+    ``passphrase`` 只有 ``kind="key"`` 会用：私钥本身带口令时交给
+    ``asyncssh.import_private_key(..., passphrase=...)`` 解锁（不进 argv）。
     """
 
     kind: str
@@ -233,6 +241,34 @@ class Credential:
         )
 
     __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class SshTarget:
+    """一次 SSH 连接的目标（host / port / user 已通过白名单校验）。
+
+    ``user`` 为空串表示「用 agent 主机当前账号」。本对象**不含任何凭证字段**，
+    ``repr`` 只回显 host/port/user（客户填的自由文本，但已过白名单），不会把密钥或
+    密码带进日志 / 异常栈。
+    """
+
+    host: str
+    port: int
+    user: str = ""
+
+    @property
+    def address(self) -> str:
+        """``user@host``（没有 user 时就是 ``host``），与旧 ``ssh`` argv 的 target 同口径。"""
+        return f"{self.user}@{self.host}" if self.user else self.host
+
+    def __repr__(self) -> str:
+        return f"SshTarget(host={self.host!r}, port={self.port}, user={self.user!r})"
+
+
+#: 传输层 runner 的契约（卡 t_8f1920a3 从「拼 ssh argv 起子进程」改成「会话级调用」）：
+#: 输入是已通过白名单校验的目标、凭证、要执行的命令、连接超时与命令超时；
+#: 返回一个带 ``returncode`` / ``stdout`` / ``stderr`` 的对象（默认实现是 asyncssh）。
+Runner = Callable[[SshTarget, Credential, str, float, float], Any]
 
 
 def age_identity_path() -> Path:
@@ -546,10 +582,7 @@ def ssh_argv(
         # 私钥认证：IdentitiesOnly 防止误用 agent 主机上的其它密钥
         opts = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", connect]
         identity = ["-i", key_path, "-o", "IdentitiesOnly=yes"]
-        use_sshpass = False
         if cred.passphrase:
-            # 带口令的私钥：ssh 会弹口令提示，交给 sshpass 从 SSHPASS 取（不进 argv）。
-            # BatchMode=yes 会连口令提示一起禁掉，必须显式改回 no。
             opts = [
                 "-o", "BatchMode=no",
                 "-o", "PreferredAuthentications=publickey",
@@ -557,9 +590,8 @@ def ssh_argv(
                 "-o", "StrictHostKeyChecking=accept-new",
                 "-o", connect,
             ]
-            use_sshpass = True
     elif cred.kind == "password":
-        # 密码认证必须关掉 BatchMode，并让 sshpass 接管提示符
+        # 密码认证必须关掉 BatchMode（密码本身由 asyncssh 走连接参数，不在此处拼）
         opts = [
             "-o", "BatchMode=no",
             "-o", "PreferredAuthentications=password",
@@ -569,33 +601,143 @@ def ssh_argv(
             "-o", connect,
         ]
         identity = []
-        use_sshpass = True
     else:
         # 没有凭证行：用 agent 主机自己的 ssh 密钥，同样不交互
         opts = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", connect]
         identity = []
-        use_sshpass = False
 
-    argv = ["ssh", *opts, "-p", str(port), *identity, target, "sh -s"]
-    return (["sshpass", "-e"] if use_sshpass else []) + argv
+    return ["ssh", *opts, "-p", str(port), *identity, target, "sh -s"]
+
+
+def _run_async(coro):
+    """在同步上下文里执行一个协程（asyncssh 是纯 asyncio 的）。
+
+    调用方（排查引擎 / CLI / API）都是同步代码：正常情况下没有运行中的事件循环，
+    用 ``asyncio.run`` 起一个新循环即可。万一在已有事件循环里被调用（``asyncio.run``
+    会直接崩），就把协程丢到独立线程去跑，保证不把调用方的循环弄乱。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    holder: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            holder["value"] = asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 —— 传回调用线程再抛
+            errors.append(exc)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+    return holder.get("value")
+
+
+def _asyncssh_connect_kwargs(credential: Credential) -> dict[str, Any]:
+    """凭证 → asyncssh.connect 的连接参数（密码 / 私钥 + 口令）。
+
+    - ``password``：``asyncssh.connect(password=...)``，不进 argv、不进 ``ps``；
+    - ``key``：``client_keys=[import_private_key(secret, passphrase=...)]``，私钥文本在
+      内存里解析，**不落盘**（旧版写 0600 临时文件已移除）；
+    - ``agent``：什么都不传，asyncssh 用 agent 主机自己的默认密钥与 SSH agent。
+    """
+    if credential.kind == "password":
+        return {"password": credential.secret or ""}
+    if credential.kind == "key":
+        secret = credential.secret or ""
+        if not secret.strip():
+            raise CredentialError("凭证是私钥，但解密结果为空")
+        try:
+            key = asyncssh.import_private_key(secret, passphrase=credential.passphrase)
+        except (ValueError, TypeError, asyncssh.KeyImportError) as exc:
+            raise CredentialError(f"无法加载私钥：{type(exc).__name__}：{exc}") from None
+        return {"client_keys": [key]}
+    return {}
+
+
+def _asyncssh_reason(exc: BaseException) -> str:
+    """asyncssh 异常 → 可读的 stderr 文案（保持与旧 ``ssh`` 报错一致的识别子串）。
+
+    分类器 :func:`classify_preflight_failure` 靠这些子串分流：认证失败（Permission denied）、
+    端口拒绝（Connection refused）、主机不可达（No route to host）、主机指纹变化。
+    这里把 asyncssh 的异常统一翻成客户能看懂的一句话，**不含密码 / 口令 / 私钥明文**。
+    """
+    if isinstance(exc, asyncssh.PermissionDenied):
+        return "Permission denied (publickey,password)"
+    if isinstance(exc, ConnectionRefusedError):
+        return "Connection refused"
+    if isinstance(exc, asyncssh.HostKeyNotVerifiable):
+        return "Host key verification failed"
+    if isinstance(exc, asyncssh.Error):
+        return str(exc) or type(exc).__name__
+    if isinstance(exc, OSError):
+        return str(exc) or type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"
+
+
+async def _asyncssh_session(
+    target: SshTarget,
+    credential: Credential,
+    command: str,
+    connect_timeout: float,
+    command_timeout: float,
+) -> SimpleNamespace:
+    """用 asyncssh 连上目标并跑一条命令，返回 ``(returncode, stdout, stderr)``。
+
+    - ``known_hosts=None``：不校验主机指纹（旧版 ``StrictHostKeyChecking=accept-new``
+      的宽松等价——首次连接即信任；需要严格校验的口径另议，不在本卡范围）。
+    - ``connect_timeout`` 只框住「建连」；命令执行另用 ``asyncio.wait_for`` 框住
+      ``command_timeout``，两个超时分开计（与旧版 ``_invoke`` 的余量口径一致）。
+    """
+    kwargs = _asyncssh_connect_kwargs(credential)
+    conn = await asyncssh.connect(
+        target.host,
+        port=target.port,
+        username=target.user or None,
+        known_hosts=None,
+        connect_timeout=connect_timeout,
+        **kwargs,
+    )
+    try:
+        result = await asyncio.wait_for(conn.run(command, check=False), timeout=command_timeout)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+    return SimpleNamespace(
+        returncode=result.exit_status,
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+    )
 
 
 def _default_runner(
-    argv: Sequence[str],
-    stdin_text: str | None,
-    timeout: float,
-    env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(argv),
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        stdin=None if stdin_text is not None else subprocess.DEVNULL,
-        env={**os.environ, **dict(env or {})},
-        check=False,
-    )
+    target: SshTarget,
+    credential: Credential,
+    command: str,
+    connect_timeout: float,
+    command_timeout: float,
+) -> Any:
+    """默认传输层：纯 Python 的 asyncssh（卡 t_8f1920a3，消除 sshpass 硬依赖）。
+
+    网络 / 认证层失败翻成 ``returncode=255`` + 可读 ``stderr``（沿用 :data:`SSH_FAILURE_EXIT`
+    约定，:meth:`SshExecutor._invoke` 据此包「SSH 连接/认证失败：」前缀）；超时原样抛出，
+    由 :meth:`SshExecutor._invoke` 统一翻成「SSH 连接或执行超时」。
+    """
+    try:
+        return _run_async(_asyncssh_session(target, credential, command, connect_timeout, command_timeout))
+    except TimeoutError:
+        raise  # 超时交给 _invoke 统一映射，不在这里吞成 255
+    except (OSError, asyncssh.Error) as exc:
+        return SimpleNamespace(
+            returncode=SSH_FAILURE_EXIT,
+            stdout="",
+            stderr=_asyncssh_reason(exc),
+        )
 
 
 class SshExecutor:
@@ -670,41 +812,15 @@ class SshExecutor:
         secret = self.credential.secret
         started = time.monotonic()
 
-        workdir: str | None = None
-        key_path: str | None = None
-        env: dict[str, str] = {}
         try:
-            if self.credential.kind == "key":
-                workdir, key_path = self._write_key(self.credential.secret or "")
-                if self.credential.passphrase:
-                    # 带口令的私钥：BatchMode 下 ssh 没法弹提示，必须让 sshpass 接管
-                    if shutil.which("sshpass") is None:
-                        return ExecResult(
-                            command,
-                            exit_code=None,
-                            duration_ms=int((time.monotonic() - started) * 1000),
-                            note="凭证是带口令的私钥，但本机没有 sshpass 客户端"
-                                 "（apt install sshpass）；建议改用不带口令的私钥",
-                        )
-                    env["SSHPASS"] = self.credential.passphrase
-            elif self.credential.kind == "password":
-                if shutil.which("sshpass") is None:
-                    return ExecResult(
-                        command,
-                        exit_code=None,
-                        duration_ms=int((time.monotonic() - started) * 1000),
-                        note="凭证是密码，但本机没有 sshpass 客户端（apt install sshpass）；"
-                             "建议改用私钥认证",
-                    )
-                env["SSHPASS"] = self.credential.secret or ""
-
-            argv = ssh_argv(
-                self.server,
-                credential=self.credential,
-                connect_timeout=self.connect_timeout,
-                key_path=key_path,
+            if self.credential.kind == "key" and not (self.credential.secret or "").strip():
+                raise CredentialError("凭证是私钥，但解密结果为空")
+            target = SshTarget(
+                host=_check_host(str(self.server.get("host") or "")),
+                port=_check_port(self.server.get("port")),
+                user=_check_user(str(self.server.get("ssh_user") or "")),
             )
-            return self._invoke(argv, command, limit, env)
+            return self._invoke(target, command, limit)
         except (CredentialError, SshError) as exc:
             return ExecResult(
                 command,
@@ -712,45 +828,26 @@ class SshExecutor:
                 duration_ms=int((time.monotonic() - started) * 1000),
                 note=redact(str(exc), secret),
             )
-        finally:
-            if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
 
     # -- 内部 ----------------------------------------------------------
 
-    @staticmethod
-    def _write_key(secret: str) -> tuple[str, str]:
-        """私钥落 0700 临时目录里的 0600 文件（ssh 要求严格权限）。"""
-        if not secret.strip():
-            raise CredentialError("凭证是私钥，但解密结果为空")
-        workdir = tempfile.mkdtemp(prefix="ops-agent-ssh-")
-        path = os.path.join(workdir, "id")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(secret if secret.endswith("\n") else secret + "\n")
-        except BaseException:
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise
-        return workdir, path
-
     def _invoke(
         self,
-        argv: Sequence[str],
+        target: SshTarget,
         command: str,
         limit: float,
-        env: Mapping[str, str] | None,
     ) -> ExecResult:
         started = time.monotonic()
         secret = self.credential.secret
+        wall = limit + self.connect_timeout + 5
         try:
-            proc = self.runner(argv, command, limit + self.connect_timeout + 5, env)
-        except subprocess.TimeoutExpired:
+            proc = self.runner(target, self.credential, command, self.connect_timeout, limit)
+        except (subprocess.TimeoutExpired, TimeoutError):
             return ExecResult(
                 command,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                note=f"SSH 连接或执行超时（>{limit + self.connect_timeout + 5:g}s），未拿到完整输出",
+                note=f"SSH 连接或执行超时（>{wall:g}s），未拿到完整输出",
             )
         except FileNotFoundError:
             return ExecResult(

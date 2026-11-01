@@ -22,6 +22,10 @@ dependencies = [
     # 刻意不引 anthropic / openai 官方 SDK——响应已归一化成内部事件，SDK 的抽象用不上；
     # 单文件部署要控体积；两个 SDK 还会各自锁 httpx/pydantic 版本，升级互相牵扯。
     "httpx>=0.27",
+    # SSH 执行后端（卡 t_8f1920a3）：纯 Python 的 asyncssh 取代系统 ssh + sshpass，
+    # 密码型凭证与「私钥+口令」开箱可用，不再依赖宿主机预装 sshpass（约 2 MB 依赖，
+    # 换来统一超时与错误映射、不写 argv / 不落盘私钥）。
+    "asyncssh>=2.18",
     # 排查引擎编排（看板卡 t_d1a8bbce，docs/垂直Agent开发方案.md §排查引擎）：
     # StateGraph + interrupt() 审批卡；检查点自己实现（ops_agent/engine/checkpoint.py），
     # 落成业务库里的一张 engine_checkpoints 表——不加缓存中间件、不引第二个数据库。

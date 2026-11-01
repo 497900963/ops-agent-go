@@ -410,8 +410,8 @@ def test_dangerous_commands_are_rejected_on_both_executors():
     """「未批准不执行」是两个执行器共同的闸门：本机与客户机器一样都不许绕过审批卡。"""
     calls: list[str] = []
 
-    def runner(argv, stdin_text, timeout, env=None):
-        calls.append(stdin_text or "")
+    def runner(target, credential, command, connect_timeout, command_timeout):
+        calls.append(command or "")
         return SimpleNamespace(returncode=0, stdout="done", stderr="")
 
     ssh_result = ssh.SshExecutor({"host": "10.0.1.11", "ssh_user": "ops"}, runner=runner).run("systemctl stop nginx")

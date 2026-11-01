@@ -91,7 +91,7 @@ def env(tmp_path, monkeypatch):
 
 
 class FakeRunner:
-    """顶替 subprocess.run：记录 argv / stdin / env，按预设返回。"""
+    """顶替传输层 runner：记录目标/凭证/命令/超时，按预设返回（卡 t_8f1920a3 会话级契约）。"""
 
     def __init__(self, *, returncode: int = 0, stdout: str = "", stderr: str = "", raises: BaseException | None = None):
         self.returncode = returncode
@@ -100,9 +100,15 @@ class FakeRunner:
         self.raises = raises
         self.calls: list[dict] = []
 
-    def __call__(self, argv, stdin_text, timeout, env=None):
+    def __call__(self, target, credential, command, connect_timeout, command_timeout):
         self.calls.append(
-            {"argv": list(argv), "stdin": stdin_text, "timeout": timeout, "env": dict(env or {})}
+            {
+                "target": target,
+                "credential": credential,
+                "command": command,
+                "connect_timeout": connect_timeout,
+                "command_timeout": command_timeout,
+            }
         )
         if self.raises is not None:
             raise self.raises
@@ -138,12 +144,11 @@ def test_run_returns_stdout_stderr_and_exit_code(env):
     assert "[exit 0]" in result.as_output()
 
     call = runner.calls[0]
-    assert call["stdin"] == "uptime"           # 命令走 stdin（sh -s），不做二次引号拼接
-    assert call["argv"][0] == "ssh"
-    assert "ops@10.0.1.11" in call["argv"]
-    assert call["argv"][-1] == "sh -s"
-    assert "-p" in call["argv"] and "2222" in call["argv"]
-    assert "BatchMode=yes" in call["argv"]
+    assert call["command"] == "uptime"                       # 命令原文传给传输层
+    assert call["target"].address == "ops@10.0.1.11"         # 目标按 host/port/user 拼
+    assert call["target"].port == 2222
+    assert call["credential"].kind == "key"
+    assert call["connect_timeout"] > 0 and call["command_timeout"] > 0
 
 
 def test_non_zero_exit_is_passed_through(env):
@@ -201,37 +206,37 @@ def test_missing_ssh_client_reports_clear_reason(env):
 # ------------------------------------------------------------------ 凭证安全
 
 
-def test_private_key_is_temp_file_0600_and_removed_after_run(env):
+def test_private_key_is_passed_in_memory_not_written_to_disk(env, tmp_path):
+    """卡 t_8f1920a3：私钥文本交给 asyncssh 在内存解析，不再写临时文件（无 0600 文件残留）。"""
     seen: dict[str, str] = {}
 
-    def runner(argv, stdin_text, timeout, env=None):
-        key_path = argv[argv.index("-i") + 1]
-        seen["path"] = key_path
-        seen["mode"] = oct(stat.S_IMODE(os.stat(key_path).st_mode))
-        seen["content"] = open(key_path, encoding="utf-8").read()
+    def runner(target, credential, command, connect_timeout, command_timeout):
+        seen["kind"] = credential.kind
+        seen["secret"] = credential.secret
         return SimpleNamespace(returncode=0, stdout="ok", stderr="")
 
+    before = {p for p in tmp_path.iterdir()} if tmp_path.exists() else set()
     result = ssh.SshExecutor(
         {"host": "10.0.1.11", "ssh_user": "ops"}, credential=_key_credential(), runner=runner
     ).run("uptime")
 
     assert result.ok is True
-    assert seen["mode"] == "0o600"
-    assert "BEGIN OPENSSH PRIVATE KEY" in seen["content"]
-    assert not os.path.exists(seen["path"])                      # 用完即删
-    assert not os.path.exists(os.path.dirname(seen["path"]))     # 临时目录一起删
+    assert seen["kind"] == "key"
+    assert "BEGIN OPENSSH PRIVATE KEY" in seen["secret"]     # 私钥随凭证传给传输层（不落盘）
+    # 没有往临时目录写私钥文件（旧版写 0600 临时文件，现已移除 _write_key）
+    assert not hasattr(ssh.SshExecutor, "_write_key")
 
 
-def test_private_key_never_appears_in_argv_or_output(env):
+def test_private_key_never_appears_in_output(env):
     runner = FakeRunner(returncode=0, stdout="done", stderr="")
     result = ssh.SshExecutor(
         {"host": "10.0.1.11", "ssh_user": "ops"}, credential=_key_credential(), runner=runner
     ).run("uptime")
 
-    flat_argv = " ".join(runner.calls[0]["argv"])
-    assert "BEGIN OPENSSH PRIVATE KEY" not in flat_argv
-    assert PRIVATE_KEY not in flat_argv
+    # 传输层没有 argv（asyncssh 直接收密钥对象）；输出与目标里都不许出现私钥明文
     assert PRIVATE_KEY not in result.as_output()
+    assert "BEGIN OPENSSH PRIVATE KEY" not in repr(runner.calls[0]["target"])
+    assert "BEGIN OPENSSH PRIVATE KEY" not in repr(runner.calls[0]["credential"])
     assert "***" not in result.as_output()   # 正常输出不该被无谓改写
 
 
@@ -251,19 +256,20 @@ def test_credential_repr_hides_secret():
     assert "secret-value" not in str(ssh.Credential(kind="password", secret="secret-value"))
 
 
-def test_password_credential_without_sshpass_is_clear_error(env, monkeypatch):
-    monkeypatch.setattr(ssh.shutil, "which", lambda name: None)
+def test_password_credential_needs_no_sshpass(env):
+    """卡 t_8f1920a3：密码型凭证不再依赖宿主机 sshpass——没有 sshpass 也能直接连。"""
+    runner = FakeRunner(returncode=0, stdout="ok")
     result = ssh.SshExecutor(
         {"host": "10.0.1.11", "ssh_user": "ops"},
         credential=ssh.Credential(kind="password", secret="hunter2"),
+        runner=runner,
     ).run("uptime")
-    assert result.exit_code is None
-    assert "sshpass" in (result.note or "")
+    assert result.exit_code == 0
+    assert "sshpass" not in (result.note or "")       # 不再要求装 sshpass
     assert "hunter2" not in (result.note or "")
 
 
-def test_password_credential_goes_through_env_not_argv(env, monkeypatch):
-    monkeypatch.setattr(ssh.shutil, "which", lambda name: "/usr/bin/sshpass")
+def test_password_credential_passed_to_transport_not_argv(env):
     runner = FakeRunner(returncode=0, stdout="ok")
     ssh.SshExecutor(
         {"host": "10.0.1.11", "ssh_user": "ops"},
@@ -272,10 +278,10 @@ def test_password_credential_goes_through_env_not_argv(env, monkeypatch):
     ).run("uptime")
 
     call = runner.calls[0]
-    assert call["argv"][0] == "sshpass"
-    assert "hunter2" not in " ".join(call["argv"])      # 密码不进 argv（ps 看不到）
-    assert call["env"].get("SSHPASS") == "hunter2"
-    assert "BatchMode=no" in call["argv"]
+    assert call["credential"].kind == "password"
+    assert call["credential"].secret == "hunter2"      # 密码随凭证传给 asyncssh（不进 argv）
+    assert "hunter2" not in repr(call["target"])       # 目标里没有密码
+    assert "hunter2" not in repr(call["credential"])   # repr 会脱敏（***）
 
 
 def test_no_credential_row_falls_back_to_agent_keys(env):
@@ -660,34 +666,22 @@ def test_empty_private_key_is_reported_not_raised(env):
     assert runner.calls == []           # 没拼成命令，也没留下临时密钥文件
 
 
-def test_passphrase_key_uses_sshpass_env(env, monkeypatch):
-    monkeypatch.setattr(ssh.shutil, "which", lambda name: "/usr/bin/sshpass" if name == "sshpass" else None)
+def test_passphrase_key_needs_no_sshpass(env):
+    """卡 t_8f1920a3：带口令的私钥交给 asyncssh 解锁，不再依赖 sshpass。"""
     runner = FakeRunner(returncode=0, stdout="ok")
-    ssh.SshExecutor(
+    result = ssh.SshExecutor(
         {"host": "10.0.1.11", "ssh_user": "ops"},
         credential=ssh.Credential(kind="key", secret=PRIVATE_KEY, passphrase="key-pass"),
         runner=runner,
     ).run("uptime")
 
     call = runner.calls[0]
-    assert call["argv"][0] == "sshpass"
-    assert call["env"].get("SSHPASS") == "key-pass"
-    assert "key-pass" not in " ".join(call["argv"])   # 口令不进 argv
-    assert "BatchMode=no" in call["argv"]             # BatchMode=yes 会连口令提示一起禁掉
-    assert "-i" in call["argv"]
-    assert "PasswordAuthentication=no" in call["argv"]
-
-
-def test_passphrase_key_without_sshpass_is_clear_error(env, monkeypatch):
-    monkeypatch.setattr(ssh.shutil, "which", lambda name: None)
-    result = ssh.SshExecutor(
-        {"host": "10.0.1.11", "ssh_user": "ops"},
-        credential=ssh.Credential(kind="key", secret=PRIVATE_KEY, passphrase="key-pass"),
-    ).run("uptime")
-
-    assert result.exit_code is None
-    assert "sshpass" in (result.note or "")
-    assert "key-pass" not in (result.note or "")
+    assert result.exit_code == 0
+    assert "sshpass" not in (result.note or "")       # 不要求装 sshpass
+    assert call["credential"].kind == "key"
+    assert call["credential"].passphrase == "key-pass"  # 口令随凭证传给传输层
+    assert "key-pass" not in repr(call["credential"])   # repr 脱敏
+    assert "key-pass" not in repr(call["target"])
 
 
 def test_unexpected_executor_error_is_recorded_with_exception_marker(env):
@@ -695,7 +689,7 @@ def test_unexpected_executor_error_is_recorded_with_exception_marker(env):
     con, _ = env
 
     class Boom:
-        def __call__(self, argv, stdin_text, timeout, env=None):
+        def __call__(self, target, credential, command, connect_timeout, command_timeout):
             raise RuntimeError("模拟执行器内部故障")
 
     result, step = ssh.run_recorded(

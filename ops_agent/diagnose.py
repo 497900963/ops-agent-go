@@ -875,8 +875,9 @@ def _preflight_runner(timeout: float):
     """
     from . import ssh as _ssh  # noqa: PLC0415 —— 与 resolve_executor 同一口径的局部导入
 
-    def runner(argv: Sequence[str], stdin_text: str | None, _ignored_limit: float, env: Mapping[str, str] | None):
-        return _ssh._default_runner(argv, stdin_text, float(timeout), env)
+    def runner(target, credential, command, connect_timeout, _command_timeout):
+        # 忽略调用方传来的命令超时余量，统一用预检的硬上限截断
+        return _ssh._default_runner(target, credential, command, connect_timeout, float(timeout))
 
     return runner
 

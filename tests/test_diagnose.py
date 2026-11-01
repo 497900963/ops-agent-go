@@ -499,9 +499,9 @@ def test_preflight_probe_reason_has_no_plaintext_secret():
 
     secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nhunter2-super-secret-key-material-here\n-----END-----"
 
-    def leaking_runner(argv, stdin, limit, env):  # noqa: ANN001
-        # 假设 ssh 把私钥一行回显到 stderr（真实 ssh 不会，这里压测脱敏）
-        return subprocess.CompletedProcess(argv, 255, stdout="", stderr=f"{secret} Permission denied (publickey).")
+    def leaking_runner(target, credential, command, connect_timeout, command_timeout):  # noqa: ANN001
+        # 假设传输层把私钥一行回显到 stderr（真实不会，这里压测脱敏）
+        return subprocess.CompletedProcess([], 255, stdout="", stderr=f"{secret} Permission denied (publickey).")
 
     ex = ssh.SshExecutor(
         _server(1, "10.0.0.7"),
@@ -627,9 +627,9 @@ def test_run_preflight_runs_servers_concurrently_not_serially(monkeypatch):
 
     delay = 0.35
 
-    def slow_runner(argv, stdin, limit, env):  # noqa: ANN001
+    def slow_runner(target, credential, command, connect_timeout, command_timeout):  # noqa: ANN001
         _time.sleep(delay)
-        return subprocess.CompletedProcess(argv, 0, stdout="ops-agent-preflight\n", stderr="")
+        return subprocess.CompletedProcess([], 0, stdout="ops-agent-preflight\n", stderr="")
 
     def resolver(srv, *, tenant_id, con, timeout, runner):  # noqa: ANN001
         return ssh.SshExecutor(_server(int(srv["id"]), "10.0.0.7"), credential=ssh.Credential(kind="agent"), runner=slow_runner)
@@ -656,8 +656,8 @@ def test_preflight_probe_real_ssh_timeout_is_classified(monkeypatch):
 
     from ops_agent import ssh
 
-    def raising_runner(argv, stdin, limit, env):  # noqa: ANN001
-        raise subprocess.TimeoutExpired(cmd=list(argv), timeout=limit)
+    def raising_runner(target, credential, command, connect_timeout, command_timeout):  # noqa: ANN001
+        raise subprocess.TimeoutExpired(cmd="ssh", timeout=command_timeout)
 
     ex = ssh.SshExecutor(
         _server(7, "10.0.0.7"), credential=ssh.Credential(kind="agent"), runner=raising_runner
