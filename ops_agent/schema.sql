@@ -8,6 +8,17 @@ CREATE TABLE IF NOT EXISTS tenants(
     created_at TEXT
 );
 
+-- 环境（租户→环境→服务器三层，看板卡 t_188945d0）：用户先建租户、再在租户下建环境。
+-- 环境必须是用户显式创建的实体，系统不代建默认环境；老库迁移后服务器的
+-- environment_id 保持 NULL（未分组），接口按「未分组」返回并提示先建环境。
+CREATE TABLE IF NOT EXISTS environments(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    created_at TEXT,
+    UNIQUE(tenant_id, name)
+);
+
 -- 用户（登录用；账号由管理员建，不做注册/OAuth）
 -- role 只控制管理权限：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力；
 -- 新号默认 member，老库迁移时把已有账号置 admin（实际建表/迁移在 ops_agent/db.py）。
@@ -21,6 +32,9 @@ CREATE TABLE IF NOT EXISTS users(
 );
 
 -- 服务器（客户的机器）
+-- environment_id：挂在哪个环境下（租户→环境→服务器，看板卡 t_188945d0）。
+-- 迁移期保留可空（老库机器 environment_id 为 NULL = 未分组），新建服务器必须给；
+-- 追加在列尾：ALTER TABLE ADD COLUMN 只会加到末尾，老库迁移后与新库的列顺序逐字一致。
 CREATE TABLE IF NOT EXISTS servers(
     id INTEGER PRIMARY KEY,
     tenant_id INTEGER REFERENCES tenants(id),
@@ -28,7 +42,8 @@ CREATE TABLE IF NOT EXISTS servers(
     host TEXT,
     port INTEGER DEFAULT 22,
     ssh_user TEXT,
-    created_at TEXT
+    created_at TEXT,
+    environment_id INTEGER REFERENCES environments(id)
 );
 
 -- 凭证（加密存储，age 加密后的 blob，不存明文）
@@ -221,6 +236,8 @@ CREATE TABLE IF NOT EXISTS patrol_events(
 -- DDL 只有一份，在 ops_agent/kb.py 的 KB_SCHEMA_SQL，由 `ops-agent init-db` 一并创建。
 
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_environments_tenant ON environments(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_servers_environment ON servers(environment_id);
 CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);

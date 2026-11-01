@@ -25,6 +25,7 @@ from .. import auth as auth_module
 from .audit_logs import router as audit_logs_router
 from .auth import router as auth_router
 from .credentials import router as credentials_router
+from .environments import router as environments_router
 from .kb import router as kb_router
 from .models import router as models_router
 from .overview import router as overview_router
@@ -86,6 +87,10 @@ def build_router(mode: str | None = None) -> APIRouter:
 
     # 服务器管理：增 / 删 / 改 / 查（租户隔离 + 删除时的凭证处理）
     router.include_router(servers_router)
+
+    # 环境管理：租户→环境→服务器三层（看板卡 t_188945d0），两个 mode 都注册——
+    # 环境是客户机器分组标签，单机版「客户」视图也需要
+    router.include_router(environments_router)
 
     # 凭证管理：录入 / 轮换 / 删除（admin only；只收明文、只回元数据）
     router.include_router(credentials_router)

@@ -43,14 +43,15 @@ __all__ = [
 
 TABLE = "servers"
 
-#: 文档 §表结构 的字段顺序
-COLUMNS: tuple[str, ...] = ("id", "tenant_id", "name", "host", "port", "ssh_user", "created_at")
+#: 文档 §表结构 的字段顺序（environment_id 追加在列尾：老库迁移后与新库列序逐字一致）
+COLUMNS: tuple[str, ...] = ("id", "tenant_id", "name", "host", "port", "ssh_user", "created_at", "environment_id")
 
 #: 文档 §表结构 ``port INTEGER DEFAULT 22``
 DEFAULT_PORT = 22
 
 #: 允许通过接口修改的字段（id / tenant_id / created_at 不可改）
-EDITABLE_COLUMNS: tuple[str, ...] = ("name", "host", "port", "ssh_user")
+#: environment_id：把机器移到别的环境（租户→环境→服务器三层，卡 t_188945d0）
+EDITABLE_COLUMNS: tuple[str, ...] = ("name", "host", "port", "ssh_user", "environment_id")
 
 
 class ServerNotFound(LookupError):
@@ -80,12 +81,21 @@ def _as_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return {column: row[column] for column in COLUMNS} if row is not None else None
 
 
-def list_servers(con: sqlite3.Connection, *, tenant_id: int) -> list[dict[str, Any]]:
-    """本租户全部服务器（按 id 升序）。"""
-    rows = con.execute(
-        f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE tenant_id = ? ORDER BY id",
-        (int(tenant_id),),
-    ).fetchall()
+def list_servers(
+    con: sqlite3.Connection, *, tenant_id: int, environment_id: int | None = None
+) -> list[dict[str, Any]]:
+    """本租户全部服务器（按 id 升序）；``environment_id`` 非空时按环境过滤。
+
+    传 ``environment_id`` 只过滤本租户内挂在那个环境下的机器——跨租户的环境 id
+    与不存在的 id 一样返回空，不泄露存在性（与 :func:`get_server` 同口径）。
+    """
+    sql = f"SELECT {', '.join(COLUMNS)} FROM {TABLE} WHERE tenant_id = ?"
+    params: list[object] = [int(tenant_id)]
+    if environment_id is not None:
+        sql += " AND environment_id = ?"
+        params.append(int(environment_id))
+    sql += " ORDER BY id"
+    rows = con.execute(sql, params).fetchall()
     return [{column: row[column] for column in COLUMNS} for row in rows]
 
 
@@ -125,18 +135,46 @@ def create_server(
     name: str,
     host: str,
     ssh_user: str,
+    environment_id: int | None = None,
     port: int = DEFAULT_PORT,
     created_at: str | None = None,
 ) -> dict[str, Any]:
-    """登记一台服务器；``tenant_id`` 必须由调用方从会话里取，不接受请求体传入。"""
+    """登记一台服务器；``tenant_id`` 必须由调用方从会话里取，不接受请求体传入。
+
+    ``environment_id``：机器挂到哪个环境下（租户→环境→服务器，卡 t_188945d0）。
+    数据层允许为空（老库历史机器 / 未分组机器），**新建必须给**由接口层强制（422）；
+    传入的环境必须属于同一租户（接口层校验，这里不做——数据层只按 id 落库）。
+
+    自增主键的取回按 dialect 分支：SQLite 用 ``cur.lastrowid``；Postgres 没有
+    ``lastrowid``，靠 ``INSERT ... RETURNING id``（见 store/postgres.py PostgresCursor
+    注释）。SQLite 的既有行为逐字不变。
+    """
     if tenant_id is None:
         raise ValueError("tenant_id is required (multi-tenant isolation key)")
-    cur = con.execute(
-        "INSERT INTO servers (tenant_id, name, host, port, ssh_user, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (int(tenant_id), name, host, int(port), ssh_user, created_at or _now()),
-    )
-    created = get_server(con, tenant_id=int(tenant_id), server_id=int(cur.lastrowid or 0))
+    if con.dialect.is_sqlite:
+        cur = con.execute(
+            "INSERT INTO servers (tenant_id, name, host, port, ssh_user, created_at, environment_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(tenant_id), name, host, int(port), ssh_user,
+                created_at or _now(),
+                int(environment_id) if environment_id is not None else None,
+            ),
+        )
+        new_id = int(cur.lastrowid or 0)
+    else:
+        cur = con.execute(
+            "INSERT INTO servers (tenant_id, name, host, port, ssh_user, created_at, environment_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (
+                int(tenant_id), name, host, int(port), ssh_user,
+                created_at or _now(),
+                int(environment_id) if environment_id is not None else None,
+            ),
+        )
+        row = cur.fetchone()
+        new_id = int(row[0]) if row is not None else 0
+    created = get_server(con, tenant_id=int(tenant_id), server_id=new_id)
     if created is None:  # pragma: no cover - 插入后立刻读不到只可能是库被换掉
         raise RuntimeError("服务器写入后读取失败")
     return created

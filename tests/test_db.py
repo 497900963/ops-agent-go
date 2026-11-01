@@ -28,8 +28,12 @@ from ops_agent.config import db_path as config_db_path
 # 列顺序和新建库完全一致（见 test_migration_keeps_the_fresh_column_order）。
 EXPECTED_COLUMNS: dict[str, list[str]] = {
     "tenants": ["id", "name", "created_at"],
+    # 环境（租户→环境→服务器，卡 t_188945d0）：tenant_id 非空，name 非空，同租户唯一
+    "environments": ["id", "tenant_id", "name", "created_at"],
     "users": ["id", "username", "password_hash", "tenant_id", "created_at", "role"],
-    "servers": ["id", "tenant_id", "name", "host", "port", "ssh_user", "created_at"],
+    # servers.environment_id（卡 t_188945d0）排在最后：ALTER TABLE ADD COLUMN 补列只会追加到末尾，
+    # 这样老库迁移后的列顺序和新建库完全一致
+    "servers": ["id", "tenant_id", "name", "host", "port", "ssh_user", "created_at", "environment_id"],
     "credentials": ["id", "tenant_id", "server_id", "encrypted_blob", "created_at"],
     "tasks": [
         "id",
@@ -138,6 +142,9 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
 # 文档 §表结构 —— 外键：(子表, 子表列, 父表)
 EXPECTED_FOREIGN_KEYS: list[tuple[str, str, str]] = [
     ("users", "tenant_id", "tenants"),
+    # 环境（卡 t_188945d0）：environments.tenant_id → tenants；servers.environment_id → environments
+    ("environments", "tenant_id", "tenants"),
+    ("servers", "environment_id", "environments"),
     ("servers", "tenant_id", "tenants"),
     ("credentials", "tenant_id", "tenants"),
     ("credentials", "server_id", "servers"),
@@ -632,7 +639,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "表（16）" in out.stdout  # 表（16）：15 张业务表（含 task_servers + 4 张巡检表）+ kb_chunks
+    assert "表（17）" in out.stdout  # 表（17）：16 张业务表（含 environments + task_servers + 4 张巡检表）+ kb_chunks
 
     con = _connect(target)
     try:

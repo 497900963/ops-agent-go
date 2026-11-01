@@ -103,6 +103,7 @@ from .base import (
     Cursor,
     DataError,
     Dialect,
+    EnvironmentRepository,
     ModelConfigRepository,
     Params,
     PatrolEventRepository,
@@ -1677,6 +1678,10 @@ class PostgresStore(Store):
     # ---- 仓储 ----
 
     @property
+    def environments(self) -> EnvironmentRepository:
+        return PostgresEnvironmentRepository()
+
+    @property
     def audit_logs(self) -> AuditLogRepository:
         return PostgresAuditLogRepository()
 
@@ -1808,6 +1813,115 @@ FROM_JOINS = """
     LEFT JOIN users u   ON u.id = a.user_id
     LEFT JOIN servers s ON s.id = a.server_id
 """
+
+
+class PostgresEnvironmentRepository(EnvironmentRepository):
+    """环境仓储（Postgres）：租户→环境→服务器三层（看板卡 t_188945d0）。
+
+    全部查询带 ``tenant_id``（与 RLS 谓词同口径）；跨租户的 id 与不存在的 id 一样
+    返回空 / False。环境名查重大小写不敏感（``LOWER(name) = LOWER(?)``，Postgres
+    没有 ``COLLATE NOCASE``；与 ``tenants.name_taken`` 同口径）。读路径先
+    :meth:`StoreConnection.set_tenant`（RLS 第一道门），WHERE 只让它走索引。
+    """
+
+    @staticmethod
+    def _row(row: Any) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "tenant_id": int(row["tenant_id"]),
+            "name": row["name"],
+            "created_at": row["created_at"],
+            "servers": int(row["servers"]),
+        }
+
+    def _select_sql(self) -> str:
+        return (
+            "SELECT e.id, e.tenant_id, e.name, e.created_at, "
+            "(SELECT COUNT(*) FROM servers s "
+            " WHERE s.environment_id = e.id AND s.tenant_id = e.tenant_id) AS servers "
+            "FROM environments e"
+        )
+
+    def list_with_counts(
+        self, con: StoreConnection, *, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            f"{self._select_sql()} WHERE e.tenant_id = ? ORDER BY e.id",
+            (int(tenant_id),),
+        ).fetchall()
+        return [self._row(row) for row in rows]
+
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            f"{self._select_sql()} WHERE e.tenant_id = ? AND e.id = ?",
+            (int(tenant_id), int(environment_id)),
+        ).fetchone()
+        return None if row is None else self._row(row)
+
+    def name_taken(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        exclude_environment_id: int | None = None,
+    ) -> bool:
+        sql = "SELECT 1 FROM environments WHERE tenant_id = ? AND LOWER(name) = LOWER(?)"
+        params: list[Any] = [int(tenant_id), name]
+        if exclude_environment_id is not None:
+            sql += " AND id != ?"
+            params.append(int(exclude_environment_id))
+        return con.execute(sql, params).fetchone() is not None
+
+    def count_servers(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> int:
+        return int(
+            con.execute(
+                "SELECT COUNT(*) FROM servers WHERE tenant_id = ? AND environment_id = ?",
+                (int(tenant_id), int(environment_id)),
+            ).fetchone()[0]
+        )
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO environments (tenant_id, name, created_at) VALUES (?, ?, ?) RETURNING id",
+            (int(tenant_id), name, created_at),
+        )
+        row = cur.fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def update_name(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        environment_id: int,
+        name: str,
+    ) -> bool:
+        cur = con.execute(
+            "UPDATE environments SET name = ? WHERE tenant_id = ? AND id = ?",
+            (name, int(tenant_id), int(environment_id)),
+        )
+        return cur.rowcount > 0
+
+    def delete(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> bool:
+        cur = con.execute(
+            "DELETE FROM environments WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(environment_id)),
+        )
+        return cur.rowcount > 0
 
 
 class PostgresAuditLogRepository(AuditLogRepository):
@@ -1994,7 +2108,8 @@ class PostgresTaskRepository(TaskRepository):
     ) -> dict[str, Any] | None:
         con.set_tenant(tenant_id)
         row = con.execute(
-            "SELECT id, name, host, port, ssh_user FROM servers WHERE id = ? AND tenant_id = ?",
+            "SELECT id, name, host, port, ssh_user, environment_id "
+            "FROM servers WHERE id = ? AND tenant_id = ?",
             (int(server_id), int(tenant_id)),
         ).fetchone()
         return dict(row) if row is not None else None

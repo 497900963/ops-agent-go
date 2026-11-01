@@ -783,6 +783,78 @@ class ModelConfigRepository(ABC):
         """当前生效中那条的 id；没有生效任何模型时返回 None（合法状态）。"""
 
 
+class EnvironmentRepository(ABC):
+    """环境仓储（看板卡 t_188945d0：租户→环境→服务器三层）。
+
+    ``environments`` 是**租户作用域**表（有 ``tenant_id``，Postgres 下挂
+    ``tenant_id = current_tenant_id()`` RLS）。全部方法都带 ``tenant_id``，跨租户的
+    ``environment_id`` 与不存在的 id 一样返回空/False——不泄露存在性。
+
+    环境名在同一租户内**大小写不敏感唯一**（库里 UNIQUE 约束是大小写敏感的，
+    所以查重由 :meth:`name_taken` 兜，与 ``tenants.name_taken`` 同一口径）。
+
+    删除环境的「仍有服务器」判定由 :meth:`count_servers` 给出（调用方回 409）。
+    """
+
+    @abstractmethod
+    def list_with_counts(
+        self, con: StoreConnection, *, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        """本租户全部环境（按 id 升序），每项带 ``servers`` 台数。"""
+
+    @abstractmethod
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> dict[str, Any] | None:
+        """按 id 取一个本租户的环境（带 ``servers`` 台数）；跨租户/不存在返回 None。"""
+
+    @abstractmethod
+    def name_taken(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        exclude_environment_id: int | None = None,
+    ) -> bool:
+        """同租户下环境名是否已占用（大小写不敏感）。"""
+
+    @abstractmethod
+    def count_servers(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> int:
+        """该环境下挂着的服务器台数（按租户 + environment_id 双条件）。"""
+
+    @abstractmethod
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        created_at: str,
+    ) -> int:
+        """插入一条环境，返回新行 id。``name`` 撞租户内 UNIQUE 约束时抛
+        :class:`ConstraintViolation`（调用方通常先过 :meth:`name_taken`）。"""
+
+    @abstractmethod
+    def update_name(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        environment_id: int,
+        name: str,
+    ) -> bool:
+        """改名（带租户过滤），返回是否真的改了一行（False = 跨租户/不存在）。"""
+
+    @abstractmethod
+    def delete(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> bool:
+        """删除（带租户过滤），返回是否真的删了一行。"""
+
+
 class PatrolScheduleRepository(ABC):
     """定时巡检计划仓储（看板卡 t_79a9c7be / t_b50caf96）。
 
@@ -1106,6 +1178,10 @@ class Store(ABC):
         SQLite：BEFORE UPDATE / DELETE 触发器（触发器定义只有一份，在 :mod:`ops_agent.audit`）；
         Postgres：RLS / 触发器，下一卡补。接口层不需要知道用哪种。
         """
+
+    @property
+    @abstractmethod
+    def environments(self) -> EnvironmentRepository: ...
 
     @property
     @abstractmethod

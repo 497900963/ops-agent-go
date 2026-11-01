@@ -110,6 +110,17 @@ CREATE TABLE IF NOT EXISTS public.tenants(
     created_at TIMESTAMPTZ
 );
 
+-- 环境（租户→环境→服务器三层，看板卡 t_188945d0）：用户先建租户、再在租户下建环境。
+-- 环境必须是用户显式创建的实体，系统不代建默认环境；老库迁移后服务器的
+-- environment_id 保持 NULL（未分组），接口按「未分组」返回并提示先建环境。
+CREATE TABLE IF NOT EXISTS public.environments(
+    id         BIGSERIAL PRIMARY KEY,
+    tenant_id  BIGINT NOT NULL REFERENCES public.tenants(id),
+    name       TEXT NOT NULL,
+    created_at TIMESTAMPTZ,
+    UNIQUE(tenant_id, name)
+);
+
 -- 用户。role 只控制「管理权限」：admin 能增/改/删 用户/租户/服务器/凭证/模型配置，
 -- member 只有只读与排查能力。值域由 CHECK 在库级兜住；新号默认 member，
 -- 老库迁移时把已有账号置 admin（迁移前建的号都是运维手工建的，视同管理员）。
@@ -133,7 +144,10 @@ CREATE TABLE IF NOT EXISTS public.servers(
     -- SQLite 老库可能有 port 为 NULL 的历史行，收严会让导表脚本在迁移中断路。
     port       INTEGER DEFAULT 22,
     ssh_user   TEXT,
-    created_at TIMESTAMPTZ
+    created_at TIMESTAMPTZ,
+    -- environment_id：挂在哪个环境下（租户→环境→服务器，看板卡 t_188945d0）。
+    -- 迁移期保留可空（老库机器 environment_id 为 NULL = 未分组），新建服务器必须给。
+    environment_id BIGINT REFERENCES public.environments(id)
 );
 
 -- 凭证：只存 age 加密后的 blob（BYTEA），库里没有明文。异常文案也不回显 blob 内容。
@@ -425,6 +439,8 @@ CREATE INDEX IF NOT EXISTS idx_kb_chunks_tenant ON public.kb_chunks(tenant_id);
 -- 租户隔离在应用层是 WHERE tenant_id，每张多租户表都要有租户索引，否则每个请求都是全表扫。
 -- 名字与 SQLite 侧的 idx_* 保持同一套口径（tests 有漂移检查）。
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON public.servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_environments_tenant ON public.environments(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_servers_environment ON public.servers(environment_id);
 CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON public.credentials(tenant_id, server_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON public.tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON public.tasks(server_id);
@@ -484,7 +500,7 @@ DO $$
 DECLARE
     t TEXT;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['tenants','users','servers','credentials',
+    FOREACH t IN ARRAY ARRAY['tenants','users','servers','environments','credentials',
                              'tasks','task_steps','audit_logs','kb_chunks',
                              'tenant_models',
                              'patrol_schedules','patrol_runs','patrol_thresholds',
@@ -502,8 +518,8 @@ DECLARE
     t    TEXT;
     pred TEXT;
 BEGIN
-    -- users / servers / credentials / tasks / kb_chunks / tenant_models：标准 tenant_id 谓词
-    FOREACH t IN ARRAY ARRAY['users','servers','credentials',
+    -- users / servers / environments / credentials / tasks / kb_chunks / tenant_models：标准 tenant_id 谓词
+    FOREACH t IN ARRAY ARRAY['users','servers','environments','credentials',
                              'tasks','kb_chunks','tenant_models',
                              'patrol_schedules','patrol_runs','patrol_thresholds',
                              'patrol_events']

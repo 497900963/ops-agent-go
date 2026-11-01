@@ -28,6 +28,7 @@ from .base import (
     Cursor,
     DataError,
     Dialect,
+    EnvironmentRepository,
     ModelConfigRepository,
     Params,
     PatrolEventRepository,
@@ -49,6 +50,16 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tenants(
     id INTEGER PRIMARY KEY, name TEXT, created_at TEXT);
 
+-- 环境（租户→环境→服务器三层，看板卡 t_188945d0）：用户先建租户、再在租户下建环境。
+-- 环境必须是用户显式创建的实体，系统不代建默认环境；老库迁移后服务器的
+-- environment_id 保持 NULL（未分组），接口按「未分组」返回并提示先建环境。
+CREATE TABLE IF NOT EXISTS environments(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    name TEXT NOT NULL,
+    created_at TEXT,
+    UNIQUE(tenant_id, name));
+
 -- 用户（登录用；账号由管理员建，不做注册/OAuth）
 -- role 只控制「管理权限」：admin 能增/改/删 用户/租户/服务器/凭证，member 只有只读与排查能力
 -- （用户 2026-10-26 定）。值域由 CHECK 在库级兜住；新号默认 member，老库迁移时把已有账号置 admin
@@ -60,10 +71,14 @@ CREATE TABLE IF NOT EXISTS users(
     role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')));
 
 -- 服务器（客户的机器）
+-- environment_id：挂在哪个环境下（租户→环境→服务器，看板卡 t_188945d0）。
+-- 迁移期保留可空（老库机器 environment_id 为 NULL = 未分组），新建服务器必须给；
+-- 追加在列尾：ALTER TABLE ADD COLUMN 只会加到末尾，老库迁移后与新库列序逐字一致。
 CREATE TABLE IF NOT EXISTS servers(
     id INTEGER PRIMARY KEY, tenant_id INTEGER REFERENCES tenants(id),
     name TEXT, host TEXT, port INTEGER DEFAULT 22,
-    ssh_user TEXT, created_at TEXT);
+    ssh_user TEXT, created_at TEXT,
+    environment_id INTEGER REFERENCES environments(id));
 
 -- 凭证（加密存储，age 加密后的 blob，不存明文）
 CREATE TABLE IF NOT EXISTS credentials(
@@ -207,6 +222,8 @@ CREATE TABLE IF NOT EXISTS patrol_events(
 -- model_configs 不是多租户表（没有 tenant_id），不需要租户索引。
 -- 索引定义与 schema.sql 参考文件保持一份口径（tests/test_db.py 有漂移检查）。
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_environments_tenant ON environments(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_servers_environment ON servers(environment_id);
 CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
@@ -355,6 +372,25 @@ def _migrate_task_servers(con: StoreConnection) -> bool:
     return True
 
 
+def _migrate_servers_environment_id(con: StoreConnection) -> bool:
+    """老库升级 ``servers.environment_id``：列不存在就 ``ALTER TABLE ADD COLUMN`` 补出来。
+
+    租户→环境→服务器三层（看板卡 t_188945d0）：
+    - **只补列、不创建任何环境**：环境必须是用户显式创建的实体，系统不能悄悄造一个
+      假环境；老库服务器一律留 ``NULL``（= 未分组），接口按「未分组」返回并提示
+      「先建环境，再把这些机器分进去」；
+    - **不加 NOT NULL 约束、不重建表**：列必须可空（老库历史机器与未分组机器都是 NULL），
+      新建服务器必须给环境由接口层强制（422），这里不做库级收紧；
+    - 列已存在时什么都不做（幂等），重复 ``init-db`` 不动数据。
+
+    返回 True 表示这次真的补了列（老库升级），口径与 :func:`_migrate_users_role` 一致。
+    """
+    if "environment_id" in _columns(con.raw(), "servers"):
+        return False
+    con.execute("ALTER TABLE servers ADD COLUMN environment_id INTEGER REFERENCES environments(id)")
+    return True
+
+
 # ---------------------------------------------------------------------- 连接
 
 
@@ -480,6 +516,7 @@ class SqliteStore(Store):
             _migrate_users_role(con)
             _migrate_task_steps_server_id(con)  # 跨机器排查：task_steps.server_id
             _migrate_task_servers(con)  # 多选服务器排查：老任务按 server_id 回填 task_servers
+            _migrate_servers_environment_id(con)  # 租户→环境→服务器：servers.environment_id
             # audit_logs 的 append-only 兜底（BEFORE UPDATE/DELETE 触发器）与建表在同一处安装：
             # 只跑 `ops-agent init-db` 也必须拿到「改不动、删不掉」的库级保证，
             # 不能只在 audit 模块被调用时才补触发器。触发器定义只有一份（ops_agent.audit）。
@@ -507,6 +544,10 @@ class SqliteStore(Store):
         ensure_audit_schema(con.raw())
 
     # ---- 仓储 ----
+
+    @property
+    def environments(self) -> EnvironmentRepository:
+        return SqliteEnvironmentRepository()
 
     @property
     def audit_logs(self) -> AuditLogRepository:
@@ -686,6 +727,115 @@ class SqliteAuditLogRepository(AuditLogRepository):
         return options
 
 
+class SqliteEnvironmentRepository(EnvironmentRepository):
+    """环境仓储（SQLite）：租户→环境→服务器三层（看板卡 t_188945d0）。
+
+    全部查询带 ``tenant_id``；跨租户的 id 与不存在的 id 一样返回空 / False。
+    环境名查重大小写不敏感（``COLLATE NOCASE``，与 ``tenants.name_taken`` 同口径）。
+    """
+
+    @staticmethod
+    def _row(row: Any) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "tenant_id": int(row["tenant_id"]),
+            "name": row["name"],
+            "created_at": row["created_at"],
+            "servers": int(row["servers"]),
+        }
+
+    def _select_sql(self) -> str:
+        return (
+            "SELECT e.id, e.tenant_id, e.name, e.created_at, "
+            "(SELECT COUNT(*) FROM servers s "
+            " WHERE s.environment_id = e.id AND s.tenant_id = e.tenant_id) AS servers "
+            "FROM environments e"
+        )
+
+    def list_with_counts(
+        self, con: StoreConnection, *, tenant_id: int
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            f"{self._select_sql()} WHERE e.tenant_id = ? ORDER BY e.id",
+            (int(tenant_id),),
+        ).fetchall()
+        return [self._row(row) for row in rows]
+
+    def find(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> dict[str, Any] | None:
+        row = con.execute(
+            f"{self._select_sql()} WHERE e.tenant_id = ? AND e.id = ?",
+            (int(tenant_id), int(environment_id)),
+        ).fetchone()
+        return None if row is None else self._row(row)
+
+    def name_taken(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        exclude_environment_id: int | None = None,
+    ) -> bool:
+        sql = (
+            "SELECT 1 FROM environments WHERE tenant_id = ? AND name = ? COLLATE NOCASE"
+        )
+        params: list[Any] = [int(tenant_id), name]
+        if exclude_environment_id is not None:
+            sql += " AND id != ?"
+            params.append(int(exclude_environment_id))
+        return con.execute(sql, params).fetchone() is not None
+
+    def count_servers(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> int:
+        return int(
+            _scalar(
+                con,
+                "SELECT COUNT(*) FROM servers WHERE tenant_id = ? AND environment_id = ?",
+                (int(tenant_id), int(environment_id)),
+            )
+        )
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        created_at: str,
+    ) -> int:
+        cur = con.execute(
+            "INSERT INTO environments (tenant_id, name, created_at) VALUES (?, ?, ?)",
+            (int(tenant_id), name, created_at),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update_name(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        environment_id: int,
+        name: str,
+    ) -> bool:
+        cur = con.execute(
+            "UPDATE environments SET name = ? WHERE tenant_id = ? AND id = ?",
+            (name, int(tenant_id), int(environment_id)),
+        )
+        return cur.rowcount > 0
+
+    def delete(
+        self, con: StoreConnection, *, tenant_id: int, environment_id: int
+    ) -> bool:
+        cur = con.execute(
+            "DELETE FROM environments WHERE tenant_id = ? AND id = ?",
+            (int(tenant_id), int(environment_id)),
+        )
+        return cur.rowcount > 0
+
+
 class SqliteTaskRepository(TaskRepository):
     """任务仓储（SQLite）：任务列表页 + 「发起排查」两条路径。
 
@@ -722,7 +872,8 @@ class SqliteTaskRepository(TaskRepository):
         self, con: StoreConnection, *, tenant_id: int, server_id: int
     ) -> dict[str, Any] | None:
         row = con.execute(
-            "SELECT id, name, host, port, ssh_user FROM servers WHERE id = ? AND tenant_id = ?",
+            "SELECT id, name, host, port, ssh_user, environment_id "
+            "FROM servers WHERE id = ? AND tenant_id = ?",
             (int(server_id), tenant_id),
         ).fetchone()
         return dict(row) if row is not None else None

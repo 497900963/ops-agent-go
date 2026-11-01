@@ -57,6 +57,10 @@ def _clean_text(value: str, *, label: str, allow_space: bool = False) -> str:
 class ServerCreate(BaseModel):
     """新增服务器。``port`` 缺省即文档里的 22。
 
+    ``environment_id`` **必填**（卡 t_188945d0：租户→环境→服务器，机器必须挂在某个
+    环境上，缺失 → 422 并提示要选环境）；环境必须属于这台机器的归属租户（single 模式
+    按请求体 ``tenant_id``，否则按会话租户），否则 404。
+
     ``tenant_id`` 只在 **single** 模式下有意义（卡 t_09a5f9f6）：单机版「新增服务器」
     按所选客户归属时由前端随请求体送来，可选；``server`` 模式下后端会拒绝请求体里的
     ``tenant_id``（见 :func:`create_server`），归属一律取会话租户。
@@ -68,6 +72,7 @@ class ServerCreate(BaseModel):
     host: str = Field(..., min_length=1, max_length=255, description="主机名或 IP")
     port: int = Field(DEFAULT_PORT, ge=1, le=65535, description="SSH 端口，默认 22")
     ssh_user: str = Field(..., min_length=1, max_length=64, description="SSH 登录用户")
+    environment_id: int = Field(..., ge=1, description="环境 id（机器挂到哪个环境下，必填）")
     tenant_id: int | None = Field(
         None,
         description="仅 single 模式：按所选客户归属；server 模式后端拒绝请求体里的这个字段",
@@ -90,7 +95,12 @@ class ServerCreate(BaseModel):
 
 
 class ServerUpdate(BaseModel):
-    """局部更新：只改给出的字段，没给的保持原值。"""
+    """局部更新：只改给出的字段，没给的保持原值。
+
+    ``environment_id``：把机器移到别的环境（卡 t_188945d0）；目标环境必须属于本租户，
+    否则 404。传 ``null`` 会被后端 400 拒绝——迁移期「未分组」只属于老库历史机器，
+    新机器不能通过这里退回未分组（要挪就挪到另一个真实环境）。
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -98,6 +108,7 @@ class ServerUpdate(BaseModel):
     host: str | None = Field(None, min_length=1, max_length=255)
     port: int | None = Field(None, ge=1, le=65535)
     ssh_user: str | None = Field(None, min_length=1, max_length=64)
+    environment_id: int | None = Field(None, ge=1, description="移到哪个环境（必须属于本租户）")
 
     @field_validator("name")
     @classmethod
@@ -156,6 +167,21 @@ def _not_found(server_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"服务器不存在：id={server_id}")
 
 
+def _environment_in_tenant(
+    con: store.StoreConnection, *, tenant_id: int, environment_id: int
+) -> bool:
+    """环境是否属于这个租户（新建/移动服务器的归属校验）。
+
+    跨租户的环境 id 与不存在的 id 一样返回 False——归属错误对外就是 404，
+    不区分「环境存在但不属于你」与「环境不存在」。
+    """
+    row = con.execute(
+        "SELECT 1 FROM environments WHERE tenant_id = ? AND id = ?",
+        (int(tenant_id), int(environment_id)),
+    ).fetchone()
+    return row is not None
+
+
 def _find_duplicate(
     con: store.StoreConnection,
     *,
@@ -203,16 +229,22 @@ def _scope(items: list[dict[str, Any]], scope: list[int] | None) -> list[dict[st
 # ------------------------------------------------------------------------ 接口
 
 
-@router.get("", summary="服务器列表（仅本租户；server 版再按角色授权过滤）")
-def list_servers(user: auth.SessionUser = Depends(auth.current_user)) -> dict[str, object]:
+@router.get("", summary="服务器列表（仅本租户；server 版再按角色授权过滤；可按环境过滤）")
+def list_servers(
+    environment_id: int | None = Query(None, ge=1, description="只看某个环境下的机器"),
+    user: auth.SessionUser = Depends(auth.current_user),
+) -> dict[str, object]:
     """本租户的服务器。
 
     server 版在租户隔离之上再叠一层角色授权：admin 隐含全部，member 只看
     ``role_servers`` 授权给它的机器；single 版完全不按角色过滤。
+
+    ``environment_id`` 非空时按环境过滤（只在本租户内取，跨租户的环境 id 与不存在的
+    环境 id 一样返回空，不泄露存在性）。
     """
     tenant = tenant_id(user)
     with _connection(user) as con:
-        items = servers.list_servers(con, tenant_id=tenant)
+        items = servers.list_servers(con, tenant_id=tenant, environment_id=environment_id)
         scope = roles.server_scope(con, user)
     visible = _scope(items, scope)
     return {"servers": visible, "count": len(visible)}
@@ -253,6 +285,13 @@ def create_server(
         dup = _find_duplicate(con, tenant_id=owner, host=payload.host, port=payload.port)
         if dup is not None:
             raise _duplicate_conflict(dup)
+        # 环境必须属于这台机器的归属租户（卡 t_188945d0）：环境不存在或不属于该租户
+        # 都是 404——不泄露「这个环境存在但不属于这个客户」。
+        if not _environment_in_tenant(con, tenant_id=owner, environment_id=payload.environment_id):
+            raise HTTPException(
+                status_code=404,
+                detail=f"环境不存在：id={payload.environment_id}（环境必须属于该客户；请先建环境）",
+            )
         created = servers.create_server(
             con,
             tenant_id=owner,
@@ -260,6 +299,7 @@ def create_server(
             host=payload.host,
             port=payload.port,
             ssh_user=payload.ssh_user,
+            environment_id=payload.environment_id,
         )
     return {"server": created}
 
@@ -309,6 +349,13 @@ def update_server(
             )
             if dup is not None:
                 raise _duplicate_conflict(dup)
+        # 移动机器到别的环境（卡 t_188945d0）：目标环境必须属于本租户，否则 404
+        if "environment_id" in changes and changes["environment_id"] is not None:
+            if not _environment_in_tenant(con, tenant_id=tenant, environment_id=int(changes["environment_id"])):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"环境不存在：id={changes['environment_id']}（环境必须属于该客户；请先建环境）",
+                )
         try:
             updated = servers.update_server(con, tenant_id=tenant, server_id=server_id, changes=changes)
         except servers.ServerNotFound:

@@ -582,6 +582,23 @@ def _ensure_model_configured() -> None:
         raise HTTPException(status_code=409, detail=MODEL_REQUIRED_DETAIL)
 
 
+def _ensure_same_environment(targets: list[dict[str, Any]]) -> None:
+    """一次排查只能选同一环境的机器（看板卡 t_188945d0：租户→环境→服务器）。
+
+    多台机器必须挂在同一个环境下（``environment_id`` 相同）；「未分组」（NULL）的
+    老库机器彼此算同一组（都是未分组），但**未分组与已分组不能混选**——NULL 与任何
+    具体环境 id 都是跨环境。客户级排查（引擎自己选机器）不走这里。
+
+    ``environment_id`` 为 NULL 的机器（老库历史数据）与具体环境 id 混选时，
+    ``{None, 5}`` 的集合大小是 2 → 400。
+    """
+    if len(targets) < 2:
+        return  # 单台机器（或空）天然同一环境
+    environment_ids = {int(t["environment_id"]) if t["environment_id"] is not None else None for t in targets}
+    if len(environment_ids) > 1:
+        raise HTTPException(status_code=400, detail="一次排查只能选同一环境的机器")
+
+
 def _preflight_targets(
     con: store.StoreConnection,
     *,
@@ -617,6 +634,7 @@ def _preflight_targets(
                 # 未授权与不存在同一个 404：不告诉调用方「这台机器存在，只是你没权限」
                 raise HTTPException(status_code=404, detail=f"服务器不存在：{sid}")
             targets.append(server)
+        _ensure_same_environment(targets)  # 一次排查只能选同一环境的机器（卡 t_188945d0）
         return targets
     if server_id is not None:
         repo = store.get_store().tasks
