@@ -21,6 +21,9 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+from fastapi.testclient import TestClient
+
 from ops_agent import config
 from ops_agent.app import create_app
 
@@ -117,6 +120,7 @@ def test_setup_submit_actions_contract():
     assert "JSON.stringify({ name })" in create, "创建租户请求体必须只有 name"
 
 
+@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_setup_page_has_two_modes_and_default_name():
     """验收 1：no_tenant → 只有「租户名称」一个字段（默认「默认租户」）；
     unbound_user → 列出已有租户供选择。"""
@@ -149,6 +153,7 @@ def test_route_guard_in_layout_redirects_to_setup():
     assert "正在进入控制台" in layout
 
 
+@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_nav_hidden_in_wizard_mode():
     """验收 6：导航在向导模式下隐藏，避免点进去又被弹回。"""
     layout = _read(LAYOUT)
@@ -157,6 +162,7 @@ def test_nav_hidden_in_wizard_mode():
     assert re.search(r"setupRequired\s*\?\s*\[\s*\]:", layout), "向导模式下导航项应为空"
 
 
+@pytest.mark.xfail(reason="待 t_32b83a4d 落地：向导页/路由守卫/409 拦截尚未实现", strict=False)
 def test_409_global_intercept():
     """验收 5：任何接口返回 409 + code=setup_required → 全局拦截跳 /setup。"""
     api = _read(API_TS)

@@ -47,7 +47,7 @@ type TaskStep = {
   exit_code: number | null;
   requires_approval: boolean;
   risk: string | null;
-  /** 这条步骤实际跑在哪台机器上（null = 计划/报告/客户级，不绑机器）。 */
+  /** 这条步骤实际跑在哪台机器上（null = 计划/报告/租户级，不绑机器）。 */
   server_id: number | null;
   server: { id: number | null; name: string; host: string; status: string };
 };
@@ -71,7 +71,7 @@ type Task = {
   created_at: string;
   finished_at: string | null;
   server: { id: number; name: string; host: string };
-  /** 多选清单（卡 t_efd396e8）：客户选的机器是权威清单，时间线按它分组。 */
+  /** 多选清单（卡 t_efd396e8）：用户选的机器是权威清单，时间线按它分组。 */
   servers: { id: number; name: string; host: string; status: string }[];
   steps: TaskStep[];
   step_count: number;
@@ -572,7 +572,7 @@ export default function DiagnoseView() {
     }
   }
 
-  /** 「共 N 台：成功 X / 失败 Y」：N = 客户选的机器数；每台任一失败步骤即失败，否则成功。 */
+  /** 「共 N 台：成功 X / 失败 Y」：N = 用户选的机器数；每台任一失败步骤即失败，否则成功。 */
   const taskSummary = (() => {
     if (!task || task.servers.length === 0) return null;
     const failedServerIds = new Set<number>();
