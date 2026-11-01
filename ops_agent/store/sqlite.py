@@ -223,7 +223,8 @@ CREATE TABLE IF NOT EXISTS patrol_events(
 -- 索引定义与 schema.sql 参考文件保持一份口径（tests/test_db.py 有漂移检查）。
 CREATE INDEX IF NOT EXISTS idx_servers_tenant ON servers(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_environments_tenant ON environments(tenant_id);
-CREATE INDEX IF NOT EXISTS idx_servers_environment ON servers(environment_id);
+-- idx_servers_environment 不在这里建：老库此刻 servers 还没有 environment_id 列，
+-- 由 _migrate_servers_environment_id 在 ALTER TABLE 之后补建（见该函数）。
 CREATE INDEX IF NOT EXISTS idx_credentials_tenant_server ON credentials(tenant_id, server_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_tenant ON tasks(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_server ON tasks(server_id);
@@ -386,8 +387,14 @@ def _migrate_servers_environment_id(con: StoreConnection) -> bool:
     返回 True 表示这次真的补了列（老库升级），口径与 :func:`_migrate_users_role` 一致。
     """
     if "environment_id" in _columns(con.raw(), "servers"):
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_servers_environment ON servers(environment_id)"
+        )
         return False
     con.execute("ALTER TABLE servers ADD COLUMN environment_id INTEGER REFERENCES environments(id)")
+    # 索引必须在这之后建：基础脚本在老库上跑时 servers 还没有这一列，
+    # 放在脚本里会让升级直接崩在 "no such column: environment_id"（2026-11-01 实测）。
+    con.execute("CREATE INDEX IF NOT EXISTS idx_servers_environment ON servers(environment_id)")
     return True
 
 
