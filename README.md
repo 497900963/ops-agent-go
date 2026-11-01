@@ -117,7 +117,7 @@ curl -sI http://127.0.0.1:8000/ | head -1      # HTTP/1.1 200 OK
 
 运行期依赖：`fastapi` + `uvicorn`（Web 层）、`sqlite-vec`（向量扩展，知识库用）、
 `sentence-transformers` + `numpy`（embedding；模型在第一次用到知识库时才加载，`serve` 启动不加载）、
-`pyrage`（age 加密；凭证明文只以密文形式进库，见 [凭证加密保管](#凭证加密保管credentialsage-密文库里没有明文)）。
+`pyrage`（age 加密；凭证明文只以密文形式进库，见 [凭证加密保管](#凭证加密保管-credentials-age-密文-库里没有明文)）。
 数据库是 Python 标准库 `sqlite3`；**不需要 Postgres / Redis / pgvector，也不需要 Node 常驻进程**。
 
 安装体积注意（实测干净 venv）：体积大头是 `torch`。PyPI 上那份自带 CUDA 运行时，

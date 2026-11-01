@@ -1,0 +1,1197 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ops-agent · 项目说明</title>
+<style>
+:root{
+  --bg:#f6f8fb; --panel:#ffffff; --ink:#16202f; --muted:#5b6b82;
+  --line:#e3e8f0; --accent:#2f6bff; --accent-soft:#eaf0ff;
+  --code-bg:#0f172a; --code-ink:#e6edf7; --ok:#12a150; --warn:#b45309;
+  --radius:14px; --maxw:1180px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:var(--bg);color:var(--ink);
+  font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+
+/* ---------- hero ---------- */
+.hero{
+  background:radial-gradient(1200px 400px at 20% -10%,#1d3a7a 0%,transparent 60%),
+             linear-gradient(135deg,#0b1220 0%,#111c33 55%,#0d1729 100%);
+  color:#eaf1ff;padding:56px 28px 44px;
+}
+.hero-in{max-width:var(--maxw);margin:0 auto;display:flex;gap:36px;align-items:flex-start;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:14px}
+.bars{display:flex;gap:4px;align-items:flex-end;height:34px}
+.bars i{display:block;width:7px;border-radius:3px;background:linear-gradient(180deg,#6ea8ff,#2f6bff)}
+.bars i:nth-child(1){height:18px;opacity:.75}
+.bars i:nth-child(2){height:34px}
+.bars i:nth-child(3){height:25px;opacity:.9}
+.hero h1{margin:0;font-size:30px;letter-spacing:-.4px}
+.hero .ver{
+  font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+  background:rgba(110,168,255,.16);color:#9fc2ff;border:1px solid rgba(110,168,255,.35);
+  padding:5px 9px;border-radius:999px;margin-left:4px;vertical-align:middle;
+}
+.hero p.lead{margin:14px 0 0;color:#a9bcd8;max-width:640px}
+.stats{display:flex;gap:14px;flex-wrap:wrap;margin-top:26px}
+.stat{
+  background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.1);
+  border-radius:12px;padding:12px 16px;min-width:132px;
+}
+.stat b{display:block;font-size:20px;letter-spacing:-.3px}
+.stat span{font-size:12px;color:#93a7c4}
+
+/* ---------- layout ---------- */
+.shell{max-width:var(--maxw);margin:0 auto;display:grid;grid-template-columns:262px 1fr;gap:34px;padding:34px 28px 80px}
+@media (max-width:920px){.shell{grid-template-columns:1fr;padding:22px 16px 60px}.sidebar{position:static!important;max-height:none!important}}
+
+.sidebar{position:sticky;top:22px;align-self:start;max-height:calc(100vh - 44px);overflow:auto}
+.sidebar h2{
+  font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);
+  margin:0 0 10px;font-weight:700;
+}
+.sidebar ul{list-style:none;margin:0;padding:0;border-left:2px solid var(--line)}
+.sidebar li a{
+  display:flex;gap:8px;align-items:center;padding:6px 12px;font-size:13.5px;color:#42536b;
+  border-left:2px solid transparent;margin-left:-2px;line-height:1.45;
+}
+.sidebar li a:hover{color:var(--accent);background:var(--accent-soft);text-decoration:none}
+.sidebar li a.active{color:var(--accent);border-left-color:var(--accent);background:var(--accent-soft);font-weight:600}
+.toc-dot{width:5px;height:5px;border-radius:50%;background:#c3cfe2;flex:none}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:30px 34px}
+@media (max-width:640px){.card{padding:20px 18px;border-radius:12px}}
+
+/* ---------- typography ---------- */
+.card h1{font-size:26px;margin:.2em 0 .6em;letter-spacing:-.3px}
+.card h2{
+  font-size:21px;margin:2.1em 0 .7em;padding-bottom:.42em;border-bottom:1px solid var(--line);
+  letter-spacing:-.2px;scroll-margin-top:20px;
+}
+.card h2:first-of-type{margin-top:.8em}
+.card h3{font-size:16.5px;margin:1.7em 0 .5em;scroll-margin-top:20px}
+.card p{margin:.75em 0}
+.card ul,.card ol{padding-left:1.35em;margin:.7em 0}
+.card li{margin:.3em 0}
+.card blockquote{
+  margin:1.1em 0;padding:12px 16px;border-left:3px solid var(--accent);
+  background:var(--accent-soft);border-radius:0 10px 10px 0;color:#2b3d57;
+}
+.card blockquote p{margin:.25em 0}
+.card hr{border:0;border-top:1px solid var(--line);margin:2.2em 0}
+
+/* ---------- code ---------- */
+code{
+  font:13.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  background:#eef2f9;color:#1f3350;padding:.15em .42em;border-radius:6px;
+  border:1px solid #e2e8f2;word-break:break-word;
+}
+pre{
+  background:var(--code-bg);color:var(--code-ink);border-radius:12px;
+  padding:16px 18px;overflow:auto;margin:1.1em 0;border:1px solid #1c2942;
+  box-shadow:0 6px 20px rgba(15,23,42,.14);
+}
+pre code{background:none;border:0;color:inherit;padding:0;font-size:13px;white-space:pre}
+
+/* ---------- table ---------- */
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:14px;display:block;overflow:auto}
+th,td{border:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+th{background:#f2f6fd;font-weight:600;white-space:nowrap}
+tbody tr:nth-child(even){background:#fbfcfe}
+
+/* ---------- 数据模型图 ---------- */
+.model{margin:8px 0 26px;padding:22px;border:1px dashed #cfdbee;border-radius:12px;background:linear-gradient(180deg,#fbfdff,#f4f8ff)}
+.model .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:6px 0}
+.node{padding:10px 16px;border-radius:10px;background:#fff;border:1px solid #cfdbee;font-weight:600;font-size:14px;box-shadow:0 1px 2px rgba(16,32,64,.04)}
+.node.t{border-color:#9db9ff;background:#eef4ff;color:#1d4ed8}
+.node.e{border-color:#b7e4c7;background:#eefbf3;color:#12784a}
+.node.s{border-color:#f3d5a5;background:#fff8ec;color:#8a5a12}
+.arrow{color:#93a7c4;font-size:18px}
+.model small{display:block;color:var(--muted);margin-top:10px;font-size:12.5px}
+
+/* ---------- misc ---------- */
+.top{position:fixed;right:22px;bottom:22px;width:42px;height:42px;border-radius:50%;
+  background:#fff;border:1px solid var(--line);box-shadow:0 6px 18px rgba(16,32,64,.12);
+  display:grid;place-items:center;color:var(--accent);cursor:pointer;font-size:16px}
+footer{max-width:var(--maxw);margin:0 auto;padding:0 28px 40px;color:var(--muted);font-size:12.5px}
+@media print{.sidebar,.top{display:none}.shell{grid-template-columns:1fr;padding:0}.card{border:0}body{background:#fff}}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="hero-in">
+    <div style="flex:1;min-width:280px">
+      <div class="brand">
+        <div class="bars"><i></i><i></i><i></i></div>
+        <h1>ops-agent <span class="ver">v0.1.2</span></h1>
+      </div>
+      <p class="lead">
+        AI 运维排查平台：连上客户的服务器，按白名单执行只读命令、收集证据、生成可追溯的报告。
+        两种形态——运维电脑上单机装一套，或客户内网 Docker 部署一套。
+      </p>
+      <div class="stats">
+        <div class="stat"><b>17</b><span>张表（含向量表）</span></div>
+        <div class="stat"><b>2</b><span>种部署形态</span></div>
+        <div class="stat"><b>3</b><span>层安全：白名单 / 审批 / 脱敏</span></div>
+        <div class="stat"><b>1478</b><span>条测试通过</span></div>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="shell">
+  <nav class="sidebar">
+    <h2>目录</h2>
+    <ul>
+<li><a href="#一键安装-macos-linux-wsl-windows"><span class="toc-dot"></span>一键安装（macOS / Linux / WSL / Windows）</a></li>
+<li><a href="#手动安装-不走安装器"><span class="toc-dot"></span>手动安装（不走安装器）</a></li>
+<li><a href="#部署-sqlite-模式"><span class="toc-dot"></span>部署（SQLite 模式）</a></li>
+<li><a href="#一个进程提供的路由"><span class="toc-dot"></span>一个进程提供的路由</a></li>
+<li><a href="#前端-next-js-static-export"><span class="toc-dot"></span>前端（Next.js static export）</a></li>
+<li><a href="#服务器部署-sqlite-systemd-一条命令"><span class="toc-dot"></span>服务器部署（SQLite + systemd，一条命令）</a></li>
+<li><a href="#docker-部署-服务器版"><span class="toc-dot"></span>Docker 部署（服务器版）</a></li>
+<li><a href="#登录与会话-账号由管理员建"><span class="toc-dot"></span>登录与会话（账号由管理员建）</a></li>
+<li><a href="#服务器管理-servers-增-删-改-查"><span class="toc-dot"></span>服务器管理（servers：增 / 删 / 改 / 查）</a></li>
+<li><a href="#凭证加密保管-credentials-age-密文-库里没有明文"><span class="toc-dot"></span>凭证加密保管（credentials：age 密文，库里没有明文）</a></li>
+<li><a href="#总览-服务器卡片-待处理告警"><span class="toc-dot"></span>总览（服务器卡片 + 待处理告警）</a></li>
+<li><a href="#审计日志-append-only-只插不改"><span class="toc-dot"></span>审计日志（append-only：只插不改）</a></li>
+<li><a href="#知识库-rag-sqlite-vec-多语言-embedding"><span class="toc-dot"></span>知识库（RAG：sqlite-vec + 多语言 embedding）</a></li>
+<li><a href="#包结构"><span class="toc-dot"></span>包结构</a></li>
+<li><a href="#文档"><span class="toc-dot"></span>文档</a></li>
+<li><a href="#开发"><span class="toc-dot"></span>开发</a></li>
+    </ul>
+  </nav>
+  <main class="card">
+
+<div class="model">
+  <div class="row">
+    <span class="node t">租户</span><span class="arrow">→</span>
+    <span class="node e">环境</span><span class="arrow">→</span>
+    <span class="node s">服务器</span>
+  </div>
+  <div class="row" style="font-size:13px;color:#42536b">
+    <span>客户公司 · 顶栏切换，整个空间跟着换</span>
+    <span style="color:#c3cfe2">|</span>
+    <span>生产 / 测试 / CRM / ERP · 用户自己建，系统不代建</span>
+    <span style="color:#c3cfe2">|</span>
+    <span>必须先有环境才能加机器</span>
+  </div>
+  <small>一次排查只能选同一环境里的机器；老库升级不造默认环境，历史机器归「未分组」等你归位。</small>
+</div>
+
+<h1 id="ops-agent">ops-agent</h1>
+<p>运维垂直 Agent：界面 + 知识库 + 排查执行能力。MVP 走 SQLite 模式，前后端合一、单进程部署。</p>
+<h2 id="一键安装-macos-linux-wsl-windows">一键安装（macOS / Linux / WSL / Windows）</h2>
+<p>当前部署在 Oracle 服务器：</p>
+<ul>
+<li>页面：<code>https://wworacle.ccwu.cc:8443/ops-agent/</code></li>
+<li>API 文档：<code>https://wworacle.ccwu.cc:8443/opsapi/docs</code></li>
+</ul>
+<p>macOS / Linux / WSL：</p>
+<pre><code class="language-bash">curl -fsSL https://wworacle.ccwu.cc:8443/ops-agent/install.sh | bash
+</code></pre>
+<p>Windows PowerShell：</p>
+<pre><code class="language-powershell">irm https://wworacle.ccwu.cc:8443/ops-agent/install.ps1 | iex
+</code></pre>
+<blockquote>
+<p>443 端口已被服务器上的 Xray 占用，所以 ops-agent 走 8443；80 端口的
+<code>/ops-agent/</code> 会自动 301 到 8443。GitHub Release 地址只有在仓库公开时才可匿名下载。</p>
+</blockquote>
+<p>安装器会：缺 <code>uv</code> 就装 <code>uv</code> → <code>uv tool install</code> 最新 wheel → <code>init-db</code> →
+创建 <code>admin</code> 用户。密码默认在终端交互输入两次；也可以提前用
+<code>OPS_AGENT_ADMIN_PASSWORD</code> 注入。页面（<code>ops_agent/static</code>）随 wheel 分发，
+运行期不需要 Node。装完直接：</p>
+<pre><code class="language-bash">ops-agent serve
+</code></pre>
+<p>然后打开 <code>http://127.0.0.1:8000</code>。已有 <code>admin</code> 不会重置密码；没有终端且没设
+<code>OPS_AGENT_ADMIN_PASSWORD</code> 时安装器会跳过创建，并打印手动 <code>create-user</code> 命令。
+<code>create-user</code> 不传 <code>--tenant-id</code> 时用户没有租户；要租户隔离，先按下文建 <code>tenants</code>
+再传 <code>--tenant-id 1</code>，或安装时设置 <code>OPS_AGENT_ADMIN_TENANT_ID=1</code>。</p>
+<p>说明：</p>
+<ul>
+<li>这个安装器只装 <strong>用户级 CLI</strong>，不自动启动、不注册 systemd/launchd；Linux 服务器常驻仍用
+<a href="deploy/install.sh">deploy/install.sh</a>。</li>
+<li>非交互创建 admin（密码会进环境变量，适合 CI；不要写进 shell history）：
+<code>curl -fsSL https://.../install.sh | OPS_AGENT_ADMIN_PASSWORD='...' bash</code>。
+Windows：先 <code>$env:OPS_AGENT_ADMIN_PASSWORD=&quot;...&quot;</code>，再 <code>irm .../install.ps1 | iex</code>。</li>
+<li>不想自动建号：Unix 加 <code>--no-admin</code>，或设置 <code>OPS_AGENT_NO_ADMIN=1</code>；Windows 设置
+<code>$env:OPS_AGENT_NO_ADMIN=&quot;1&quot;</code>。</li>
+<li>发布 <code>v*</code> tag 时 <code>.github/workflows/release.yml</code> 会构建 wheel、生成 <code>SHA256SUMS</code>，
+并把 <code>install.sh</code> / <code>install.ps1</code> 一起上传到 GitHub Release。首次使用先推 tag
+（<code>git tag v0.1.0 &amp;&amp; git push origin v0.1.0</code>），等 Actions 完成后
+<code>releases/latest/download/...</code> 才可用。</li>
+<li>换成自己的域名时，把两个脚本放到 <code>https://你的域名/ops-agent/install.sh</code> 和
+<code>/ops-agent/install.ps1</code> 即可；wheel 在别处时用 <code>OPS_AGENT_BASE_URL</code> + <code>OPS_AGENT_VERSION</code>
+覆盖下载地址。</li>
+<li>release 还没发布时，可以先用本地 wheel 测试：
+<code>OPS_AGENT_WHEEL=dist/ops_agent-0.1.0-py3-none-any.whl bash install.sh --no-init</code>。</li>
+<li>当前仓库没有 <code>web/</code> 时 <code>/</code> 是占位页；有前端工程时先 <code>./scripts/build_web.sh</code> 再 <code>uv build</code>，
+静态产物会随 wheel 分发。</li>
+</ul>
+<p>自己的域名入口（把两个脚本放到对应路径即可）：</p>
+<pre><code class="language-text"># macOS / Linux / WSL
+curl -fsSL https://你的域名/ops-agent/install.sh | bash
+
+# Windows PowerShell
+irm https://你的域名/ops-agent/install.ps1 | iex
+</code></pre>
+<p>不想走 GitHub API（或网络受限）时固定版本：</p>
+<pre><code class="language-bash">curl -fsSL https://你的域名/ops-agent/install.sh | OPS_AGENT_VERSION=0.1.0 bash
+# wheel 也自托管时再加：
+# curl -fsSL https://你的域名/ops-agent/install.sh | \
+#   OPS_AGENT_BASE_URL=https://你的域名/ops-agent OPS_AGENT_VERSION=0.1.0 bash
+</code></pre>
+<p>Windows 对应：<code>$env:OPS_AGENT_VERSION=&quot;0.1.0&quot;; irm https://你的域名/ops-agent/install.ps1 | iex</code>。</p>
+<h2 id="手动安装-不走安装器">手动安装（不走安装器）</h2>
+<pre><code class="language-bash">uv venv .venv &amp;&amp; source .venv/bin/activate     # 干净环境先建虚拟环境
+
+# 1) 安装（--torch-backend=cpu：只装 CPU 版 torch，见下方「安装体积注意」）
+uv pip install --torch-backend=cpu ops-agent
+
+# 2) 建库建表（7 张业务表 + kb_chunks 向量表 + WAL，幂等，可重复执行）
+ops-agent init-db
+
+# 3) 起服务（一个 uvicorn 进程：/ 出页面，/opsapi/ 出接口）
+ops-agent serve                                # 默认 http://127.0.0.1:8000/
+</code></pre>
+<p>开发态（改代码即时生效）用 <code>uv pip install --torch-backend=cpu -e &quot;.[dev]&quot;</code>；只想跑构建好的包用
+<code>uv tool install --torch-backend=cpu ./dist/ops_agent-0.1.0-py3-none-any.whl</code>。</p>
+<p>冒烟检查：</p>
+<pre><code class="language-bash">curl -s http://127.0.0.1:8000/opsapi/health    # {&quot;status&quot;:&quot;ok&quot;,&quot;service&quot;:&quot;ops-agent&quot;,&quot;version&quot;:&quot;0.1.0&quot;}
+curl -sI http://127.0.0.1:8000/ | head -1      # HTTP/1.1 200 OK
+</code></pre>
+<blockquote>
+<p><code>uv pip install ops-agent</code> 是发布到包索引后的形态（<strong>当前 PyPI 上还没有这个包，直接跑会 404</strong>）。
+<strong>在发布之前</strong>，等价的两条安装路径（都装同一个包、同一条 <code>ops-agent</code> 命令）：</p>
+<pre><code class="language-bash">uv pip install &quot;git+ssh://git@github.com:497900963/ops-agent.git@main&quot;   # 从仓库直装
+uv build &amp;&amp; uv pip install dist/ops_agent-0.1.0-py3-none-any.whl        # 从 wheel 装
+</code></pre>
+<p>装完 <code>ops-agent --version</code> 应打印 <code>ops-agent 0.1.0</code>。</p>
+</blockquote>
+<p>运行期依赖：<code>fastapi</code> + <code>uvicorn</code>（Web 层）、<code>sqlite-vec</code>（向量扩展，知识库用）、
+<code>sentence-transformers</code> + <code>numpy</code>（embedding；模型在第一次用到知识库时才加载，<code>serve</code> 启动不加载）、
+<code>pyrage</code>（age 加密；凭证明文只以密文形式进库，见 <a href="#%E5%87%AD%E8%AF%81%E5%8A%A0%E5%AF%86%E4%BF%9D%E7%AE%A1-credentials-age-%E5%AF%86%E6%96%87-%E5%BA%93%E9%87%8C%E6%B2%A1%E6%9C%89%E6%98%8E%E6%96%87">凭证加密保管</a>）。
+数据库是 Python 标准库 <code>sqlite3</code>；<strong>不需要 Postgres / Redis / pgvector，也不需要 Node 常驻进程</strong>。</p>
+<p>安装体积注意（实测干净 venv）：体积大头是 <code>torch</code>。PyPI 上那份自带 CUDA 运行时，
+<strong>5.4 GB / 1 分 14 秒</strong>；PyTorch 官方的 CPU wheel 只要 <strong>978 MB / 18 秒</strong>
+（装完 <code>uv tool</code> 环境 <code>du -sh</code> 约 983M）。三个安装器
+（<code>install.sh</code> / <code>install.ps1</code> / <code>deploy/install.sh</code>）<strong>默认都装 CPU 版</strong>，
+GPU 机器才需要退出默认值：</p>
+<pre><code class="language-bash"># 装 CUDA 版（回 PyPI，带 CUDA 运行时，约 5.4G）
+OPS_AGENT_TORCH=cuda curl -fsSL https://.../install.sh | bash
+$env:OPS_AGENT_TORCH=&quot;cuda&quot;; irm https://.../install.ps1 | iex
+sudo OPS_AGENT_TORCH=cuda ./deploy/install.sh --wheel dist/...whl
+
+# 不走安装器时：uv 直接用 --torch-backend，pip 用 --extra-index-url（见 deploy/README.md）
+uv pip install --torch-backend=cpu ops-agent
+uv tool install --torch-backend=cpu ./dist/ops_agent-0.1.0-py3-none-any.whl
+</code></pre>
+<p><code>OPS_AGENT_TORCH</code> / <code>--torch</code> 取值：<code>cpu</code>（默认）、<code>cuda</code>（或 <code>auto</code>，即 PyPI 版）、
+<code>cu126</code> 这类指定 CUDA 版本、<code>rocm6.3</code>（AMD）、<code>xpu</code>（Intel，仅 uv 安装器）。
+<code>deploy/install.sh</code> 另支持 <code>--torch-index URL</code> / <code>OPS_AGENT_TORCH_INDEX</code> 指定内网镜像。
+<code>deploy/install.sh</code> 重复执行不会重下 torch；要换后端先 <code>rm -rf /opt/ops-agent/venv</code>。</p>
+<p>首次 <code>ops-agent kb-ingest</code> / <code>kb-search</code> 会下载 embedding 模型（多语言，数百 MB），之后走本地缓存。</p>
+<h2 id="部署-sqlite-模式">部署（SQLite 模式）</h2>
+<p>依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-SQLite模式.md</a> §打包、§运维：
+单文件、零安装，<code>pip install</code> 即跑。</p>
+<ul>
+<li><strong>形态</strong>：一台机器、一个 <code>uvicorn</code> 进程。<code>/</code> 出前端静态产物（Next.js static export，
+已随 wheel 分发进 <code>ops_agent/static/</code>），<code>/opsapi/</code> 出接口——同一个进程，没有第二个服务。</li>
+<li><strong>数据</strong>：用户、租户、服务器、凭证、任务、执行步骤、审计日志全在一个 SQLite 文件里。</li>
+<li><strong>不依赖</strong>：Postgres、Redis、pgvector（那是规模化后的 Postgres 模式，见
+<a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-Postgres%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-Postgres模式.md</a>，不在 MVP 范围）。
+MVP 也不用 Redis 做队列/推送：排查任务是同步长连接，时间线用 SSE 直推。</li>
+<li><strong>Node</strong>：只在构建前端产物时用一次（<code>./scripts/build_web.sh</code>），运行期不装 Node。</li>
+<li><strong>体积</strong>：venv 的大头是 <code>torch</code>。<code>deploy/install.sh</code> 默认装 CPU 版（约 978M，pip 走
+<code>--index-url https://download.pytorch.org/whl/cpu</code>），GPU 机器用 <code>OPS_AGENT_TORCH=cuda</code>
+装 PyPI 版（自带 CUDA 运行时，约 5.5G）——见「安装体积注意」和 <a href="deploy/README.md">deploy/README.md</a>。</li>
+</ul>
+<h3 id="db-文件位置">db 文件位置</h3>
+<p>默认 <code>~/.ops-agent/ops-agent.db</code>，优先级从高到低：</p>
+<table>
+<thead>
+<tr>
+<th>优先级</th>
+<th>来源</th>
+<th>示例</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>命令参数 <code>--db</code></td>
+<td><code>ops-agent init-db --db /data/ops-agent.db</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>环境变量 <code>OPS_AGENT_DB</code></td>
+<td><code>OPS_AGENT_DB=/data/ops-agent.db ops-agent serve</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>环境变量 <code>OPS_AGENT_DATA_DIR</code> + 固定文件名</td>
+<td><code>OPS_AGENT_DATA_DIR=/data ops-agent init-db</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>默认</td>
+<td><code>~/.ops-agent/ops-agent.db</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>init-db</code>、<code>serve</code>、<code>create-user</code>、<code>scripts/backup-db.sh</code> 用<strong>同一套解析规则</strong>，不会各写一个库。
+目录里除 db 外还有两个 0600 文件（不进库，库表严格按文档 7 张）：</p>
+<pre><code>~/.ops-agent/
+  ops-agent.db              # 主库（WAL 模式下还会出现 -wal / -shm）
+  session-secret            # 会话签名密钥，自动生成
+  revoked-sessions.json     # 已登出会话的 jti 撤销名单
+</code></pre>
+<p>备份 db <strong>不包含</strong>后两个：换机恢复后旧 cookie 一律失效，重新登录即可（这也是安全预期）。</p>
+<h3 id="wal-说明-为什么目录里有三个文件">WAL 说明（为什么目录里有三个文件）</h3>
+<p><code>ops-agent init-db</code> 对库执行 <code>PRAGMA journal_mode=WAL</code>，这是<strong>落盘属性</strong>——之后任何连接
+（包括只读连接）读到的都是 <code>wal</code>，不需要每次重开：</p>
+<ul>
+<li><code>ops-agent.db</code>：主库文件；</li>
+<li><code>ops-agent.db-wal</code>：预写日志。提交的写入先追加到这里，读事务直接读它，所以<strong>读写不互相阻塞</strong>
+（页面轮询 + 审计日志追加这种组合不打架）；达到阈值或最后一个连接关闭时 checkpoint 并回主文件；</li>
+<li><code>ops-agent.db-shm</code>：WAL 的共享内存索引，进程间协调用。</li>
+</ul>
+<p>运维注意：</p>
+<ul>
+<li><strong>不要手工删 <code>-wal</code> / <code>-shm</code></strong>：删 <code>-wal</code> 等于丢掉还没 checkpoint 的最新写入；删 <code>-shm</code> 会让在跑的连接报错。
+服务正常停止时会自动 checkpoint，<code>-wal</code> 归零属正常。</li>
+<li><strong>备份别只 <code>cp</code> 主文件</strong>：服务运行中，最新写入可能还在 <code>-wal</code> 里。实测（本仓库验证过）：
+持有连接的进程刚写入一行，只 <code>cp</code> 主文件拿到的副本少这一行（主库 202 行，副本 201 行）；
+把 <code>-wal</code> 一起拷才是完整的。正确做法是用 <code>scripts/backup-db.sh</code>——它走 SQLite 在线备份 API
+（<code>Connection.backup</code>），在一致性快照上拷，服务运行中也安全，且把副本写成 <code>journal_mode=DELETE</code>
+的单文件，直接 <code>cp</code> 回去就能用。</li>
+<li><strong>升级触发</strong>：写并发吃紧、审计日志单文件难维护、要多节点/读写分离时，迁 Postgres 模式
+（见 SQLite 模式文档 §升级触发条件）。</li>
+</ul>
+<h3 id="每日备份-cron">每日备份 cron</h3>
+<p>推荐（一致性快照 + 14 天轮转，不依赖 <code>sqlite3</code> CLI）：</p>
+<pre><code class="language-cron"># 每天 03:30 备份到异目录，日志追加到 /var/log/ops-agent-backup.log
+30 3 * * * /opt/ops-agent/scripts/backup-db.sh &gt;&gt; /var/log/ops-agent-backup.log 2&gt;&amp;1
+</code></pre>
+<p>脚本参数：<code>scripts/backup-db.sh [db文件] [备份目录] [保留天数]</code>，默认
+<code>~/.ops-agent/ops-agent.db</code> → <code>/var/backups/ops-agent</code>、保留 14 天；<code>OPS_AGENT_DB</code> 同样生效。
+产物形如 <code>/var/backups/ops-agent/ops-agent-20261023-033000.db</code>，每次备份后跑
+<code>PRAGMA integrity_check</code>，不 ok 直接非 0 退出（cron 会发邮件）。
+脚本只依赖 <code>bash</code> + <code>python3</code> 标准库；<code>scripts/</code> 不在 wheel 里（只在仓库/sdist），
+纯 <code>pip install</code> 部署时把它复制到 <code>/usr/local/bin/ops-agent-backup</code> 即可，cron 改指向该路径。</p>
+<p>裸 <code>cp</code> 版本（<strong>只在服务停机/维护窗口内安全</strong>，卡里&quot;把 db 文件 cp 到异目录&quot;的最小形态）：</p>
+<pre><code class="language-cron"># 每天 04:00 直接拷主文件；前提：服务已停，或确认 -wal 为空
+0 4 * * * cp &quot;$HOME/.ops-agent/ops-agent.db&quot; &quot;/backup/ops-agent-$(date +\%F).db&quot;
+</code></pre>
+<p>cron 里 <code>%</code> 必须写成 <code>\%</code>。服务在跑又只想 <code>cp</code>，先 checkpoint 再拷：</p>
+<pre><code class="language-bash">sqlite3 ~/.ops-agent/ops-agent.db &quot;PRAGMA wal_checkpoint(TRUNCATE);&quot;
+cp ~/.ops-agent/ops-agent.db /backup/ops-agent-$(date +%F).db
+</code></pre>
+<p>恢复（<strong>必须先停服务，并清掉旧的 <code>-wal</code>/<code>-shm</code></strong>，否则旧日志会套到新主文件上）：</p>
+<pre><code class="language-bash">systemctl stop ops-agent                       # 或 kill 掉 ops-agent serve
+cp /var/backups/ops-agent/ops-agent-20261023-033000.db ~/.ops-agent/ops-agent.db
+rm -f ~/.ops-agent/ops-agent.db-wal ~/.ops-agent/ops-agent.db-shm
+ops-agent init-db                              # 备份是 journal_mode=DELETE，跑一次把它拉回 WAL 并幂等补表
+ops-agent serve
+</code></pre>
+<h3 id="安装器一览-都随仓库分发">安装器一览（都随仓库分发）</h3>
+<table>
+<thead>
+<tr>
+<th>用途</th>
+<th>文件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>个人电脑 / 开发机（不 sudo、不注册服务）</td>
+<td><code>install.sh</code>（Unix）、<code>install.ps1</code>（Windows）</td>
+</tr>
+<tr>
+<td>服务器常驻（<code>/opt/ops-agent</code> + <code>opsagent</code> 用户 + systemd）</td>
+<td><code>deploy/install.sh</code></td>
+</tr>
+<tr>
+<td>Oracle 上的公开入口（<code>curl … | bash</code>）+ Nginx 反代片段</td>
+<td><code>deploy/oracle/</code></td>
+</tr>
+<tr>
+<td>安装器细节、环境变量、非交互建号</td>
+<td><code>deploy/README.md</code></td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-bash">uv build
+sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl   # 服务器
+./install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl               # 个人电脑
+</code></pre>
+<h3 id="常驻运行-systemd-可选">常驻运行（systemd，可选）</h3>
+<pre><code class="language-ini"># /etc/systemd/system/ops-agent.service
+[Unit]
+Description=ops-agent
+After=network.target
+
+[Service]
+User=ops
+ExecStart=/opt/ops-agent/.venv/bin/ops-agent serve --host 127.0.0.1 --port 8000
+Environment=OPS_AGENT_COOKIE_SECURE=1
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+</code></pre>
+<p>对外暴露时前面挂 Nginx/Caddy 做 TLS，并把 <code>OPS_AGENT_COOKIE_SECURE=1</code> 打开（cookie 加 <code>Secure</code>）。
+默认只监听 <code>127.0.0.1:8000</code>，<code>--host 0.0.0.0</code> 才会对外。</p>
+<h3 id="升级">升级</h3>
+<pre><code class="language-bash">scripts/backup-db.sh                 # 先备份
+uv pip install -U ops-agent          # 或 git+ssh / 新 wheel
+ops-agent init-db                    # 幂等补表（IF NOT EXISTS），不丢数据
+</code></pre>
+<p><code>init-db</code> 只建表不删表：升级不会清数据，历史数据原地保留。</p>
+<h2 id="一个进程提供的路由">一个进程提供的路由</h2>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/</code></td>
+<td>前端静态产物（Next.js static export，随包分发）</td>
+</tr>
+<tr>
+<td><code>/opsapi/health</code></td>
+<td>健康检查，200（无需登录）</td>
+</tr>
+<tr>
+<td><code>/opsapi/auth/login</code></td>
+<td>登录，下发 session cookie（无需登录）</td>
+</tr>
+<tr>
+<td><code>/opsapi/auth/logout</code></td>
+<td>登出，撤销会话，204</td>
+</tr>
+<tr>
+<td><code>/opsapi/auth/me</code></td>
+<td>当前登录用户（需登录）</td>
+</tr>
+<tr>
+<td><code>/opsapi/servers</code></td>
+<td>服务器管理：列表 / 新增（需登录，仅本租户）</td>
+</tr>
+<tr>
+<td><code>/opsapi/servers/{id}</code></td>
+<td>服务器详情 / 修改 / 删除（需登录，仅本租户）</td>
+</tr>
+<tr>
+<td><code>/opsapi/overview</code></td>
+<td>总览：服务器卡片（在线状态 + CPU/内存/磁盘）+ 待处理告警（需登录，仅本租户）</td>
+</tr>
+<tr>
+<td><code>/opsapi/audit-logs</code></td>
+<td>审计日志列表（只读）：<code>server_id</code> / <code>since</code> / <code>until</code> / <code>limit</code> / <code>offset</code> 筛选（需登录，仅本租户）</td>
+</tr>
+<tr>
+<td><code>/opsapi/kb/search</code></td>
+<td>知识库检索：<code>?q=&amp;k=</code> → top-k chunk + 来源，全库共享不按租户过滤（需登录，未绑定租户也可查）</td>
+</tr>
+<tr>
+<td><code>/opsapi/docs</code></td>
+<td>OpenAPI 文档</td>
+</tr>
+</tbody>
+</table>
+<p>端口/地址：<code>ops-agent serve --host 0.0.0.0 --port 8787</code>，或环境变量 <code>OPS_AGENT_HOST</code> / <code>OPS_AGENT_PORT</code>。</p>
+<h2 id="前端-next-js-static-export">前端（Next.js static export）</h2>
+<p>页面是 Next.js（App Router），构建成纯静态文件后由<strong>同一个 uvicorn 进程</strong>挂载——
+<code>/</code> 出页面、<code>/opsapi/</code> 出接口，没有第二个服务、没有 CORS。
+依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-SQLite模式.md</a> §打包。</p>
+<pre><code class="language-bash">./scripts/build_web.sh    # npm ci + next build → web/out/ → 复制进 ops_agent/static/
+</code></pre>
+<ul>
+<li><code>web/next.config.mjs</code>：<code>output: 'export'</code>（纯静态，无 SSR）、<code>trailingSlash: true</code>
+（每个路由导出成 <code>&lt;route&gt;/index.html</code>，Starlette <code>StaticFiles(html=True)</code> 按目录取页，
+刷新 <code>/audit/</code> 不会 404）、<code>images.unoptimized</code>。</li>
+<li><strong>Node 只在构建时用一次</strong>；运行期 <code>uv pip install ops-agent</code> + <code>ops-agent serve</code> 即可，
+静态产物随 wheel 分发（<code>ops_agent/static/</code>）。</li>
+<li>页面与接口同源：前端只调 <code>/opsapi/...</code>（<code>web/lib/api.ts</code>，cookie 同源自动带）。
+未登录时业务接口 401，页面跳 <code>/login/</code>（账号由管理员建，没有注册入口）。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>路由</th>
+<th>页面</th>
+<th>文档依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/</code></td>
+<td>总览：服务器卡片 + 待处理告警</td>
+<td>§页面设计 1</td>
+</tr>
+<tr>
+<td><code>/diagnose/</code></td>
+<td>智能排查：对话框 + 执行时间线 + 审批卡</td>
+<td>§页面设计 2</td>
+</tr>
+<tr>
+<td><code>/audit/</code></td>
+<td>审计日志：谁、何时、哪台机器、执行了什么、结果</td>
+<td>§页面设计 4</td>
+</tr>
+<tr>
+<td><code>/login/</code></td>
+<td>登录（HttpOnly session cookie）</td>
+<td>§表结构 users</td>
+</tr>
+</tbody>
+</table>
+<p><strong>设计三原则</strong>（§页面设计）落在 <code>web/app/globals.css</code> 一套 token + 组件类里，页面卡直接复用：</p>
+<ul>
+<li>深色主题：<code>--bg / --surface / --border / --text / --accent / --ok / --warn / --danger</code>，
+<code>color-scheme: dark</code>；</li>
+<li>移动端自适应：桌面左侧固定导航，<code>max-width: 860px</code> 收起侧栏、改底部标签栏（<code>.tabbar</code>），
+表格横向滚动（<code>.table-wrap</code>）不挤压；</li>
+<li>执行过程用时间线：<code>.timeline / .tl-item(.is-done|is-running|is-failed|is-waiting) / .cmd / .out</code>，
+危险操作审批卡 <code>.approval</code>。</li>
+</ul>
+<pre><code class="language-bash">cd web &amp;&amp; npm run dev     # 本地调页面（接口仍需 ops-agent serve 在 8000 上）
+</code></pre>
+<h3 id="审计日志页-audit">审计日志页（<code>/audit/</code>）</h3>
+<p>「凭证安全 + 审计」卖点的承载页（§页面设计 4）：一张表按时间倒序列出
+<strong>时间 / 操作人 / 服务器 / 命令 / 结果</strong>，可按<strong>服务器</strong>与<strong>起止日期</strong>筛选，右上角标注
+<code>只读 · append-only</code>。</p>
+<ul>
+<li><strong>数据源只有 <code>audit_logs</code></strong>，走 <code>GET /opsapi/audit-logs</code>；接口只做 SELECT，
+连接用 <code>mode=ro</code>（<code>ops_agent/db.py:connect_readonly</code>），页面<strong>没有任何修改/删除入口</strong>
+（<code>PUT/PATCH/DELETE /opsapi/audit-logs</code> 一律 405，<code>tests/test_api_audit_logs.py</code> 有断言）。</li>
+<li><strong>操作人 / 服务器名字</strong>：<code>audit_logs</code> 只有 <code>user_id</code> / <code>server_id</code>，接口 LEFT JOIN
+<code>users</code> / <code>servers</code> 取 <code>username</code> / <code>name</code> + <code>host</code>；账号或机器已删时页面回退显示
+<code>用户#id</code> / <code>服务器#id</code>，行不隐藏；没有 <code>user_id</code> 的记录（系统触发）显示 <code>—</code>。</li>
+<li><strong>结果</strong>：文档表结构里只有 <code>result TEXT</code>，没有 success/failed 列，所以<strong>原样展示</strong>，
+不做状态推断、不加列（表结构逐字照抄文档）。</li>
+<li><strong>时间</strong>：<code>created_at</code> 存 UTC；页面按浏览器本地时区显示与筛选（日期选择器换算成
+UTC 的 <code>since</code> / <code>until</code> 闭区间再传），列头 <code>title</code> 里保留 UTC 原文。</li>
+<li>租户隔离：<code>tenant_id</code> 只从会话取，接口不接受前端传入；会话未绑定租户直接 400。</li>
+<li>服务器下拉的数据随列表返回（<code>servers</code> 字段：本租户 <code>servers</code> + 审计里出现过但已删的 id）。</li>
+</ul>
+<h2 id="服务器部署-sqlite-systemd-一条命令">服务器部署（SQLite + systemd，一条命令）</h2>
+<p>Oracle 实机部署、8443 Nginx 反代和静态安装包位置见
+<a href="deploy/oracle/README.md">deploy/oracle/README.md</a>。</p>
+<pre><code class="language-bash">uv build
+sudo ./deploy/install.sh --wheel dist/ops_agent-0.1.0-py3-none-any.whl
+</code></pre>
+<p>默认监听 <code>0.0.0.0:8000</code>（HTTP，无证书），自动建库、建租户/管理员、注册 systemd 服务并做健康检查。
+详见 <a href="deploy/README.md">deploy/README.md</a>。</p>
+<p>macOS/Windows 本地开发不需要 systemd，直接用 <code>uv</code> 跑：</p>
+<pre><code class="language-bash"># 临时运行（类似 npx；create-user 会自动 init-db）
+uvx --from ./dist/ops_agent-0.1.0-py3-none-any.whl ops-agent create-user --username admin
+uvx --from ./dist/ops_agent-0.1.0-py3-none-any.whl ops-agent serve
+
+# 或全局安装
+uv tool install ./dist/ops_agent-0.1.0-py3-none-any.whl
+ops-agent create-user --username admin
+ops-agent serve
+</code></pre>
+<p>要开机自启：macOS 用 launchd，Windows 用计划任务/NSSM；要三平台同一条命令，建议用 Docker Compose（见下文「Docker 部署（服务器版）」）。</p>
+<h2 id="docker-部署-服务器版">Docker 部署（服务器版）</h2>
+<p>服务器版（<code>OPS_AGENT_MODE=server</code>）交付形态：客户内网部署一套，<code>docker compose up -d</code>
+拉起 <strong>app + Postgres(pgvector)</strong> 两个服务，数据落在两个具名卷里（<code>down</code> 不丢、<code>down -v</code> 才删）。
+这一套带真正的数据库，<strong>不是 SQLite 文件</strong>。完整部署 / 升级 / 备份 / TLS 手册见
+<a href="deploy/docker/README.md">deploy/docker/README.md</a>，要点：</p>
+<pre><code class="language-bash">cd /opt/ops-agent
+cp deploy/docker/.env.example .env       # 至少填 POSTGRES_PASSWORD（openssl rand -base64 24）
+docker compose up -d                      # 起 db(pgvector) + app，app 等 db 健康后再起
+curl -s http://127.0.0.1:8000/opsapi/health                # ok
+curl -s http://127.0.0.1:8000/opsapi/version | jq          # mode=server, db_backend=postgres
+
+# 一次性：生成 age 私钥 + 建管理员（都写进具名卷 / Postgres）
+docker compose exec app ops-agent init-age-key
+docker compose exec -it app ops-agent create-user --username admin --role admin
+</code></pre>
+<p>镜像形态（多阶段 <code>Dockerfile</code>）：</p>
+<ul>
+<li><strong>构建期</strong>：Node 构建 Next.js static export → 把带前端产物的 <code>ops_agent</code> 打成 wheel；</li>
+<li><strong>运行期</strong>：精简 Python 镜像，<strong>无 Node 常驻</strong>，非 root 用户（<code>opsagent</code>）跑；</li>
+<li><strong>持久化</strong>：<code>pgdata</code>（业务数据）+ <code>appdata</code>（age 私钥、session-secret、录制文件）两个具名卷；</li>
+<li><strong>健康</strong>：<code>HEALTHCHECK</code> 打 <code>/opsapi/health</code>，<code>app</code> <code>depends_on</code> <code>db</code> 健康后才起；</li>
+<li><strong>两个 tag</strong>：默认 <code>full</code>（含 <code>sentence-transformers</code>，CPU torch，≤1.5G，知识库可用）；
+<code>--build-arg VARIANT=slim</code> 出 slim（~200M，不含知识库 embedding，启动日志说明）。</li>
+</ul>
+<p>备份两条都做：<code>docker compose exec -T db pg_dump -U ops ops &gt; backup.sql</code> 管 Postgres，
+<code>docker compose exec -T app cat /data/age-identity.txt &gt; age-identity.txt</code> 管 age 私钥
+（<strong>丢了私钥，库里所有凭证密文都解不开</strong>）。TLS 走前置 nginx/caddy 反代 + <code>OPS_AGENT_COOKIE_SECURE=1</code>。</p>
+<p>单机版（<code>OPS_AGENT_MODE=single</code>，SQLite 单文件）不受影响，仍用上方的 <code>install.sh</code> / <code>deploy/install.sh</code>。</p>
+<h2 id="登录与会话-账号由管理员建">登录与会话（账号由管理员建）</h2>
+<p>文档口径：<strong>账号由管理员建，不做注册/OAuth</strong>
+（<a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">SQLite 模式文档</a> §表结构 <code>users</code> 注释）。
+所以代码里<strong>没有注册接口、没有 OAuth</strong>，建号只有一条路——管理员在本机执行：</p>
+<pre><code class="language-bash">ops-agent init-db                                    # 先建库（7 张表 + WAL）
+sqlite3 ~/.ops-agent/ops-agent.db \
+  &quot;INSERT INTO tenants (name, created_at) VALUES ('acme', datetime('now'))&quot;   # 建租户
+ops-agent create-user --username admin --tenant-id 1 # 交互式输入两次密码
+printf 'S3cret\n' | ops-agent create-user --username ops --tenant-id 1 --password-stdin   # 脚本/CI
+</code></pre>
+<ul>
+<li>密码只以 <strong>PBKDF2-HMAC-SHA256（600k 迭代 + 每用户随机盐）</strong> 派生值写进 <code>users.password_hash</code>，
+明文不落盘、不进日志、不进响应；刻意不提供 <code>--password</code> 参数（会进 <code>ps</code> 和 shell history）。</li>
+<li><code>username</code> 唯一；<code>tenant_id</code> 必须在 <code>tenants</code> 表里存在，单租户阶段可留空。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>POST</td>
+<td><code>/opsapi/auth/login</code></td>
+<td>body <code>{&quot;username&quot;,&quot;password&quot;}</code>；成功 200 + <code>ops_session</code> cookie，失败 401（用户名错与密码错同一个错误、同一耗时）</td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/opsapi/auth/logout</code></td>
+<td>撤销当前会话并清 cookie，204</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/opsapi/auth/me</code></td>
+<td><code>{&quot;user&quot;:{&quot;id&quot;,&quot;username&quot;,&quot;tenant_id&quot;}}</code></td>
+</tr>
+</tbody>
+</table>
+<p>cookie 属性：<code>HttpOnly; SameSite=lax; Path=/; Max-Age=43200</code>（12 小时）。
+<strong>未登录访问任意 <code>/opsapi/*</code> 业务接口一律 401</strong>（JSON <code>{&quot;detail&quot;: ...}</code>）；
+白名单只有 <code>/opsapi/health</code>（探针）、<code>/opsapi/auth/login</code>（否则无法登录）、
+<code>/opsapi/docs</code> 与 <code>/opsapi/openapi.json</code>（接口文档）。前端 <code>/</code> 是壳，可公开访问，数据全走要登录的接口。</p>
+<p>会话是无状态签名 cookie（<code>user_id / username / tenant_id / 过期时间 / 随机 jti</code>）：
+每次请求回库确认账号仍存在（删号立即失效），<code>tenant_id</code> 以库里的值为准——业务接口用
+<code>Depends(ops_agent.auth.current_user)</code> 取当前用户，<strong>不接受前端传 <code>tenant_id</code></strong>（租户隔离的前提）。
+登出把 <code>jti</code> 写进撤销名单（<code>~/.ops-agent/revoked-sessions.json</code>，0600），进程重启后旧 cookie 依然 401。</p>
+<table>
+<thead>
+<tr>
+<th>环境变量</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>OPS_AGENT_SECRET</code></td>
+<td>自动生成 <code>~/.ops-agent/session-secret</code>（0600）</td>
+<td>会话签名密钥；轮换即让所有会话立即失效</td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_SESSION_TTL_SECONDS</code></td>
+<td><code>43200</code>（12h）</td>
+<td>会话有效期</td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_COOKIE_SECURE</code></td>
+<td>关</td>
+<td>HTTPS 部署置 <code>1</code>，cookie 加 <code>Secure</code></td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_DB</code></td>
+<td><code>~/.ops-agent/ops-agent.db</code></td>
+<td>库文件路径</td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_HOST</code> / <code>OPS_AGENT_PORT</code></td>
+<td><code>127.0.0.1</code> / <code>8000</code></td>
+<td>监听地址与端口</td>
+</tr>
+</tbody>
+</table>
+<p>签名密钥与撤销名单<strong>不进 db</strong>：库表严格按文档 7 张，不额外加 <code>sessions</code> 表。</p>
+<h2 id="服务器管理-servers-增-删-改-查">服务器管理（servers：增 / 删 / 改 / 查）</h2>
+<p>字段严格按 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">SQLite 模式文档</a> §表结构：
+<code>id / tenant_id / name / host / port（默认 22）/ ssh_user / created_at</code>。
+先登记机器，SSH 执行才有目标。</p>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>路径</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GET</td>
+<td><code>/opsapi/servers</code></td>
+<td>列表（仅本租户），<code>{&quot;servers&quot;:[...],&quot;count&quot;:N}</code></td>
+</tr>
+<tr>
+<td>POST</td>
+<td><code>/opsapi/servers</code></td>
+<td>body <code>{&quot;name&quot;,&quot;host&quot;,&quot;ssh_user&quot;,&quot;port&quot;?}</code>；<code>port</code> 省略即 22；成功 <strong>201</strong>，回 <code>{&quot;server&quot;:{...}}</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/opsapi/servers/{id}</code></td>
+<td>详情；<strong>跨租户与不存在都是 404</strong>（不泄露机器是否存在）</td>
+</tr>
+<tr>
+<td>PATCH</td>
+<td><code>/opsapi/servers/{id}</code></td>
+<td>局部更新，只改给出的字段（<code>name</code>/<code>host</code>/<code>port</code>/<code>ssh_user</code>）；空 body 400、字段置 <code>null</code> 400</td>
+</tr>
+<tr>
+<td>DELETE</td>
+<td><code>/opsapi/servers/{id}?cascade=false</code></td>
+<td>删除；成功 200 <code>{&quot;deleted&quot;:true,&quot;id&quot;:N,&quot;deleted_credentials&quot;:M}</code>；有凭证时见下</td>
+</tr>
+</tbody>
+</table>
+<p><strong>租户隔离</strong>：<code>tenant_id</code> 只从 session cookie 里取（<code>Depends(ops_agent.auth.current_user)</code>），
+请求体带 <code>tenant_id</code> / <code>id</code> / <code>created_at</code> 一律 <strong>422</strong>（<code>extra=&quot;forbid&quot;</code>），查询参数也不认。
+数据层每个 SQL 都带 <code>WHERE tenant_id = ?</code>，跨租户的 id 当&quot;不存在&quot;处理。
+账号没绑租户（<code>users.tenant_id</code> 为空）时接口回 <strong>403</strong>——宁可拒绝，也不让它看到任何一台机器。</p>
+<p><strong>删除服务器时对 credentials 的处理（明确行为，不是&quot;顺手删&quot;）</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>关联数据</th>
+<th>默认行为</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>credentials</code>（SSH 凭证）</td>
+<td><strong>409 拒绝</strong>，响应 <code>detail</code> 给出条数</td>
+<td>凭证是加密密钥材料，默认不陪着服务器一起消失</td>
+</tr>
+<tr>
+<td>同上 + <code>?cascade=true</code></td>
+<td>同一事务里先删凭证再删服务器，200</td>
+<td>显式确认才级联；<code>deleted_credentials</code> 回报删了几条</td>
+</tr>
+<tr>
+<td><code>tasks</code>（排查任务）</td>
+<td><strong>409 拒绝，<code>cascade=true</code> 也一样</strong></td>
+<td>任务是历史记录，只保留不级联删除</td>
+</tr>
+<tr>
+<td><code>audit_logs</code>（审计日志）</td>
+<td>不处理</td>
+<td>append-only，<code>server_id</code> 作为历史引用原样保留</td>
+</tr>
+</tbody>
+</table>
+<p>即：<strong>凭证 = 默认拒绝 + 可选级联；任务 = 一律拒绝</strong>。409 的响应体形如
+<code>{&quot;detail&quot;:{&quot;message&quot;:&quot;...&quot;,&quot;credentials&quot;:1,&quot;tasks&quot;:0,&quot;cascade&quot;:false}}</code>，前端据此提示&quot;先解绑凭证或带 cascade&quot;。</p>
+<pre><code class="language-bash"># 登记一台机器（端口省略 = 22）
+curl -b cookie.txt -X POST http://127.0.0.1:8000/opsapi/servers \
+  -H 'Content-Type: application/json' \
+  -d '{&quot;name&quot;:&quot;生产 web-01&quot;,&quot;host&quot;:&quot;10.0.0.1&quot;,&quot;ssh_user&quot;:&quot;deploy&quot;}'
+# 改端口
+curl -b cookie.txt -X PATCH http://127.0.0.1:8000/opsapi/servers/1 -H 'Content-Type: application/json' -d '{&quot;port&quot;:2222}'
+# 有凭证时：先看到 409，再决定是否连凭证一起删
+curl -b cookie.txt -X DELETE http://127.0.0.1:8000/opsapi/servers/1
+curl -b cookie.txt -X DELETE 'http://127.0.0.1:8000/opsapi/servers/1?cascade=true'
+</code></pre>
+<h2 id="凭证加密保管-credentials-age-密文-库里没有明文">凭证加密保管（credentials：age 密文，库里没有明文）</h2>
+<p>依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88.md">开发方案</a> §架构要求（差异化卖点：<strong>凭证加密保管</strong>）与
+<a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">SQLite 模式文档</a> §表结构
+（<code>credentials.encrypted_blob BLOB</code> ——「age 加密后的 blob，不存明文」）。</p>
+<p><strong>库里只有密文</strong>：<code>encrypted_blob</code> 存的是 age（X25519 + ChaCha20-Poly1305）v1 二进制密文
+（以 <code>age-encryption.org/v1</code> 开头，<code>age -d</code>、rage、pyrage 都能解）。明文的私钥/密码只在
+进程内存里活着、用完就丢，接口响应 / 命令行输出 / 日志 / 异常文案里都不会出现。写库前还会
+再校验一次「这是不是 age 密文」，不是密文直接拒写。</p>
+<h3 id="加密密钥从哪来-不在-db-里">加密密钥从哪来（不在 db 里）</h3>
+<table>
+<thead>
+<tr>
+<th>项</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>默认位置</td>
+<td><code>~/.ops-agent/age-identity.txt</code>（文件 0600，目录 0700）</td>
+</tr>
+<tr>
+<td>覆盖</td>
+<td>环境变量 <code>OPS_AGENT_AGE_IDENTITY=&lt;path&gt;</code>（生产建议指向 KMS / 密钥管理挂载点）</td>
+</tr>
+<tr>
+<td>生成</td>
+<td><code>ops-agent init-age-key</code>，屏幕上只打印<strong>公钥</strong>（<code>age1...</code>，可安全抄写）</td>
+</tr>
+<tr>
+<td>唯一口径</td>
+<td>加密与解密都走 <code>ops_agent.config.age_identity_path()</code>，执行后端不自己拼路径——两套默认路径等于「解不开」查不出来</td>
+</tr>
+</tbody>
+</table>
+<p><strong>密钥刻意和 db 文件分开放</strong>：库被拷走、备份被人拿到，都解不开。备份脚本只管库文件，
+要恢复成「可用的系统」还得连 age 身份一起备份。<code>init-age-key</code> 默认<strong>不覆盖</strong>已有身份
+（覆盖等于让库里凭证永久解不开）；确实要换密钥就 <code>--overwrite</code>，然后重新录入凭证。</p>
+<h3 id="命令">命令</h3>
+<pre><code class="language-bash">ops-agent init-age-key                    # 生成加密密钥（已存在则不覆盖）
+ops-agent credential-set --tenant-id 1 --server-id 1 --kind ssh_key \
+  --key-file ~/.ssh/id_ed25519            # 私钥凭证（也可 --key-stdin 从 stdin 读）
+ops-agent credential-set --tenant-id 1 --server-id 2 --kind password \
+  --password-stdin                        # 密码凭证（stdin 读一行）
+ops-agent credential-test --tenant-id 1 --server-id 1   # 解密并用它真连一次 SSH
+</code></pre>
+<p>私钥和密码<strong>都不接受命令行参数</strong>（会进 <code>ps</code> 和 shell history），只能走文件或 stdin。
+<code>credential-set</code> 是幂等写入 / 轮换：一台服务器只保留最新一条凭证，旧行在同一个事务里删掉。
+<code>credential-test</code> 跑一条 <code>echo ops-agent-ok</code>，成功即证明「解密链路 + 认证材料」都通。</p>
+<h3 id="明文契约-加密前-解密后的结构">明文契约（加密前 / 解密后的结构）</h3>
+<pre><code class="language-json">{&quot;kind&quot;: &quot;ssh_key&quot;, &quot;private_key&quot;: &quot;-----BEGIN OPENSSH PRIVATE KEY-----\n...&quot;, &quot;passphrase&quot;: &quot;可选&quot;}
+{&quot;kind&quot;: &quot;password&quot;, &quot;password&quot;: &quot;...&quot;}
+</code></pre>
+<p>只认这两种 <code>kind</code>，别的一律拒收（写库前就拦，不留一条永远解不开的 blob）。
+执行后端拿到的不是 JSON，而是<strong>材料本身</strong>，由纯 Python 的 <code>asyncssh</code> 直连（卡 t_8f1920a3）：
+私钥文本在内存里解析（不落盘），密码与「私钥+口令」统一走它的 API——不再依赖宿主机
+预装 <code>sshpass</code>，密码/口令不进 argv、不进 <code>ps</code>、不落盘。</p>
+<h3 id="租户隔离与删除口径">租户隔离与删除口径</h3>
+<ul>
+<li>所有读写都带 <code>tenant_id</code>，SQL 一律 <code>WHERE tenant_id = ?</code>；跨租户的 id 与不存在的 id
+一样当「没有」处理（不泄露别人是否有凭证）。</li>
+<li><code>DELETE /opsapi/servers/{id}</code> 默认 <strong>409 拒绝</strong>（凭证是密钥材料，不跟着服务器消失），
+<code>?cascade=true</code> 才在同一事务里先删凭证再删服务器。</li>
+<li>删凭证只删密文行，age 密钥不动，其它机器的凭证不受影响。</li>
+</ul>
+<p>验收与联调见 <code>tests/test_credentials.py</code>（加密/解密单测、错误密钥解密失败、db 文件搜不到
+明文与密钥、租户隔离、轮换幂等、解密出的私钥真的被 <code>ssh -i</code> 使用、失败文案不带明文）。</p>
+<h2 id="总览-服务器卡片-待处理告警">总览（服务器卡片 + 待处理告警）</h2>
+<p>依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88.md">docs/垂直Agent开发方案.md</a> §页面设计 1：
+客户打开第一眼看到「机器都好着」。页面数据全部来自 <code>GET /opsapi/overview</code>，前端不含业务判断。</p>
+<p><strong>指标不进 db</strong>：SQLite 模式文档的 7 张表里 <code>servers</code> 没有指标列，本卡<strong>不改表结构</strong>。
+采集结果落数据目录下的单文件快照 <code>~/.ops-agent/metrics.json</code>（0600、原子替换）：</p>
+<pre><code class="language-bash">ops-agent collect                 # 对 servers 表里每台机器采集一次（只读命令，SSH BatchMode）
+ops-agent collect --timeout 10    # 单台连接超时（默认 6 秒）
+ops-agent collect --tenant-id 1   # 多租户实例：只采集该租户的机器（别家机器的指标不进快照）
+</code></pre>
+<p>采集命令只有一条，全部只读：<code>/proc/stat</code>（CPU 两次采样）、<code>/proc/meminfo</code>（内存）、
+<code>df -P /</code>（磁盘）、<code>/proc/uptime</code>（运行时长），用 <code>servers.ssh_user</code> 的专用运维账号执行，
+<strong>不写任何东西</strong>。某台采集失败不影响其他机器：该机器记一条带原因的失败样本，页面显示「采集失败」。</p>
+<p>状态口径（后端算好，页面只上色）：</p>
+<table>
+<thead>
+<tr>
+<th>status</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>online</code></td>
+<td>最近一次采集成功，CPU &lt; 85% 且内存 &lt; 90% 且磁盘 &lt; 90%</td>
+</tr>
+<tr>
+<td><code>degraded</code></td>
+<td>采集成功但越线（负载偏高）</td>
+</tr>
+<tr>
+<td><code>offline</code></td>
+<td>最近一次采集失败（SSH 不通 / 超时 / 输出无法解析）</td>
+</tr>
+<tr>
+<td><code>unknown</code></td>
+<td>还没有采集数据（跑 <code>ops-agent collect</code>）</td>
+</tr>
+</tbody>
+</table>
+<p>待处理告警是<strong>派生</strong>的，不新增表：① 主机失联（采集失败，<code>critical</code>）；
+② 命令执行失败（<code>audit_logs.result</code> 非 ok，窗口内按「服务器 + 命令」聚合，<code>warning</code>）。
+机器已失联时不再重复报它的命令失败（同一根因只报一条）。</p>
+<pre><code class="language-bash">curl -s -b cookie.txt http://127.0.0.1:8000/opsapi/overview | jq '.summary, .alerts'
+</code></pre>
+<p>响应含 <code>servers[]</code>（含 <code>cpu_percent</code> / <code>memory_percent</code> / <code>disk_percent</code> / <code>metrics_status</code>）、
+<code>alerts[]</code>、<code>summary</code>、<code>collector</code>、<code>warnings</code>；<code>data_status: &quot;empty&quot;</code> 表示本租户还没有机器。
+没有机器、没有采集数据、采集失败、接口 503（库没建）都有明确文案，<strong>不会白屏</strong>。</p>
+<p><strong>租户隔离</strong>：服务器卡片来自 <code>servers</code>、告警来自 <code>audit_logs</code>，两张都是多租户表，
+每条查询都带 <code>WHERE tenant_id = ?</code>，<code>tenant_id</code> 只从会话取（<code>?tenant_id=</code> 不认）。
+账号没绑租户时回 <strong>403</strong>——宁可报错，也不做「不过滤返回全部」的兜底。
+指标快照虽然按 <code>server_id</code> 建索引，但只遍历本租户的服务器取样本，别家机器的指标不会出现。</p>
+<table>
+<thead>
+<tr>
+<th>环境变量</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>OPS_AGENT_METRICS</code></td>
+<td><code>~/.ops-agent/metrics.json</code></td>
+<td>指标快照路径</td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_METRICS_STALE_SECONDS</code></td>
+<td><code>300</code></td>
+<td>超过这个秒数标「数据已过期」</td>
+</tr>
+<tr>
+<td><code>OPS_AGENT_ALERT_WINDOW_HOURS</code></td>
+<td><code>24</code></td>
+<td>命令失败告警的回看窗口</td>
+</tr>
+</tbody>
+</table>
+<h2 id="审计日志-append-only-只插不改">审计日志（append-only：只插不改）</h2>
+<p>依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88.md">docs/垂直Agent开发方案.md</a> §架构要求（差异化卖点：<strong>全部操作留审计日志</strong>）
+与 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">SQLite 模式文档</a> §表结构、§运维。表结构按文档<strong>不增列</strong>：</p>
+<pre><code>audit_logs(id, tenant_id, user_id, server_id, command, result, created_at)
+</code></pre>
+<p>每条命令一行：谁、何时、哪台机器、执行了什么、结果。<code>created_at</code> 由代码写 UTC ISO8601
+（TEXT 列，字典序即时间序），<code>result</code> 是执行结果原文，不另立 status 列。</p>
+<h3 id="写入只有一条路">写入只有一条路</h3>
+<p><code>ops_agent.audit.record(conn, tenant_id=..., user_id=..., server_id=..., command=..., result=...)</code>
+——单条 <code>INSERT</code>，返回新行 id。<code>tenant_id</code> 必填（多租户隔离键），<code>command</code> 不能为空。
+模块里<strong>没有</strong> update / delete / remove / purge 之类函数。</p>
+<h3 id="三层保证-改不动-删不掉">三层保证「改不动、删不掉」</h3>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>做法</th>
+<th>证明（都在 <code>tests/</code> 里，跑 pytest 即验）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>代码</td>
+<td>包内不存在针对 <code>audit_logs</code> 的 <code>UPDATE / DELETE / REPLACE INTO / DROP / ALTER</code> SQL，也没有修改类 API</td>
+<td><code>test_audit_append_only.py::test_package_source_has_no_modify_or_delete_sql</code> 静态扫描全包源码</td>
+</tr>
+<tr>
+<td>库</td>
+<td><code>ops-agent init-db</code> 建表时一并装 <code>BEFORE UPDATE</code> / <code>BEFORE DELETE</code> 触发器，命中即 <code>RAISE(ABORT)</code></td>
+<td><code>test_init_db_database_rejects_update_and_delete</code>：绕过模块、另开连接裸 SQL 也抛 <code>sqlite3.IntegrityError</code></td>
+</tr>
+<tr>
+<td>自检</td>
+<td><code>verify</code> 在 SAVEPOINT 里真插一条探针再真跑 UPDATE / DELETE，被拦才算过，回滚不留痕迹</td>
+<td><code>test_verify_fails_when_triggers_are_removed</code>：把触发器拿掉，自检必须失败（否则它证明不了任何事）</td>
+</tr>
+</tbody>
+</table>
+<p>两点补充：</p>
+<ul>
+<li><strong>删服务器不带走审计</strong>：<code>audit_logs.server_id</code> 只存 id、不设外键级联，<code>DELETE FROM servers</code> 之后
+历史记录原样保留（<code>test_audit_rows_survive_server_deletion</code>）；页面 join 不到就回退显示「服务器#id」。</li>
+<li><strong>升级也补触发器</strong>：<code>ops-agent init-db</code> 幂等，老库再跑一次就装上 append-only 触发器。</li>
+</ul>
+<h3 id="读与导出">读与导出</h3>
+<p>导出走 <code>python -m ops_agent.audit_cli</code>，<strong>不需要服务在跑</strong>（直接读库，适合备份/取证/交付报告）：</p>
+<pre><code class="language-bash">DB=~/.ops-agent/ops-agent.db
+
+# 按租户列表（时间正序，可加 --since / --until / --limit）
+python -m ops_agent.audit_cli --db &quot;$DB&quot; list --tenant-id 1 --limit 20
+
+# 导出 JSON（带 table / tenant_id / since / until / exported_at / count / logs 元信息）
+python -m ops_agent.audit_cli --db &quot;$DB&quot; export --tenant-id 1 --format json --out audit-2026-10.json
+
+# 导出 CSV（首行即文档字段名，UTF-8；命令里的逗号/换行自动加引号）
+python -m ops_agent.audit_cli --db &quot;$DB&quot; export --tenant-id 1 --format csv --out audit-2026-10.csv
+
+# 追加一条（正常由执行链路自动写；手工补录/演练用）
+python -m ops_agent.audit_cli --db &quot;$DB&quot; record --tenant-id 1 --user-id 2 --server-id 3 \
+  --command &quot;systemctl restart nginx&quot; --result &quot;exit=0&quot;
+
+# 自检 append-only 约束
+python -m ops_agent.audit_cli --db &quot;$DB&quot; verify      # 末行 append-only: OK
+</code></pre>
+<p><code>export</code> 省略 <code>--out</code> 就写 stdout，方便接 <code>jq</code> / 管道。所有查询都强制带 <code>tenant_id</code>，
+不存在「不带租户的全量导出」。</p>
+<p>页面侧读的是 <code>/opsapi/audit-logs</code>（只读列表，<code>tenant_id</code> 取自会话，不接受前端传入）；
+审计日志的<strong>写入口只有 <code>audit.record</code></strong>，HTTP 上没有任何写入/修改/删除接口。</p>
+<h2 id="知识库-rag-sqlite-vec-多语言-embedding">知识库（RAG：sqlite-vec + 多语言 embedding）</h2>
+<p>依据 <a href="docs/%E5%9E%82%E7%9B%B4Agent%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88.md">docs/垂直Agent开发方案.md</a> §知识库（RAG）与
+<a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-SQLite模式.md</a> §选型、§表结构：
+把运维 SOP、脚本库、脱敏案例变成可检索的知识库。</p>
+<p><strong>表结构逐字照文档</strong>（不额外建 documents/chunks 影子表）：</p>
+<pre><code class="language-sql">CREATE VIRTUAL TABLE kb_chunks USING vec0(
+    content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
+</code></pre>
+<ul>
+<li><code>content</code>：chunk 正文；<code>embedding</code>：768 维向量（float32，3072 字节）；</li>
+<li><code>tenant_id</code>：<strong>保留但不再参与过滤</strong>——知识库是共享资源，入库统一写共享池
+<code>tenant_id = 0</code>；列留着只是因为 vec0 虚拟表改结构成本高（见下）；</li>
+<li><code>source</code>：来源，形如 <code>sop/nginx-502.md#L12-L38</code>——文件相对路径 + 行范围，能点回原文。</li>
+</ul>
+<p><strong>共享，不按租户隔离</strong>（2026-10-26 定）：所有客户 / 业务分组共用同一套 SOP 与案例——
+运维的经验本来就该复用；单机版里就是「这个运维的 SOP 库」，服务器版里就是
+「这个客户的 SOP 库」。所以：</p>
+<ul>
+<li><code>kb-ingest</code> 不要求 <code>--tenant-id</code>，chunk 一律写共享池 <code>tenant_id = 0</code>；</li>
+<li><code>kb-search</code> 与 <code>GET /opsapi/kb/search</code> 都不带租户条件，返回全库 top-k；</li>
+<li>未绑定租户的账号（单机版默认 admin、没建租户就建的号）也能检索，不再回 400。</li>
+</ul>
+<h3 id="老库升级-共享化迁移">老库升级（共享化迁移）</h3>
+<p><code>tenant_id</code> 列在共享化前后都保留，但老库里按租户存的 chunk 得挪到共享池，否则谁都查不到：</p>
+<pre><code class="language-bash">ops-agent kb-migrate [--db PATH]
+# [ops-agent] 已把 14 个 chunk 从各租户归到共享池 tenant_id=0
+</code></pre>
+<p><code>ops-agent init-db</code> 也会<strong>幂等</strong>地跑同一件事（老库升级不需要额外动作）；没有非共享行时
+只是多一次 count 查询，重复执行不丢数据。迁移把 <code>content</code> / <code>embedding</code> / <code>source</code> 原样
+搬过去（vec0 不支持 <code>UPDATE</code>，只能读出→删→回写，在同一个事务里提交），不重新向量化。</p>
+<p><code>vec0</code> 是 sqlite-vec 的扩展模块（连接级），<code>ops-agent init-db</code> 会先装载扩展再建表；
+<code>kb_chunks_*</code> 是它自带的影子表，不算业务表（<code>init-db</code> 的表清单里已过滤）。</p>
+<h3 id="embedding">embedding</h3>
+<p><code>sentence-transformers</code> 多语言模型 <strong><code>paraphrase-multilingual-mpnet-base-v2</code></strong>（768 维，中英混检），
+<code>OPS_AGENT_EMBED_MODEL</code> 可换（<strong>必须 768 维</strong>，维度不符直接报错，不会静默写入错维度）。
+向量 L2 归一化后入库，检索返回 <code>distance</code>（L2）与 <code>similarity</code>（= 1 - d²/2，即余弦相似度）。
+模型<strong>懒加载</strong>：<code>ops-agent serve</code> 启动不加载，第一次检索/入库时才加载（首次会下载权重到 HF 缓存）。</p>
+<h3 id="分块">分块</h3>
+<p>文档原话「分块质量比选哪个向量库更重要」，所以分块策略是显式的：</p>
+<ol>
+<li>按空行切段（SOP 的小节 / 脚本注释块天然以空行分隔），行号全程保留；</li>
+<li>超长段落按句末标点（<code>。！？；!?;…</code>）拆句，再合并到接近 <code>--chunk-size</code>；</li>
+<li>贪心装块，块间保留尾部段落做重叠（<code>--overlap</code>），跨块上下文不断；</li>
+<li>相邻块的 <code>source</code> 行范围不跳行——正文一行都不会漏。</li>
+</ol>
+<h3 id="入库-命令">入库（命令）</h3>
+<pre><code class="language-bash"># 一个目录（递归 .md/.markdown/.txt/.rst）或若干文件——不需要 --tenant-id
+ops-agent kb-ingest docs/sop --root docs
+# 入库完成：12 个文件 / 86 个 chunk（替换旧块 0）
+# 数据库：/home/u/.ops-agent/ops-agent.db  共享池 tenant_id=0（知识库共享，不按租户隔离）
+
+ops-agent kb-ingest docs/sop/nginx-502.md --root docs --chunk-size 500 --overlap 80
+</code></pre>
+<ul>
+<li><code>--root</code> 决定 <code>source</code> 的相对路径基准（默认当前目录），跨机器也能对上原文；</li>
+<li><strong>重导自动替换</strong>：同一 <code>source</code> 前缀先删旧行再插新行，改文档不会留过期 chunk；</li>
+<li>按文件一个事务：半途失败不会留下「只导了一半」的文件；</li>
+<li><code>--tenant-id</code> <strong>已废弃但保留</strong>：传了不报错（老 SOP 与脚本里还带着），只会打印
+「知识库已改为共享，忽略该参数」到 stderr；chunk 一律写共享池 <code>tenant_id = 0</code>，
+不再校验租户是否存在。</li>
+</ul>
+<h3 id="检索">检索</h3>
+<pre><code class="language-bash">ops-agent kb-search &quot;nginx 502 网关错误怎么排查&quot; -k 3
+# 命中 3 条（全库共享，跨租户）
+# [1] similarity=0.767  distance=0.682  source=sop/nginx-502.md#L1-L15
+#     # nginx 502 Bad Gateway 排查 SOP ...
+
+ops-agent kb-search &quot;disk is full, no space left on device&quot; -k 2 --json
+</code></pre>
+<pre><code class="language-bash">curl -s -b cookie.txt 'http://127.0.0.1:8000/opsapi/kb/search?q=磁盘满了怎么办&amp;k=2' | jq '.hits[0].source'
+# &quot;sop/disk-full.md#L1-L18&quot;
+</code></pre>
+<p><code>GET /opsapi/kb/search?q=&amp;k=</code>（<code>k</code> 1–20，默认 5，需登录）返回：</p>
+<pre><code class="language-json">{&quot;query&quot;: &quot;...&quot;, &quot;k&quot;: 2, &quot;shared&quot;: true,
+ &quot;hits&quot;: [{&quot;rowid&quot;: 5, &quot;content&quot;: &quot;...&quot;, &quot;source&quot;: &quot;sop/disk-full.md#L1-L18&quot;,
+           &quot;tenant_id&quot;: 0, &quot;distance&quot;: 1.027, &quot;similarity&quot;: 0.473}]}
+</code></pre>
+<p><strong>共享，不做租户隔离</strong>：<code>shared</code> 固定为 <code>true</code>；不带租户条件，查询参数里传 <code>tenant_id</code>
+不生效，账号没绑租户也能查（不再回 400）。仍然<strong>必须登录</strong>——共享不等于公开，
+未登录照旧 401。每条 hit 里的 <code>tenant_id</code> 只是 <code>kb_chunks</code> 列的原值（共享池与迁移后的
+行都是 0），不代表过滤条件。跨语言可检（中文查询命中中文 SOP，英文查询同样命中中文 SOP，
+实测 similarity 0.66/0.77）。</p>
+<table>
+<thead>
+<tr>
+<th>环境变量</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>OPS_AGENT_EMBED_MODEL</code></td>
+<td><code>sentence-transformers/paraphrase-multilingual-mpnet-base-v2</code></td>
+<td>embedding 模型（必须 768 维）</td>
+</tr>
+</tbody>
+</table>
+<h2 id="包结构">包结构</h2>
+<pre><code>ops_agent/
+  cli.py       # 命令行入口：init-db / create-user / kb-ingest / kb-search / kb-migrate / serve
+  app.py       # FastAPI 应用：/opsapi 路由 + / 静态挂载（同一个进程）
+  api/         # /opsapi 路由汇总（auth / servers / overview / tasks / audit_logs / kb）
+  auth.py      # 登录与会话：PBKDF2 密码校验 + 签名 session cookie + 401 守卫
+  config.py    # 运行期配置（db 路径、静态目录、监听地址）
+  db.py        # SQLite 数据层：7 张业务表 + kb_chunks + WAL（init-db 一并装 append-only 触发器）
+  kb.py        # 知识库：kb_chunks(vec0) + 分块 + 多语言 embedding + 全库共享检索（+ 共享化迁移）
+  vector.py    # sqlite-vec 扩展装载 + 带扩展的连接（vec0 是连接级模块）
+  audit.py     # 审计日志：只插不改（单条 INSERT + BEFORE UPDATE/DELETE 触发器 + JSON/CSV 导出）
+  servers.py   # 服务器数据层：增删改查 + 租户隔离 + 删除时的凭证处理（级联/拒绝）
+  crypto.py    # 凭证加密：age 加解密（pyrage）+ 身份文件 0600 原子落盘（不进 db）
+  credentials.py # 凭证数据层：加密后写 encrypted_blob + 解密给执行后端（材料本身）
+  audit_cli.py # 审计日志命令行：list / export / record / verify（python -m ops_agent.audit_cli）
+  schema.sql   # 表结构 DDL（随包分发）
+  static/      # 前端静态产物（Next.js static export，由 scripts/build_web.sh 生成）
+web/           # 前端工程（Next.js App Router；Node 只在构建时用）
+  app/         # 路由：(app)/ 是带导航外壳的页面，login/ 独立
+  components/  # 导航（桌面侧栏 + 移动端底部标签栏）
+  lib/api.ts   # /opsapi 调用封装（同源 cookie）
+scripts/
+  build_web.sh # 构建前端静态产物（唯一需要 Node 的步骤）
+  backup-db.sh # SQLite 库每日备份（WAL 一致性快照 + 轮转）
+</code></pre>
+<h2 id="文档">文档</h2>
+<table>
+<thead>
+<tr>
+<th>文档</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="docs/%E5%9E%82%E7%9B%B4Agent%E5%BC%80%E5%8F%91%E6%96%B9%E6%A1%88.md">docs/垂直Agent开发方案.md</a></td>
+<td>产品定义与技术选型：做什么、用什么做（主文档 v3）</td>
+</tr>
+<tr>
+<td><a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-SQLite%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-SQLite模式.md</a></td>
+<td>MVP 阶段：SQLite + sqlite-vec，<code>pip install</code> 即跑</td>
+</tr>
+<tr>
+<td><a href="docs/%E5%9E%82%E7%9B%B4Agent%E6%95%B0%E6%8D%AE%E5%BA%93-Postgres%E6%A8%A1%E5%BC%8F.md">docs/垂直Agent数据库-Postgres模式.md</a></td>
+<td>规模化阶段：PostgreSQL + pgvector + Redis，含迁移路径</td>
+</tr>
+</tbody>
+</table>
+<p>开发过程跑在 Hermes + Claude Code 长线开发流水线上（另见流水线方案文档）。</p>
+<h2 id="开发">开发</h2>
+<pre><code class="language-bash">uv pip install -e &quot;.[dev]&quot;
+.venv/bin/python -m pytest -q
+ops-agent serve --reload          # 开发态自动重载
+</code></pre>
+
+  </main>
+</div>
+<div class="top" title="回到顶部">↑</div>
+<footer>由 scripts/build_readme_html.py 从 README.md 生成 · 改了 README 请重跑一次</footer>
+<script>
+(function(){
+  const links = Array.from(document.querySelectorAll('.sidebar a'));
+  const heads = links.map(a => document.getElementById(a.getAttribute('href').slice(1))).filter(Boolean);
+  const setActive = () => {
+    let cur = heads[0];
+    for (const h of heads) { if (h.getBoundingClientRect().top <= 120) cur = h; }
+    links.forEach(a => a.classList.toggle('active', cur && a.getAttribute('href') === '#' + cur.id));
+  };
+  document.addEventListener('scroll', setActive, {passive:true});
+  setActive();
+  const btn = document.querySelector('.top');
+  btn.addEventListener('click', () => window.scrollTo({top:0, behavior:'smooth'}));
+})();
+</script>
+</body>
+</html>
