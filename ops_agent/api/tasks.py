@@ -209,6 +209,17 @@ def _engine_evidence_module() -> Any:
     return engine_evidence
 
 
+def _engine_runner() -> Any:
+    """懒取建任务的后台排查入口（卡 t_69e39537）：引擎图 + 显式降级。
+
+    与其它 ``_engine_*`` 同口径：接口层不在启动路径上 import 引擎模块，避免把
+    langgraph 拖进启动路径。
+    """
+    from ..engine import runner as engine_runner  # noqa: PLC0415 —— 刻意懒导入
+
+    return engine_runner
+
+
 def _unbound_server() -> dict[str, Any]:
     """没绑定机器的步骤（计划 / 报告 / 机器清单 / 客户级任务）显示的机器信息。"""
     return {
@@ -554,20 +565,20 @@ PREFLIGHT_FAILED_DETAIL = "服务器连通性检查未通过"
 #: 预检失败记的审计动作名（audit_logs.command）：与卡 t_380d9a50 验收口径一致
 PREFLIGHT_FAILED_AUDIT = "diagnose.preflight_failed"
 
-#: 建任务时「没有启用模型」的 409 文案（卡 t_929bcaf6）：A2 前端要直接展示这一句原文，
-#: 不要改写、不要包成 ``{"error": ...}``——detail 就是展示文本本身。
+#: 建任务时「没有启用模型」的历史 409 文案（卡 t_929bcaf6 的遗留常量）。
+#: 卡 t_69e39537 起不再 409——建任务照常，后台引擎图不可用时**显式降级**为规则路径
+#: （计划文案「规则降级：没有启用任何模型配置」）。常量保留：patrol 等仍用它做
+#: 「未配模型」的提示文案，避免改动已发布接口的展示文本。
 MODEL_REQUIRED_DETAIL = "请先配置模型：设置 → 模型池启用一套模型后再发起排查"
 
 
 def _ensure_model_configured() -> None:
-    """建任务前置拦截（卡 t_929bcaf6）：没有启用任何模型就发起排查 → 409。
+    """建任务前置拦截（卡 t_929bcaf6，卡 t_69e39537 保留）：没有启用任何模型 → 409。
 
-    模型池**全局一份**（``model_configs`` 表没有 ``tenant_id``），不按租户过滤——用
-    只读连接查 :func:`ops_agent.model_config.active_config`，读到 ``None`` 即「没有可用模型」。
-
-    **配置读取异常不冒成 500**：age 密钥丢失 / 密文损坏 / pyrage 缺失等都按「没有可用
-    模型」处理（409），只在日志里留原因——配置问题不该把建任务接口打挂，更不该让用户
-    看到 500。
+    为什么保留 409 而不是静默降级：没配模型是**配置错误**，用户点两下就能修；
+    静默降级跑规则只会复现「答非所问」，还让人以为系统坏了。真正的运行时故障
+    （模型配好了但网关连不上 / 超时）才降级——那时 409 帮不上忙，能出结果更重要。
+    分界在 engine/runner._planner_degrade_reason：读不到配置=入口 409，调用失败=后台降级并标注。
     """
     con = _connect_ro()
     try:
@@ -774,7 +785,7 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     server_ids, target_server_id = _resolve_server_selection(payload)
 
     # 0) 建任务前置拦截（卡 t_929bcaf6）：没有启用模型 → 409，**不建任务、不预检、不进时间线**。
-    #    模型池全局一份（不按租户），用只读连接查 active_config；读配置异常同样按「无模型」处理。
+    #    卡 t_69e39537 起保留这条：配置错误要用户去修；运行时故障才在后台降级。
     _ensure_model_configured()
 
     # 1) 建任务之前逐台真实 SSH 预检（连不上就不开工，卡 t_380d9a50）。
@@ -835,8 +846,12 @@ async def create_task(payload: TaskCreate, user: auth.SessionUser = Depends(auth
     finally:
         con.close()
 
+    # 卡 t_69e39537：建任务线程接引擎图（LLM planner），模型不可用时显式降级为规则路径。
+    # 后台线程里 ``run_task_investigation`` 优先 ``graph.run_investigation``
+    # （``thread_id = tasks.id``），没有启用模型 / 模型调用失败 / 引擎异常时回
+    # ``diagnose.start_investigation``（计划文案「规则降级：<原因>」），绝不静默混用。
     thread = threading.Thread(
-        target=diagnose.start_investigation,
+        target=_engine_runner().run_task_investigation,
         kwargs={
             "task_id": task_id,
             "tenant_id": tenant_id,

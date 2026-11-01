@@ -1191,12 +1191,16 @@ def _service_restart_proposal(lowered_text: str) -> FixProposal | None:
     )
 
 
-def _legacy_plan(description: str) -> tuple[list[Any], Any | None, str]:
+def _legacy_plan(description: str, *, degrade_reason: str | None = None) -> tuple[list[Any], Any | None, str]:
     """从 ``check_templates`` 派生 legacy 路径（``start_investigation``）的检查项与处置建议。
 
     规则表已删（卡 t_565ef296），检查项 / 处置建议不再是独立常量，而是
     :mod:`ops_agent.engine.check_templates` 的单一来源。LLM 是唯一 planner，
     本函数只服务 API 兼容的 ``start_investigation``（不导出）。
+
+    ``degrade_reason``：卡 t_69e39537 的显式降级。非 ``None`` 时计划文案写
+    「规则降级：<原因>」（页面据此明确展示降级，不静默混用）；``None`` 时保留
+    历史「规则驱动，MVP」文案（patrol / 直接调用方的兼容口径）。
 
     返回 ``(checks, proposal, plan_text)``：
     - ``checks``：只读检查模板列表（基础检查先跑，关键词匹配追加，最多 6 项）；
@@ -1235,7 +1239,11 @@ def _legacy_plan(description: str) -> tuple[list[Any], Any | None, str]:
         proposal = _service_restart_proposal(lowered)
 
     # 计划文本（与旧 Plan.as_text 同口径，规则表已删只留「规则驱动」字样）
-    lines = ["排查计划（规则驱动，MVP）："]
+    if degrade_reason:
+        header = f"排查计划（规则降级：{degrade_reason}）："
+    else:
+        header = "排查计划（规则驱动，MVP）："
+    lines = [header]
     for index, check in enumerate(checks, start=1):
         lines.append(f"{index}. {check.title} — {check.command}")
     if proposal is not None:
@@ -1254,10 +1262,15 @@ def start_investigation(
     user_id: int | None,
     description: str,
     allow_writes: bool | None = None,
+    degrade_reason: str | None = None,
 ) -> None:
     """跑一次排查：计划 → 只读检查 →（有危险处置则挂起等审批）→ 报告。
 
     同步函数，由 API 层丢进后台线程跑；每一步落库后前端通过 SSE 立刻能看到。
+
+    ``degrade_reason``（卡 t_69e39537）：非 ``None`` 表示这是 LLM planner 不可用时的
+    **显式降级**，计划文案写「规则降级：<原因>」（页面据此展示降级）；``None`` 保留
+    历史「规则驱动，MVP」文案（patrol / 直接调用方的兼容口径）。
 
     看板卡 t_7dd725ef：支持多选服务器。``task_servers`` 有**多台**时，每条检查在**每台**上
     各跑一次（check × server 展开），``task_steps.server_id`` 记实际机器；审批**只挂一张卡**
@@ -1278,7 +1291,7 @@ def start_investigation(
             return
         # 多选机器清单（卡 t_7dd725ef）：>1 台 = 多机排查，<=1 台 = 老的单服务器 / 客户级路径
         selected_servers = load_task_servers(con, task_id, tenant_id=tenant_id)
-        checks, proposal, plan_text = _legacy_plan(description)
+        checks, proposal, plan_text = _legacy_plan(description, degrade_reason=degrade_reason)
 
         if len(selected_servers) > 1:
             # ---- 多机路径：check × server 展开，单台失败不中断 ----

@@ -284,6 +284,7 @@ def template_claims(
     steps: Sequence[Mapping[str, Any]],
     metrics: Sequence[Mapping[str, Any]],
     description: str,
+    suppress_no_anomaly: bool = False,
 ) -> list[dict[str, Any]]:
     """模板结论：从「结构化指标 + 步骤状态 + 现象描述」机械地推出结论并绑定证据。
 
@@ -294,6 +295,10 @@ def template_claims(
 
     模板只产出**越线**的结论（磁盘 ≥75%、内存 ≥85% 等）：负载这类只在指标卡片上
     展示的数值不形成结论，也就没有「结论 → 证据」的绑定义务。
+
+    ``suppress_no_anomaly``（看板卡 t_69e39537）：LLM 模式已有模型结论（ai_narrative）
+    时置 ``True``，**不再**机械地补「基础检查未发现明显异常。」——否则模型明明答了
+    「当前运行的服务有哪些」，报告结论段还回一句答非所问的「未发现明显异常」。
     """
     executed = executed_steps(steps)
     claims: list[dict[str, Any]] = []
@@ -370,8 +375,11 @@ def template_claims(
     if not claims:
         checks = [step for step in executed if step.get("action") == diagnose.STEP_CHECK]
         if checks:
-            for step in checks:
-                add("基础检查未发现明显异常。", step)
+            # 卡 t_69e39537：LLM 模式已有模型结论时，**不**机械地回「基础检查未发现明显异常。」
+            # ——模型明明答了「当前运行的服务有哪些」，报告结论段不能再答非所问。
+            if not suppress_no_anomaly:
+                for step in checks:
+                    add("基础检查未发现明显异常。", step)
         else:
             # 一条检查都没跑：这个结论没有证据可绑，只能进 unverified
             add("本次没有执行任何检查命令。", None, None)
@@ -558,9 +566,22 @@ def build_report(
     narrative = ai_narrative if ai_narrative is not None else extract_ai_narrative(steps)
     base = diagnose.build_report(task=task, steps=steps, description=description)
     metrics = list(base.get("metrics") or [])
-    claims = template_claims(steps=steps, metrics=metrics, description=description)
+    # 卡 t_69e39537：LLM 模式有模型结论时，模板不再机械地补「基础检查未发现明显异常。」
+    # ——报告结论段以模型结论为准回答提问本身，不再答非所问。
+    has_narrative = bool(narrative and str(narrative).strip())
+    claims = template_claims(
+        steps=steps,
+        metrics=metrics,
+        description=description,
+        suppress_no_anomaly=has_narrative,
+    )
     verified, unverified = verify_claims(claims, steps)
     findings_body, evidence_items, evidence_count = _findings_section(verified)
+
+    # 模型结论回答提问本身：模板没产出任何越线结论时，findings 段以模型结论为主
+    # （证据校验管不到它——它来自模型对现象的回答，不是某条命令的原始输出）。
+    if has_narrative and not verified:
+        findings_body = f"- {str(narrative).strip()}"
 
     sections: list[dict[str, Any]] = []
     for section in base.get("sections") or []:
