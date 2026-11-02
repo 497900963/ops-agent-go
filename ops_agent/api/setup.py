@@ -15,7 +15,7 @@
 
 全局拦截（``ops_agent/app.py`` 的中间件）：``needs_setup=true`` 时除 ``/opsapi/health``、
 ``/opsapi/version``、``/opsapi/auth/*``、``/opsapi/setup/*`` 外一律 409 +
-``{"detail": "尚未完成初始化：请先创建或选择客户", "code": "setup_required"}``；
+``{"detail": "尚未完成初始化：请先创建租户", "code": "setup_required"}``；
 「无环境时添加服务器」是唯一的例外，回 422（前端按钮禁用的依据）。
 
 硬边界：
@@ -49,12 +49,16 @@ COMMAND_TENANT_CREATED = "setup.tenant_created"
 COMMAND_BOUND = "setup.bound"
 
 #: 全局拦截的 409 载荷（code 是前端识别「重定向 /setup」的唯一依据）
-SETUP_REQUIRED_DETAIL = "尚未完成初始化：请先创建或选择客户"
+SETUP_REQUIRED_DETAIL = "尚未完成初始化：请先创建租户（首次登录会自动进入向导）"
 SETUP_REQUIRED_CODE = "setup_required"
 
 #: 全局拦截放行的路径：``needs_setup=true`` 时这些仍可访问（登录 / 向导本身 / 探针）。
+#:
+#: ``/opsapi/models`` 也在里面：**模型池是全局一份**（``model_configs`` 没有 ``tenant_id``），
+#: 配模型不需要先有租户。曾经漏掉这一条，导致刚装完的用户先去「设置 → 模型」保存时报
+#: 409「尚未完成初始化」，看起来像配置报错（用户 2026-11-02 反馈）。仍然要求登录 + admin。
 EXEMPT_PATHS: frozenset[str] = frozenset({"/opsapi/health", "/opsapi/version"})
-EXEMPT_PREFIXES: tuple[str, ...] = ("/opsapi/auth/", "/opsapi/setup/")
+EXEMPT_PREFIXES: tuple[str, ...] = ("/opsapi/auth/", "/opsapi/setup/", "/opsapi/models")
 
 
 def is_exempt_setup_path(path: str) -> bool:
@@ -363,7 +367,7 @@ def create_setup_environment(
     - 该租户已有环境 → 409「已完成初始化」（本接口只管第一个环境）。
     """
     if user.tenant_id is None:
-        raise HTTPException(status_code=409, detail="当前账号未绑定租户：请先创建或选择客户")
+        raise HTTPException(status_code=409, detail="当前账号未绑定租户：请先在向导里创建或选择租户")
     with _connection() as con:
         existing = environments.list_environments(con, tenant_id=int(user.tenant_id))
         if existing:

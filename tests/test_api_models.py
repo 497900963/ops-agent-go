@@ -363,31 +363,34 @@ def test_member_is_forbidden_on_every_endpoint(env, make_client, method, path):
     assert_no_key(resp.text)
 
 
-def test_admin_without_tenant_cannot_write(env, make_client):
-    """admin 但没绑租户：读写一律 409 setup_required。
+def test_admin_without_tenant_can_still_manage_models(env, make_client):
+    """admin 但没绑租户：**模型池照常可读写**（全局配置，与租户无关）。
 
-    2026-11-01 口径变更：没租户 = 整站未初始化，连只读也拦（以前只读列表放行，
-    现在统一走 setup 向导）。前端收到 409 跳 /setup 建租户。
+    2026-11-02 口径：``model_configs`` 没有 ``tenant_id``，模型池是全局一份，
+    配模型不该要求先建租户。曾经漏掉这条豁免，刚装完的用户去「设置 → 模型」保存时
+    收到 409「尚未完成初始化」，看起来像配置报错（用户反馈）。
+    业务数据（服务器/凭证/任务）仍然 409——那些确实要租户锚点。
     """
     client = make_client("frank")
+
     listing = client.get(API)
-    assert listing.status_code == 409
-    assert listing.json()["code"] == "setup_required"
+    assert listing.status_code == 200, listing.text
     assert_no_key(listing.text)
 
-    writes = [
-        ("post", API, new_body()),
-        ("patch", f"{API}/1", {"name": "改了名", "api_key": API_KEY}),
-        ("delete", f"{API}/1", None),
-        ("post", f"{API}/1/activate", None),
-        ("post", f"{API}/1/deactivate", None),
-        ("post", f"{API}/1/test", None),
-    ]
-    for method, path, body in writes:
-        resp = getattr(client, method)(path, json=body) if body is not None else getattr(client, method)(path)
-        assert resp.status_code == 409, (method, path, resp.status_code)
-        assert resp.json()["code"] == "setup_required"
-        assert_no_key(resp.text)
+    created = client.post(API, json=new_body())
+    assert created.status_code == 201, created.text
+    assert_no_key(created.text)
+    mid = created.json()["model"]["id"]
+
+    assert client.patch(f"{API}/{mid}", json={"name": "改了名"}).status_code == 200
+    assert client.post(f"{API}/{mid}/activate").status_code == 200
+    assert client.post(f"{API}/{mid}/deactivate").status_code == 200
+    assert client.post(f"{API}/{mid}/test").status_code == 200
+    assert client.delete(f"{API}/{mid}").status_code == 200
+
+    # 对照：业务数据仍然被 setup 守卫拦住（没有租户锚点）
+    assert client.get("/opsapi/servers").status_code == 409
+    assert client.get("/opsapi/tasks").status_code == 409
 
 
 # ============================================================ GET

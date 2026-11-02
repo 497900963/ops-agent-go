@@ -159,6 +159,17 @@ def admin(user: auth.SessionUser = Depends(auth.require_admin)) -> auth.SessionU
     return user
 
 
+def _audit_tenant(user: auth.SessionUser) -> int | None:
+    """模型池是**系统级**配置（``model_configs`` 没有 ``tenant_id``），审计行记 NULL。
+
+    这里**不能**用 :func:`ops_agent.auth.scope_tenant_id`：它在 server 模式下对「没绑租户的
+    admin」直接抛 403「不能操作模型配置；请管理员用 ops-agent create-user --tenant-id 指定租户」。
+    刚装完、还没走完向导的用户去「设置 → 模型」保存时会撞上这句，看起来像配置报错
+    （用户 2026-11-02 反馈）。模型池与租户无关，未绑租户也能配，审计按系统级事件记 NULL。
+    """
+    return user.tenant_id
+
+
 @contextmanager
 def _connection(user: auth.SessionUser) -> Iterator[store.StoreConnection]:
     """读写连接（卡 t_c5e1bac0 缺陷 B）。
@@ -366,7 +377,7 @@ def _record_audit(
     con: store.StoreConnection,
     *,
     user: auth.SessionUser,
-    tenant_id: int,
+    tenant_id: int | None,
     command: str,
     result: str,
 ) -> None:
@@ -410,7 +421,7 @@ def _error_kind(exc: HTTPException) -> str:
 def _record_failure(
     *,
     user: auth.SessionUser,
-    tenant_id: int,
+    tenant_id: int | None,
     command: str,
     target_id: int | None,
     exc: HTTPException,
@@ -447,7 +458,7 @@ def _record_failure(
 
 
 def _do_create(
-    *, user: auth.SessionUser, tenant_id: int, fields: dict[str, Any]
+    *, user: auth.SessionUser, tenant_id: int | None, fields: dict[str, Any]
 ) -> dict[str, Any]:
     """新增配置（默认 enabled=0，不自动顶掉当前生效那条）+ 落审计。"""
     started = time.perf_counter()
@@ -481,7 +492,7 @@ def _do_create(
 
 
 def _do_update(
-    *, user: auth.SessionUser, tenant_id: int, config_id: int, fields: dict[str, Any]
+    *, user: auth.SessionUser, tenant_id: int | None, config_id: int, fields: dict[str, Any]
 ) -> dict[str, Any]:
     """改参数（与可选的密钥轮换）+ 落审计。不动 enabled。"""
     started = time.perf_counter()
@@ -553,7 +564,7 @@ async def create_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """新增一条模型配置（admin only）。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
     try:
         payload = _read_object(await request.body(), allowed=CREATE_FIELDS, action="新增模型配置")
         api_key = _api_key_field(payload)
@@ -599,7 +610,7 @@ async def update_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """改一条模型配置的参数（admin only）。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
     try:
         payload = _read_object(await request.body(), allowed=PATCH_FIELDS, action="修改模型配置")
 
@@ -659,7 +670,7 @@ def activate_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """启用一条配置（admin only）。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
     started = time.perf_counter()
     try:
         with _connection(admin_user) as con:
@@ -709,7 +720,7 @@ def deactivate_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """停用一条配置（admin only）。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
     started = time.perf_counter()
     try:
         with _connection(admin_user) as con:
@@ -749,7 +760,7 @@ def delete_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """删除一条配置（admin only）；不存在的 id 返回 404。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
     started = time.perf_counter()
     try:
         with _connection(admin_user) as con:
@@ -796,7 +807,7 @@ async def test_model(
     admin_user: auth.SessionUser = Depends(admin),
 ) -> dict[str, Any]:
     """连通性测试（admin only）：真发一次请求，不 mock。"""
-    tenant_id = auth.scope_tenant_id(admin_user)
+    tenant_id = _audit_tenant(admin_user)
 
     with _connection(admin_user) as con:
         row = mc.get_row(con, config_id)
@@ -843,7 +854,7 @@ async def test_model(
     }
 
 
-def _record_audit_outside(*, user: auth.SessionUser, tenant_id: int, command: str, result: str) -> None:
+def _record_audit_outside(*, user: auth.SessionUser, tenant_id: int | None, command: str, result: str) -> None:
     """连通性测试的审计单独开连接：网络调用耗时长，不占用读配置那条连接。"""
     try:
         con = store.connect_writable()
