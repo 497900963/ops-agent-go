@@ -100,6 +100,11 @@ COPY <<'EOF' /usr/local/bin/ops-agent-entrypoint
 set -e
 # init-db 幂等：补缺的表 / 列 / 触发器，已有数据不动。失败就别起服务（不静默带病跑）。
 ops-agent init-db
+# 凭证加密密钥（age）：模型 API Key 与服务器凭证写库前都要用它加密。此前安装器没生成，
+# 新装用户在「添加模型」那一步会撞 503「age 加密密钥不可用」。
+# 幂等：/data 具名卷里已有密钥时不覆盖（覆盖等于让库里已有凭证永久解不开），只在卷为空时生成。
+# 生成失败不阻断启动，但必须吵一句——否则又变成「起得来，一加模型就报错」。
+ops-agent init-age-key || echo "[ops-agent] WARNING: age 密钥生成失败，添加模型/凭证会报 503" >&2
 exec ops-agent serve
 EOF
 RUN chmod +x /usr/local/bin/ops-agent-entrypoint

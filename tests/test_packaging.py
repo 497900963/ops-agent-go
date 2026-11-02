@@ -108,6 +108,39 @@ def test_install_sh_supports_kb_extra():
     assert "Intel Mac" in script, "Intel Mac 上要提示知识库不可用"
 
 
+def test_every_installer_generates_age_identity():
+    """所有安装入口都要生成 age 密钥：模型 API Key / 服务器凭证写库前都要用它加密。
+
+    回归 t_bf751b80 之后的实测缺陷：安装器只跑 ``init-db`` 与 ``create-user``，
+    没一处生成 age 身份。新装用户走完安装、登录、建租户、建服务器全通，唯独第一次
+    「添加模型」撞 503「age 加密密钥不可用」——而重装同样无效（安装器压根不做这件事）。
+
+    这条断言守的是「装完就能用」：四个入口一个都不能漏。
+    """
+    installers = {
+        "install.sh": ROOT / "install.sh",
+        "install.ps1": ROOT / "install.ps1",
+        "deploy/install.sh": ROOT / "deploy" / "install.sh",
+        "Dockerfile": ROOT / "Dockerfile",
+    }
+    missing = [
+        name for name, path in installers.items()
+        if "init-age-key" not in path.read_text(encoding="utf-8")
+    ]
+    assert not missing, f"这些安装入口没有生成 age 密钥，装完添加模型会 503：{missing}"
+
+
+def test_age_identity_generation_is_idempotent_and_never_overwrites():
+    """``init-age-key`` 必须幂等且默认不覆盖。
+
+    安装器每次安装 / 每次升级都会跑这一步，所以「已存在就跳过」是硬要求：
+    覆盖身份等于让库里所有用旧密钥加密的凭证永久解不开。
+    """
+    script = (ROOT / "install.sh").read_text(encoding="utf-8")
+    assert "init-age-key" in script
+    assert "--overwrite" not in script, "安装器绝不能传 --overwrite：会让库里凭证永久解不开"
+
+
 def test_entry_point_is_ops_agent_serve():
     scripts = _project()["scripts"]
     assert scripts["ops-agent"] == "ops_agent.cli:main"
