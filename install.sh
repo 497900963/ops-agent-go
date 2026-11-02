@@ -572,6 +572,15 @@ if command -v ops-agent >/dev/null 2>&1; then
   ops-agent --version
   if [ "$NO_INIT" -eq 0 ]; then
     ops-agent init-db
+    # 凭证加密密钥（age）：模型 API Key 与服务器凭证写库前都要用它加密。此前只有 README
+    # 提到要手动生成，安装器没做，新装用户会在「添加模型」那一步撞 503「age 加密密钥不可用」。
+    # 幂等：已存在时不覆盖、不报错（覆盖等于让库里已有凭证永久解不开），所以每次安装都跑。
+    # 失败不阻断安装，但要当场喊出来——否则又会变成「装好了，一加模型就报错」。
+    if ops-agent init-age-key; then
+      :
+    else
+      warn "age 加密密钥生成失败；添加模型/凭证会报 503。请手动执行：ops-agent init-age-key"
+    fi
     INIT_OK=1
   fi
 else

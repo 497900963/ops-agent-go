@@ -399,6 +399,16 @@ as_user env OPS_AGENT_DATA_DIR="$DATA_DIR" OPS_AGENT_DB="$DB" \
   "$VENV_DIR/bin/ops-agent" init-db
 chmod 600 "$DB" 2>/dev/null || true
 
+# 凭证加密密钥（age）：模型 API Key 与服务器凭证写库前都要用它加密，此前安装器没生成，
+# 新装用户会在「添加模型」那一步撞 503「age 加密密钥不可用」。
+# 必须 as_user + OPS_AGENT_DATA_DIR：密钥默认落在数据目录（$DATA_DIR/age-identity.txt），
+# 用 root 跑会生成到 /root/.ops-agent，服务以 $SERVICE_USER 运行照样读不到。
+# 幂等：已存在时不覆盖（覆盖等于让库里已有凭证永久解不开），所以每次升级都跑。
+info "确认 age 加密密钥：$DATA_DIR/age-identity.txt"
+as_user env OPS_AGENT_DATA_DIR="$DATA_DIR" OPS_AGENT_DB="$DB" \
+  "$VENV_DIR/bin/ops-agent" init-age-key \
+  || warn "age 密钥生成失败；添加模型/凭证会报 503。请手动执行：ops-agent init-age-key"
+
 info "确认租户"
 TENANT_ID="$(as_user env OPS_AGENT_DB="$DB" "$VENV_DIR/bin/python" - "$TENANT_NAME" <<'PY'
 import os
