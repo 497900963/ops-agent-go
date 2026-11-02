@@ -341,6 +341,53 @@ CREATE TABLE IF NOT EXISTS public.patrol_events(
 );
 
 
+-- ================================================================ 4b. 服务 / 业务应用资产
+-- （看板卡 t_d2700c9e / t_8aee534e）：前端 /apps 页的数据源。列名 / 列序 / 可空性 /
+-- CHECK 与 SQLite 侧逐列一致（INTEGER→BIGSERIAL / BIGINT，TEXT 时间列→TIMESTAMPTZ）。
+-- 两张表都带 tenant_id，必须挂 RLS（§8）。
+--
+-- services：业务系统/应用实体。log_paths 是 JSON 数组文本（出仓时反序列化成 list）；
+-- 软删用 archived_at（非 NULL = 归档，默认列表不返回）；同租户下「未归档的 name」唯一
+-- （部分唯一索引只收录 archived_at IS NULL 的行，归档后原名字可复用）。kind / env 是
+-- 自由文本（前端 datalist 只给建议值，不锁死值域）。
+CREATE TABLE IF NOT EXISTS public.services(
+    id         BIGSERIAL PRIMARY KEY,
+    tenant_id  BIGINT REFERENCES public.tenants(id),
+    name       TEXT,
+    kind       TEXT,
+    env        TEXT,
+    owner      TEXT,
+    health_url TEXT,
+    log_paths  TEXT,
+    notes      TEXT,
+    created_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ,
+    archived_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_services_tenant_name
+    ON public.services(tenant_id, name) WHERE archived_at IS NULL;
+
+-- service_links：服务依赖——应用→机器/容器（kind='server'，server_id 指 servers）、
+-- 应用→中间件（kind='middleware'，不落表，字段直接写进 target_name / target_host /
+-- target_port）、应用→服务（kind='service'，target_service_id 指 services）。
+-- 跨租户引用由接口层先校验（本仓储的 own_servers / own_services 只认本租户的行），
+-- RLS 在这里兜底——跨租户的行在库层就看不见、写不进。
+CREATE TABLE IF NOT EXISTS public.service_links(
+    id                BIGSERIAL PRIMARY KEY,
+    tenant_id         BIGINT REFERENCES public.tenants(id),
+    service_id        BIGINT REFERENCES public.services(id),
+    kind              TEXT NOT NULL CHECK (kind IN ('server', 'middleware', 'service')),
+    server_id         BIGINT REFERENCES public.servers(id),
+    container         TEXT,
+    target_service_id BIGINT REFERENCES public.services(id),
+    target_name       TEXT,
+    target_host       TEXT,
+    target_port       BIGINT,
+    log_path          TEXT,
+    note              TEXT
+);
+
+
 -- ================================================================ 5. 知识库向量表
 -- pgvector：vector(768) + HNSW。维度与 SQLite 侧的 embedding FLOAT[768] 硬绑定
 -- （ops_agent.kb.EMBEDDING_DIM = 768 = ops_agent.store.postgres.EMBEDDING_DIM）。
@@ -466,6 +513,13 @@ CREATE INDEX IF NOT EXISTS idx_patrol_runs_schedule ON public.patrol_runs(schedu
 CREATE INDEX IF NOT EXISTS idx_patrol_thresholds_tenant ON public.patrol_thresholds(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_patrol_events_tenant_created
     ON public.patrol_events(tenant_id, created_at);
+-- 服务两张表（看板卡 t_8aee534e）：services 按租户过滤 + 列表排序；
+-- service_links 按 service_id 取依赖、按 server_id 反查服务。
+CREATE INDEX IF NOT EXISTS idx_services_tenant ON public.services(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_service_links_service
+    ON public.service_links(service_id, tenant_id);
+CREATE INDEX IF NOT EXISTS idx_service_links_server
+    ON public.service_links(server_id);
 
 
 -- ================================================================ 7. task_steps 的租户判定
@@ -507,7 +561,8 @@ BEGIN
                              'tasks','task_steps','audit_logs','kb_chunks',
                              'tenant_models',
                              'patrol_schedules','patrol_runs','patrol_thresholds',
-                             'patrol_events']
+                             'patrol_events',
+                             'services','service_links']
     LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format('ALTER TABLE public.%I FORCE  ROW LEVEL SECURITY', t);
@@ -525,7 +580,8 @@ BEGIN
     FOREACH t IN ARRAY ARRAY['users','servers','environments','credentials',
                              'tasks','kb_chunks','tenant_models',
                              'patrol_schedules','patrol_runs','patrol_thresholds',
-                             'patrol_events']
+                             'patrol_events',
+                             'services','service_links']
     LOOP
         pred := format('%I.tenant_id = public.current_tenant_id()', t);
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation  ON public.%I', t);

@@ -123,6 +123,23 @@ def _login(client: TestClient, username: str = "alice", password: str = PASSWORD
     assert resp.status_code == 200, resp.text
 
 
+def _make_admin(db_file) -> None:
+    """把 alice 提为 admin（写策略 API 是 admin only）。"""
+    con = sqlite3.connect(db_file)
+    con.execute("UPDATE users SET role = 'admin' WHERE id = 1")
+    con.commit()
+    con.close()
+    auth.reset_caches()
+
+
+def _enable_write_policy(client: TestClient, db_file) -> None:
+    """打开本租户的写开关（卡 t_50c8155c / t_b3feacf9）：让闸门放行可逆动作到执行器。"""
+    _login(client)
+    _make_admin(db_file)
+    resp = client.put("/opsapi/write-policy", json={"enabled": True})
+    assert resp.status_code == 200, resp.text
+
+
 def _create(client: TestClient, description: str = "帮我看看机器状态") -> dict[str, Any]:
     resp = client.post("/opsapi/tasks", json={"server_id": 1, "description": description})
     assert resp.status_code == 201, resp.text
@@ -405,12 +422,17 @@ def test_engine_exception_fails_the_step_and_finishes_the_task(client, monkeypat
     assert next(frame for frame in frames if frame["event"] == "end")["data"]["status"] == "failed"
 
 
-def test_approved_fix_that_raises_fails_the_task(client, monkeypatch):
-    """审批已放行、处置命令执行时抛异常：任务判失败，报告照常可取（时间线有失败留痕）。"""
+def test_approved_fix_that_raises_fails_the_task(client, app_env, monkeypatch):
+    """审批已放行、处置命令执行时抛异常：任务判失败，报告照常可取（时间线有失败留痕）。
+
+    卡 t_50c8155c / t_b3feacf9：用可逆动作（systemctl restart nginx）+ 打开写开关，
+    让闸门放行到 ``decide_approval``，再验执行器抛异常时任务判失败。
+    """
+    _enable_write_policy(client, app_env["db"])
     monkeypatch.setattr(diagnose, "resolve_executor", lambda *args, **kwargs: _RaisesOnFix())
 
     _login(client)
-    created = _create(client, "服务器磁盘快满了，日志写不进去")
+    created = _create(client, "nginx 挂了，页面 502")
     created = _wait_task(client, created["id"], until=("pending_approval",))
 
     resp = client.post(f"/opsapi/tasks/{created['id']}/approval", json={"decision": "approve"})
@@ -428,7 +450,7 @@ def test_approved_fix_that_raises_fails_the_task(client, monkeypatch):
 
     # 对照：同样走审批、但本地只读保护模式故意没执行，那不算失败
     monkeypatch.setattr(diagnose, "resolve_executor", lambda *a, **k: diagnose.LocalExecutor())
-    protected = _create(client, "服务器磁盘快满了，日志写不进去")
+    protected = _create(client, "nginx 挂了，页面 502")
     protected = _wait_task(client, protected["id"], until=("pending_approval",))
     resp = client.post(f"/opsapi/tasks/{protected['id']}/approval", json={"decision": "approve"})
     assert resp.status_code == 200, resp.text

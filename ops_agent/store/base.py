@@ -1126,6 +1126,240 @@ class TimelineRepository(ABC):
         return [dict(row) for row in rows]
 
 
+# ------------------------------------------------------------------ 服务 / 应用资产
+#
+# 业务资产模型（看板卡 t_d2700c9e / t_8aee534e）：``services``（业务系统/应用实体）+
+# ``service_links``（服务依赖）。前端 `/apps` 页的数据源，接口挂在 `/opsapi/services*`。
+#
+# 两张表：
+# - ``services``：业务系统/应用实体（订单服务、网关 …）。``name / kind / env / owner /
+#   health_url / log_paths``（JSON 数组文本）/ ``notes``；软删用 ``archived_at``
+#   （置非 NULL 即归档，不出现在默认列表里）；同租户下「未归档的 name」唯一。
+# - ``service_links``：服务依赖——应用→机器/容器（``kind='server'``，``server_id`` 指
+#   ``servers``）、应用→中间件（``kind='middleware'``，不落表，字段直接写进
+#   ``target_name`` / ``target_host`` / ``target_port``）、应用→服务（``kind='service'``，
+#   ``target_service_id`` 指 ``services``）。
+#
+# 全部查询带 ``tenant_id``（多租户隔离）。跨租户引用（``service_links`` 指向别的租户的
+# ``server`` / ``service``）由**接口层先校验**（本仓储的 :meth:`own_servers` /
+# :meth:`own_services` 只认本租户的行，别的租户的 id 一律当「不存在」→ 404），RLS 在
+# Postgres 侧兜底——跨租户的行在库层就看不见、写不进。
+
+
+class ServiceRepository(ABC):
+    """服务/应用资产仓储（``services`` / ``service_links``）。
+
+    ``log_paths`` 在库里是 JSON 数组文本，出仓时反序列化成 Python ``list``
+    （接口层只见到 ``list``，不接触 JSON 文本）。
+    """
+
+    # ---- services ----
+
+    @abstractmethod
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        kind: str,
+        env: str,
+        owner: str | None,
+        health_url: str | None,
+        log_paths: list[str],
+        notes: str | None,
+        created_at: str,
+        updated_at: str,
+    ) -> dict[str, Any]:
+        """新增一个服务，返回整行（含 ``id`` 与反序列化后的 ``log_paths``）。
+
+        ``(tenant_id, name)`` 撞唯一（未归档）时抛 :class:`ConstraintViolation`（对外 409）。
+        """
+
+    @abstractmethod
+    def update(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        changes: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        """局部更新**未归档**服务。
+
+        ``changes`` 只含要改的字段（``name`` / ``kind`` / ``env`` / ``owner`` /
+        ``health_url`` / ``log_paths`` / ``notes``），值已由接口层清洗。
+        返回更新后的整行；不存在或已归档返回 ``None``。
+        """
+
+    @abstractmethod
+    def archive(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        archived_at: str,
+    ) -> bool:
+        """软删：置 ``archived_at``。返回是否真的归档了一行（不存在/已归档 → False）。"""
+
+    @abstractmethod
+    def get(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        include_archived: bool = False,
+    ) -> dict[str, Any] | None:
+        """按 ``id`` 取服务（默认不含已归档）。跨租户与不存在都返回 ``None``（对外 404）。"""
+
+    @abstractmethod
+    def list_page(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        kind: str | None = None,
+        env: str | None = None,
+        q: str | None = None,
+        limit: int,
+        offset: int,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        """分页列表（``created_at`` 倒序，同刻按 ``id`` 倒序）。
+
+        ``kind`` / ``env`` 精确过滤；``q`` 对 ``name`` / ``owner`` 做包含匹配
+        （``LIKE %q%``）。``include_archived=True`` 时含已归档（软删后可见性由接口层定）。
+        """
+
+    @abstractmethod
+    def count(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        kind: str | None = None,
+        env: str | None = None,
+        q: str | None = None,
+        include_archived: bool = False,
+    ) -> int:
+        """与 :meth:`list_page` 同一组过滤的总行数（翻页用）。"""
+
+    # ---- service_links ----
+
+    @abstractmethod
+    def replace_links(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        links: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """事务内先删后插，批量替换一条服务的全部依赖。
+
+        ``links`` 是 ``service_links`` 行的字段子集（不含 ``id`` / ``tenant_id`` /
+        ``service_id``——它们由本方法统一写）。**调用方必须已做跨租户校验**：
+        ``server_id`` / ``target_service_id`` 只接受本租户的行。
+        """
+
+    @abstractmethod
+    def add_link(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        link: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """追加一条依赖，返回该行（含 ``id``）。调用方必须已做跨租户校验。"""
+
+    @abstractmethod
+    def remove_link(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        link_id: int,
+    ) -> bool:
+        """删除一条依赖（``id`` + ``service_id`` + ``tenant_id`` 三条件都命中才删）。"""
+
+    @abstractmethod
+    def links_of(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+    ) -> list[dict[str, Any]]:
+        """一条服务的全部依赖行（接口层按 ``kind`` 分组为 servers/services/middleware）。"""
+
+    @abstractmethod
+    def link_counts(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_ids: Sequence[int],
+    ) -> dict[int, dict[str, int]]:
+        """一批服务的依赖计数：``{service_id: {"servers": n, "services": n, "middleware": n}}``。
+
+        列表页每行的「依赖数」列一次聚合取出，避免 N+1。
+        """
+
+    @abstractmethod
+    def link_details(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """一条服务的依赖明细（详情页用），按 ``kind`` 分组：
+
+        - ``servers``：``{"server_id", "server_name", "host", "port", "container_name"}``
+          （JOIN ``servers`` 取机器名 / host / port；``server_name`` 可为空——机器可能已被删）；
+        - ``services``：``{"id", "name", "kind"}``（JOIN ``services`` 取目标服务名）；
+        - ``middleware``：``{"id": None, "name", "host", "port"}``（中间件不落表，
+          字段直接来自 ``service_links`` 行）。
+        """
+
+    @abstractmethod
+    def services_by_server(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+    ) -> list[dict[str, Any]]:
+        """反查「哪些服务跑在这台机器上」（``service_links.kind='server'`` 且
+        ``server_id`` 匹配）；用于机器详情页列出挂载的应用。"""
+
+    # ---- 跨租户引用校验（link 目标必须是本租户的行，否则接口层回 404）----
+
+    @abstractmethod
+    def own_servers(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_ids: Sequence[int],
+    ) -> set[int]:
+        """给定 ``server_id`` 集合里**属于本租户**的那些（跨租户的 id 不出现）。"""
+
+    @abstractmethod
+    def own_services(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_ids: Sequence[int],
+    ) -> set[int]:
+        """给定 ``service_id`` 集合里**属于本租户**的那些（跨租户的 id 不出现）。"""
+
+
 # ----
 # ------------------------------------------------------------------------ 后端接口
 
@@ -1182,6 +1416,10 @@ class Store(ABC):
     @property
     @abstractmethod
     def environments(self) -> EnvironmentRepository: ...
+
+    @property
+    @abstractmethod
+    def services(self) -> ServiceRepository: ...
 
     @property
     @abstractmethod

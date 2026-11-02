@@ -233,6 +233,59 @@ CREATE TABLE IF NOT EXISTS patrol_events(
     created_at TEXT
 );
 
+-- 服务 / 业务应用资产（看板卡 t_d2700c9e / t_8aee534e）。
+-- name / kind / env / owner / health_url / notes 由接口层录入；log_paths 是 JSON 数组文本
+-- （出仓时反序列化成 list，接口层不接触 JSON 文本）；软删用 archived_at（非 NULL = 归档，
+-- 默认列表不返回，同名可再建）。同租户下「未归档的 name」唯一：部分唯一索引收录
+-- archived_at IS NULL 的行，归档后原名字可复用。
+-- 实际建表在 ops_agent/store/sqlite.py 的 SCHEMA_SQL，这里只是参考。
+CREATE TABLE IF NOT EXISTS services(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    name TEXT,
+    kind TEXT,
+    env TEXT,
+    owner TEXT,
+    health_url TEXT,
+    log_paths TEXT,
+    notes TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    archived_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_services_tenant_name
+    ON services(tenant_id, name) WHERE archived_at IS NULL;
+
+-- 服务依赖：应用→机器/容器（kind='server'）、应用→中间件（kind='middleware'）、
+-- 应用→另一个服务（kind='service'）。middleware 不落表，字段直接写进 target_*。
+-- 实际建表在 ops_agent/store/sqlite.py 的 SCHEMA_SQL，这里只是参考。
+CREATE TABLE IF NOT EXISTS service_links(
+    id INTEGER PRIMARY KEY,
+    tenant_id INTEGER REFERENCES tenants(id),
+    service_id INTEGER REFERENCES services(id),
+    kind TEXT NOT NULL CHECK (kind IN ('server', 'middleware', 'service')),
+    server_id INTEGER REFERENCES servers(id),
+    container TEXT,
+    target_service_id INTEGER REFERENCES services(id),
+    target_name TEXT,
+    target_host TEXT,
+    target_port INTEGER,
+    log_path TEXT,
+    note TEXT
+);
+
+-- 租户写操作开关（看板卡 t_50c8155c / t_b3feacf9）：按客户开关「批准后是否真执行」。
+-- enabled=0 默认关（只出方案不执行）；allowed_actions 存 JSON 数组（NULL / 空 = 放行白名单
+-- 内全部可逆动作）。一个租户一行（tenant_id 主键）。admin only 才能改。
+-- 实际建表在 ops_agent/write_policy.py 的 WRITE_POLICIES_DDL，这里只是参考。
+CREATE TABLE IF NOT EXISTS tenant_write_policies(
+    tenant_id INTEGER PRIMARY KEY REFERENCES tenants(id),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    allowed_actions TEXT,
+    updated_at TEXT,
+    updated_by INTEGER
+);
+
 -- 知识库 chunk（sqlite-vec 虚拟表，向量检索）
 -- 文档 §表结构 原文：CREATE VIRTUAL TABLE kb_chunks USING vec0(content TEXT, embedding FLOAT[768], tenant_id INTEGER, source TEXT);
 -- vec0 是扩展模块，必须先在连接上装载 sqlite-vec，所以这句不在本文件里执行：

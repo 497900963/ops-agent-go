@@ -52,7 +52,7 @@ from urllib.parse import urljoin, urlparse
 from langgraph.errors import GraphInterrupt
 from langgraph.types import interrupt
 
-from .. import audit, credentials, db, diagnose, metrics, redact, servers, ssh
+from .. import audit, credentials, db, diagnose, metrics, redact, remediation, servers, ssh
 from . import check_templates
 from .report import attach_evidence as attach_report_evidence
 from ..diagnose import (
@@ -424,6 +424,10 @@ class EngineContext:
     executor_provider: ExecutorProvider | None = None
     kb_search_fn: KnowledgeSearch | None = None
     gate: Gate | None = None
+    #: 租户写操作开关（卡 t_50c8155c / t_b3feacf9）：来自 ``tenant_write_policies`` 表。
+    #: ``None`` = 调用方未接入租户开关 → ``propose_fix`` 保持 legacy 行为（批准后执行），
+    #: 由生产路径从库里取策略后注入。设置后即启用「批准后是否真执行」闸门。
+    write_policy: remediation.WritePolicy | None = None
 
     def approval_gate(self) -> Gate:
         """审批闸门：默认 ``langgraph.types.interrupt``（挂起 + 从检查点续跑）。"""
@@ -1248,6 +1252,51 @@ class Toolkit:
                     step=fix_step,
                     extra={"payload": payload, "outcome": "done" if _exit_code_of(output) in (0, None) else "failed"},
                 )
+
+            # 卡 t_50c8155c / t_b3feacf9：批准后是否真执行——客户开关 + 可逆性白名单。
+            # write_policy 未配置（None）= 调用方未接入租户开关 → 保持 legacy 行为（执行）。
+            # 生产路径由 api/tasks.py 从 tenant_write_policies 取策略后注入 EngineContext。
+            policy = self.ctx.write_policy
+            if policy is not None:
+                decision_exec = remediation.decide_execution(command, policy=policy)
+                if not decision_exec.should_execute:
+                    note = decision_exec.note
+                    if decision_exec.plan_text:
+                        note = (note + "\n" + decision_exec.plan_text) if note else decision_exec.plan_text
+                    result = ExecResult(command, exit_code=None, note=note, protected=True)
+                    output = format_output(result)
+                    summary, total = truncate_output(output)
+                    fix_step = insert_step(
+                        con,
+                        task_id=self.ctx.task_id,
+                        action=STEP_FIX,
+                        command=command,
+                        output=output,
+                        server_id=int(server["id"]),
+                    )
+                    record_audit(
+                        con,
+                        tenant_id=self.ctx.tenant_id,
+                        user_id=self.ctx.user_id,
+                        server_id=int(server["id"]),
+                        command=command,
+                        result=output,
+                    )
+                    con.commit()
+                    return ToolResult(
+                        ok=True,
+                        tool="propose_fix",
+                        command=command,
+                        output=output,
+                        summary=summary,
+                        total_lines=total,
+                        exit_code=None,
+                        note=result.note,
+                        risk=risk_text,
+                        decision=decision,
+                        step=fix_step,
+                        extra={"payload": payload, "outcome": "blocked"},
+                    )
 
             executor = self.ctx.executor_for(server)
             try:

@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 
 
 from conftest import seed_enabled_model
-from ops_agent import auth, db, diagnose, ssh
+from ops_agent import auth, db, diagnose, remediation, ssh, write_policy
 from ops_agent.app import create_app
 
 PASSWORD = "correct horse battery staple"
@@ -513,13 +513,14 @@ def test_pending_approval_never_executes_the_command(client, app_env):
     dangerous = task["pending_approval"]["command"]
     assert [row for row in _audit(app_env["db"]) if row["command"] == dangerous] == []
 
-    # 批准后才有 fix 步骤（默认只读保护：如实说明「未真实执行」）
+    # 批准后才有 fix 步骤（卡 t_50c8155c / t_b3feacf9：默认未开启真修 → 写策略闸门拦下，
+    # 只出方案不执行，如实说明「未真实执行」）
     approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
     assert approved.status_code == 200, approved.text
     done = approved.json()["task"]
     fix = next(step for step in done["steps"] if step["action"] == "fix")
     assert fix["command"] == dangerous
-    assert "只读保护模式" in fix["output"]
+    assert "未开启真修" in fix["output"]
 
 
 def test_reject_terminates_step_and_never_executes(client, app_env):
@@ -654,3 +655,348 @@ def test_concurrent_approvals_execute_the_command_once(client, app_env):
     assert [step["action"] for step in steps].count("decision") == 1
     assert [step["action"] for step in steps].count("fix") == 1
     assert len([row for row in _audit(app_env["db"]) if (row["command"] or "").startswith("审批通过：")]) == 1
+
+# ============================================================ 写策略数据层（卡 t_50c8155c）
+
+
+def test_parse_allowed_none_and_empty_return_none():
+    assert write_policy.parse_allowed(None) is None
+    assert write_policy.parse_allowed("") is None
+    assert write_policy.parse_allowed("   ") is None
+
+
+def test_parse_allowed_valid_json():
+    result = write_policy.parse_allowed('["systemctl_restart", "docker_restart"]')
+    assert result == frozenset({"systemctl_restart", "docker_restart"})
+
+
+def test_parse_allowed_invalid_json_returns_none():
+    assert write_policy.parse_allowed("not json") is None
+    assert write_policy.parse_allowed('{"key": "value"}') is None  # not a list
+
+
+def test_ensure_schema_creates_table(tmp_path):
+    """init_db 会补建 tenant_write_policies 表。"""
+    db_file = tmp_path / "test.db"
+    db.init_db(db_file)
+    con = sqlite3.connect(db_file)
+    try:
+        tables = [row[0] for row in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )]
+        assert "tenant_write_policies" in tables
+    finally:
+        con.close()
+
+
+def test_get_policy_default_off_when_no_row(tmp_path):
+    """没有行 = 默认关（enabled=False, allowed_actions=None）。"""
+    db_file = tmp_path / "test.db"
+    db.init_db(db_file)
+    con = sqlite3.connect(db_file)
+    con.execute("INSERT INTO tenants (id, name, created_at) VALUES (1, 'acme', 'now')")
+    con.commit()
+    try:
+        policy = write_policy.get_policy(con, tenant_id=1)
+        assert policy.enabled is False
+        assert policy.allowed_actions is None
+    finally:
+        con.close()
+
+
+def test_set_policy_upsert_and_read_back(tmp_path):
+    """set_policy UPSERT：新建 / 改一条路径，读回来 enabled + allowed_actions 一致。"""
+    db_file = tmp_path / "test.db"
+    db.init_db(db_file)
+    con = sqlite3.connect(db_file)
+    con.execute("INSERT INTO tenants (id, name, created_at) VALUES (1, 'acme', 'now')")
+    con.commit()
+    try:
+        row = write_policy.set_policy(
+            con, tenant_id=1, enabled=True,
+            allowed_actions=frozenset({"systemctl_restart"}), actor_user_id=1,
+        )
+        assert row["enabled"] is True
+        assert row["allowed_actions"] == frozenset({"systemctl_restart"})
+        assert row["updated_by"] == 1
+        # 再改一次（UPSERT 覆盖）
+        row2 = write_policy.set_policy(
+            con, tenant_id=1, enabled=False, allowed_actions=None, actor_user_id=2,
+        )
+        assert row2["enabled"] is False
+        assert row2["allowed_actions"] is None
+        assert row2["updated_by"] == 2
+    finally:
+        con.close()
+
+
+def test_set_policy_idempotent(tmp_path):
+    """同一份配置连提两次，库里的行不变（updated_at 可能变，但值不变）。"""
+    db_file = tmp_path / "test.db"
+    db.init_db(db_file)
+    con = sqlite3.connect(db_file)
+    con.execute("INSERT INTO tenants (id, name, created_at) VALUES (1, 'acme', 'now')")
+    con.commit()
+    try:
+        write_policy.set_policy(
+            con, tenant_id=1, enabled=True,
+            allowed_actions=frozenset({"systemctl_restart"}), actor_user_id=1,
+        )
+        row2 = write_policy.set_policy(
+            con, tenant_id=1, enabled=True,
+            allowed_actions=frozenset({"systemctl_restart"}), actor_user_id=1,
+        )
+        assert row2["enabled"] is True
+        assert row2["allowed_actions"] == frozenset({"systemctl_restart"})
+    finally:
+        con.close()
+
+
+# ============================================================ 写策略 API（卡 t_50c8155c）
+
+
+def _make_admin(db_file):
+    """把 alice 提为 admin（写策略 API 是 admin only）。"""
+    con = sqlite3.connect(db_file)
+    con.execute("UPDATE users SET role = 'admin' WHERE id = 1")
+    con.commit()
+    con.close()
+    auth.reset_caches()
+
+
+def test_write_policy_get_default_off(client, app_env):
+    """GET：admin only，没有行 = 默认关。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    resp = client.get("/opsapi/write-policy")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["tenant_id"] == 1
+    assert body["enabled"] is False
+    assert body["allowed_actions"] is None
+    assert body["updated_at"] is None
+
+
+def test_write_policy_get_non_admin_forbidden(client, app_env):
+    """GET：非 admin → 403。"""
+    _login(client)
+    resp = client.get("/opsapi/write-policy")
+    assert resp.status_code == 403
+
+
+def test_write_policy_get_unauthenticated_401(client, app_env):
+    """GET：未登录 → 401。"""
+    resp = client.get("/opsapi/write-policy")
+    assert resp.status_code == 401
+
+
+def test_write_policy_put_and_get_roundtrip(client, app_env):
+    """PUT：整体替换开关，GET 读回来一致。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    resp = client.put("/opsapi/write-policy", json={
+        "enabled": True,
+        "allowed_actions": ["systemctl_restart", "docker_restart"],
+    })
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["enabled"] is True
+    assert sorted(body["allowed_actions"]) == ["docker_restart", "systemctl_restart"]
+    # GET 读回来一致
+    resp2 = client.get("/opsapi/write-policy")
+    assert resp2.status_code == 200
+    assert resp2.json()["enabled"] is True
+
+
+def test_write_policy_put_idempotent(client, app_env):
+    """PUT：同一份配置连提两次，库里的行不变（enabled + allowed_actions 一致）。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    payload = {"enabled": True, "allowed_actions": ["systemctl_restart"]}
+    r1 = client.put("/opsapi/write-policy", json=payload)
+    assert r1.status_code == 200
+    r2 = client.put("/opsapi/write-policy", json=payload)
+    assert r2.status_code == 200
+    assert r2.json()["enabled"] is True
+    assert r2.json()["allowed_actions"] == ["systemctl_restart"]
+
+
+def test_write_policy_put_invalid_action_key_422(client, app_env):
+    """PUT：allowed_actions 里有陌生 key → 422。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    resp = client.put("/opsapi/write-policy", json={
+        "enabled": True,
+        "allowed_actions": ["not_a_real_key"],
+    })
+    assert resp.status_code == 422
+
+
+def test_write_policy_put_extra_field_forbidden(client, app_env):
+    """PUT：请求体里出现 tenant_id → 422（租户只认会话）。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    resp = client.put("/opsapi/write-policy", json={
+        "enabled": True,
+        "tenant_id": 999,
+    })
+    assert resp.status_code == 422
+
+
+def test_write_policy_put_writes_audit(client, app_env):
+    """PUT：写一条 write_policy.update 审计（append-only INSERT）。"""
+    _login(client)
+    _make_admin(app_env["db"])
+    client.put("/opsapi/write-policy", json={"enabled": True})
+    rows = _audit(app_env["db"])
+    wp_rows = [r for r in rows if r["command"] == "write_policy.update"]
+    assert len(wp_rows) == 1
+    assert "enabled=1" in wp_rows[0]["result"]
+
+
+def test_write_policy_put_unauthenticated_401(client, app_env):
+    """PUT：未登录 → 401。"""
+    resp = client.put("/opsapi/write-policy", json={"enabled": True})
+    assert resp.status_code == 401
+
+
+# ============================================================ 写策略闸门端到端（卡 t_50c8155c）
+
+
+def _enable_write_policy(client, app_env, *, allowed_actions=None):
+    """把本租户的写开关打开（admin only）。返回 PUT 响应。"""
+    _make_admin(app_env["db"])
+    payload: dict = {"enabled": True}
+    if allowed_actions is not None:
+        payload["allowed_actions"] = allowed_actions
+    resp = client.put("/opsapi/write-policy", json=payload)
+    assert resp.status_code == 200, resp.text
+    return resp
+
+
+def test_switch_on_reversible_passes_gate_to_executor(client, app_env):
+    """开关开 + 可逆动作（systemctl restart nginx）→ 闸门放行，落到执行器。
+
+    测试环境里 ``OPS_AGENT_EXEC_ALLOW_WRITES`` 被删掉，所以 LocalExecutor 在
+    ``run_approved`` 里仍返回「只读保护模式」——但这不是闸门拦的，闸门已经放行了。
+    fix 步骤的 output 里应该是执行器的只读保护文案，不是「未开启真修」。
+    """
+    _login(client)
+    _enable_write_policy(client, app_env)
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "nginx 挂了，页面 502"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+    assert task["pending_approval"]["command"] == "systemctl restart nginx"
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
+    done = approved.json()["task"]
+    fix = next(step for step in done["steps"] if step["action"] == "fix")
+    # 闸门放行 → 执行器只读保护（测试环境没开 OPS_AGENT_EXEC_ALLOW_WRITES）
+    assert "只读保护模式" in fix["output"]
+    assert "未开启真修" not in fix["output"]
+    # 任务落 done（protected=True 不算失败）
+    assert done["status"] == "done"
+
+
+def test_switch_off_reversible_blocked_by_gate(client, app_env):
+    """开关关（默认）+ 可逆动作 → 闸门拦下，只出方案不执行。"""
+    _login(client)
+    # 不调 _enable_write_policy，保持默认关
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "nginx 挂了，页面 502"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
+    done = approved.json()["task"]
+    fix = next(step for step in done["steps"] if step["action"] == "fix")
+    assert "未开启真修" in fix["output"]
+    assert done["status"] == "done"
+
+
+def test_switch_on_irreversible_still_blocked(client, app_env):
+    """开关开 + 不可逆动作（find /var/log -delete）→ 闸门仍拦下，只出方案不执行。"""
+    _login(client)
+    _enable_write_policy(client, app_env)
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "服务器磁盘快满了，日志写不进去"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+    command = task["pending_approval"]["command"]
+    assert command.startswith("find /var/log")
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
+    done = approved.json()["task"]
+    fix = next(step for step in done["steps"] if step["action"] == "fix")
+    # 不可逆 → 闸门拦下，输出方案而不是执行结果
+    assert "未开启真修" not in fix["output"]  # 开关是开的，不是这个原因
+    assert "不可逆" in fix["output"] or "方案" in fix["output"]
+    assert done["status"] == "done"
+
+
+def test_switch_on_reversible_not_in_allowed_actions_blocked(client, app_env):
+    """开关开 + 可逆动作但不在 allowed_actions 白名单 → 闸门拦下。
+
+    只允许 docker restart，但审批的命令是 systemctl restart nginx → 不在白名单。
+    """
+    _login(client)
+    _enable_write_policy(client, app_env, allowed_actions=["docker_restart"])
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "nginx 挂了，页面 502"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+    assert task["pending_approval"]["command"] == "systemctl restart nginx"
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
+    done = approved.json()["task"]
+    fix = next(step for step in done["steps"] if step["action"] == "fix")
+    assert "未授权" in fix["output"] or "不在 allowed_actions" in fix["output"]
+    assert done["status"] == "done"
+
+
+def test_switch_off_blocked_approval_writes_audit(client, app_env):
+    """开关关 + 批准 → _handle_blocked_approval 落 decision 审计 + fix 审计。"""
+    _login(client)
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "nginx 挂了，页面 502"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+    command = task["pending_approval"]["command"]
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve", "note": "确认重启"})
+    assert approved.status_code == 200, approved.text
+
+    rows = _audit(app_env["db"])
+    # decision 审计：审批通过
+    decision_rows = [r for r in rows if (r["command"] or "").startswith("审批通过：")]
+    assert len(decision_rows) == 1
+    assert command in decision_rows[0]["command"]
+    assert decision_rows[0]["user_id"] == 1
+
+    # fix 审计：命令本身
+    fix_rows = [r for r in rows if r["command"] == command]
+    assert len(fix_rows) == 1
+    assert "未开启真修" in fix_rows[0]["result"]
+
+
+def test_switch_off_blocked_task_steps_have_no_real_execution(client, app_env):
+    """开关关 + 批准 → task_steps 里 fix 步骤输出没有 [exit N]，是保护说明。
+
+    ``task_steps`` 没有 exit_code 列——退出码由 ``ExecResult.as_output()`` 折叠进
+    output 文本（``[exit N]``）。protected=True 时没有退出码，只有 note。
+    """
+    _login(client)
+
+    created = client.post("/opsapi/tasks", json={"server_id": 1, "description": "nginx 挂了，页面 502"})
+    task = _wait_task(client, created.json()["task"]["id"], until=("pending_approval",))
+
+    approved = client.post(f"/opsapi/tasks/{task['id']}/approval", json={"decision": "approve"})
+    assert approved.status_code == 200, approved.text
+
+    steps = _steps(app_env["db"], task["id"])
+    fix_steps = [s for s in steps if s["action"] == "fix"]
+    assert len(fix_steps) == 1
+    output = fix_steps[0]["output"]
+    # protected=True → 没有 [exit N] 行，只有「未开启真修」说明
+    assert "[exit" not in output
+    assert "未开启真修" in output

@@ -137,6 +137,39 @@ EXPECTED_COLUMNS: dict[str, list[str]] = {
         "summary",
         "created_at",
     ],
+    # 服务 / 业务应用资产（看板卡 t_d2700c9e / t_8aee534e）：两张表都带 tenant_id。
+    # services.log_paths 是 JSON 数组文本；软删用 archived_at（非 NULL = 归档）。
+    "services": [
+        "id",
+        "tenant_id",
+        "name",
+        "kind",
+        "env",
+        "owner",
+        "health_url",
+        "log_paths",
+        "notes",
+        "created_at",
+        "updated_at",
+        "archived_at",
+    ],
+    "service_links": [
+        "id",
+        "tenant_id",
+        "service_id",
+        "kind",
+        "server_id",
+        "container",
+        "target_service_id",
+        "target_name",
+        "target_host",
+        "target_port",
+        "log_path",
+        "note",
+    ],
+    # 写操作开关（卡 t_50c8155c / t_b3feacf9）：按租户开关「批准后是否真执行」。
+    # enabled=0 默认关（只出方案不执行）；allowed_actions 存 JSON 数组。
+    "tenant_write_policies": ["tenant_id", "enabled", "allowed_actions", "updated_at", "updated_by"],
 }
 
 # 文档 §表结构 —— 外键：(子表, 子表列, 父表)
@@ -167,6 +200,13 @@ EXPECTED_FOREIGN_KEYS: list[tuple[str, str, str]] = [
     ("patrol_thresholds", "server_id", "servers"),
     ("patrol_events", "tenant_id", "tenants"),
     ("patrol_events", "server_id", "servers"),
+    # 服务 / 业务应用资产（看板卡 t_d2700c9e / t_8aee534e）
+    ("services", "tenant_id", "tenants"),
+    ("service_links", "tenant_id", "tenants"),
+    ("service_links", "service_id", "services"),
+    ("service_links", "server_id", "servers"),
+    ("service_links", "target_service_id", "services"),
+    ("tenant_write_policies", "tenant_id", "tenants"),
 ]
 
 EXE = Path(sys.executable).parent / "ops-agent"
@@ -639,7 +679,7 @@ def test_cli_init_db_creates_database(tmp_path: Path):
     assert out.returncode == 0, out.stderr
     assert target.is_file()
     assert "journal_mode=wal" in out.stdout
-    assert "表（17）" in out.stdout  # 表（17）：16 张业务表（含 environments + task_servers + 4 张巡检表）+ kb_chunks
+    assert "表（20）" in out.stdout  # 表（20）：19 张业务表（含 environments + task_servers + 4 张巡检表 + services/service_links + tenant_write_policies）+ kb_chunks
 
     con = _connect(target)
     try:

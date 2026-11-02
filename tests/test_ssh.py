@@ -760,3 +760,71 @@ def test_concurrent_seq_stays_unique(env):
         )
     seqs = [row[0] for row in con.execute("SELECT seq FROM task_steps ORDER BY seq").fetchall()]
     assert seqs == [1, 2, 3, 4, 5]
+
+
+# ------------------------------------------------------- 写策略闸门 → SSH 真执行（卡 t_50c8155c）
+
+
+def _make_ssh_write_task(con, command="systemctl restart nginx"):
+    """把任务 1 置为 pending_approval 并插一条 approval 步骤。"""
+    con.execute(
+        "UPDATE tasks SET status = 'pending_approval' WHERE id = ? AND tenant_id = ?",
+        (1, TENANT),
+    )
+    con.execute(
+        "INSERT INTO task_steps (task_id, seq, action, command, output, created_at, server_id) "
+        "VALUES (?, (SELECT COALESCE(MAX(seq),0)+1 FROM task_steps WHERE task_id=?), 'approval', ?, ?, ?, ?)",
+        (1, 1, command, f"需要审批：{command}", NOW, 1),
+    )
+    con.commit()
+
+
+@pytest.mark.parametrize(
+    "cred_kind,cred_secret",
+    [
+        ("password", "s3cret-pass"),
+        ("key", PRIVATE_KEY),
+    ],
+)
+def test_ssh_write_path_approved_executes(env, monkeypatch, cred_kind, cred_secret):
+    """远端 SSH 写路径实测：approve → 真执行 → task_steps 留 [exit 0] → audit_logs 留痕。"""
+    from ops_agent import diagnose, ssh, write_policy
+
+    con, _ = env
+    write_policy.set_policy(
+        con, tenant_id=TENANT, enabled=True, allowed_actions=None, actor_user_id=1
+    )
+    _make_ssh_write_task(con)
+
+    monkeypatch.setattr(
+        ssh, "load_credential",
+        lambda c, *, tenant_id, server_id: ssh.Credential(kind=cred_kind, secret=cred_secret),
+    )
+    runner = FakeRunner(returncode=0, stdout="nginx restarted\n")
+    monkeypatch.setattr(ssh, "_default_runner", runner)
+    # 密码认证需要 sshpass；测试环境没装，monkey-patch shutil.which 让它「有」
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/sshpass")
+
+    ok = diagnose.decide_approval(
+        task_id=1, tenant_id=TENANT, user_id=1, username="alice", decision="approve"
+    )
+    assert ok is True
+
+    # 重新开连接读结果（decide_approval 内部用新连接）
+    con2 = sqlite3.connect(str(env[1]))
+    con2.row_factory = sqlite3.Row
+    steps = [dict(r) for r in con2.execute(
+        "SELECT * FROM task_steps WHERE task_id = 1 ORDER BY seq"
+    ).fetchall()]
+    fix_step = [s for s in steps if s["action"] == "fix"]
+    assert len(fix_step) == 1
+    assert "[exit 0]" in fix_step[0]["output"]
+    assert "nginx restarted" in fix_step[0]["output"]
+
+    # 审计日志留痕
+    audits = con2.execute(
+        "SELECT * FROM audit_logs WHERE tenant_id = ? ORDER BY id", (TENANT,)
+    ).fetchall()
+    fix_audits = [a for a in audits if "systemctl restart nginx" in (a["command"] or "")]
+    assert len(fix_audits) >= 1
+    con2.close()

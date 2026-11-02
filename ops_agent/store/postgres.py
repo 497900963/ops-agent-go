@@ -80,12 +80,13 @@ import argparse
 import atexit
 import contextlib
 import inspect
+import json
 import logging
 import math
 import os
 import threading
 import time
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -111,6 +112,8 @@ from .base import (
     PatrolScheduleRepository,
     PatrolThresholdRepository,
     POSTGRES_NAME,
+    Row,
+    ServiceRepository,
     Store,
     StoreConnection,
     StoreError,
@@ -1685,6 +1688,10 @@ class PostgresStore(Store):
         return PostgresEnvironmentRepository()
 
     @property
+    def services(self) -> ServiceRepository:
+        return PostgresServiceRepository()
+
+    @property
     def audit_logs(self) -> AuditLogRepository:
         return PostgresAuditLogRepository()
 
@@ -2729,6 +2736,436 @@ class PostgresTimelineRepository(TimelineRepository):
     :meth:`TimelineRepository.for_day` 内部调 ``con.set_tenant(tenant_id)``，
     RLS 对 audit_logs / patrol_runs / patrol_events / task_steps 的可见性由会话租户决定。
     """
+
+
+# ================================================================ 服务 / 应用资产
+
+
+class PostgresServiceRepository(ServiceRepository):
+    """服务/应用资产仓储（Postgres）：``services`` / ``service_links``。
+
+    与 :class:`SqliteServiceRepository` 同一套 SQL（``?`` 占位符由方言重写成
+    ``%s``）；差异只在 Postgres 没有 ``lastrowid``，插入用 ``RETURNING id``。
+    全部查询带 ``tenant_id``；跨租户的行由 RLS 在库层就看不见、写不进（第二道门），
+    本仓储的 ``WHERE tenant_id`` 是第一道。
+    """
+
+    _SERVICE_COLUMNS = (
+        "id",
+        "tenant_id",
+        "name",
+        "kind",
+        "env",
+        "owner",
+        "health_url",
+        "log_paths",
+        "notes",
+        "created_at",
+        "updated_at",
+        "archived_at",
+    )
+
+    @staticmethod
+    def _load_log_paths(value: Any) -> list[str]:
+        if value is None:
+            return []
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+        return [str(item) for item in parsed] if isinstance(parsed, list) else []
+
+    @staticmethod
+    def _dump_log_paths(paths: Sequence[str]) -> str:
+        return json.dumps(list(paths), ensure_ascii=False)
+
+    @classmethod
+    def _row_to_service(cls, row: Row) -> dict[str, Any]:
+        item = dict(row)
+        item["log_paths"] = cls._load_log_paths(item.get("log_paths"))
+        return item
+
+    def insert(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        name: str,
+        kind: str,
+        env: str,
+        owner: str | None,
+        health_url: str | None,
+        log_paths: list[str],
+        notes: str | None,
+        created_at: str,
+        updated_at: str,
+    ) -> dict[str, Any]:
+        cur = con.execute(
+            "INSERT INTO services (tenant_id, name, kind, env, owner, health_url, "
+            "log_paths, notes, created_at, updated_at, archived_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) RETURNING id",
+            (
+                int(tenant_id),
+                name,
+                kind,
+                env,
+                owner,
+                health_url,
+                self._dump_log_paths(log_paths),
+                notes,
+                created_at,
+                updated_at,
+            ),
+        )
+        sid_row = cur.fetchone()
+        assert sid_row is not None  # RETURNING 必有一行
+        sid = int(sid_row[0])
+        row = con.execute(
+            "SELECT " + ", ".join(self._SERVICE_COLUMNS) + " FROM services WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        assert row is not None  # 刚插入的行必然存在
+        return self._row_to_service(row)
+
+    def update(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        changes: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        sets: list[str] = []
+        params: list[Any] = []
+        for key in ("name", "kind", "env", "owner", "health_url", "notes"):
+            if key in changes:
+                sets.append(f"{key} = ?")
+                params.append(changes[key])
+        if "log_paths" in changes:
+            sets.append("log_paths = ?")
+            params.append(self._dump_log_paths(changes["log_paths"]))
+        if not sets:
+            return self.get(con, tenant_id=tenant_id, service_id=service_id)
+        sets.append("updated_at = ?")
+        params.append(changes.get("updated_at"))
+        params.extend([int(service_id), int(tenant_id)])
+        cur = con.execute(
+            "UPDATE services SET " + ", ".join(sets) + " WHERE id = ? AND tenant_id = ? "
+            "AND archived_at IS NULL",
+            params,
+        )
+        if cur.rowcount == 0:
+            return None
+        return self.get(con, tenant_id=tenant_id, service_id=service_id)
+
+    def archive(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        archived_at: str,
+    ) -> bool:
+        cur = con.execute(
+            "UPDATE services SET archived_at = ? WHERE id = ? AND tenant_id = ? "
+            "AND archived_at IS NULL",
+            (archived_at, int(service_id), int(tenant_id)),
+        )
+        return cur.rowcount > 0
+
+    def get(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        include_archived: bool = False,
+    ) -> dict[str, Any] | None:
+        sql = "SELECT " + ", ".join(self._SERVICE_COLUMNS) + " FROM services "
+        sql += "WHERE id = ? AND tenant_id = ?"
+        params: list[Any] = [int(service_id), int(tenant_id)]
+        if not include_archived:
+            sql += " AND archived_at IS NULL"
+        row = con.execute(sql, params).fetchone()
+        return self._row_to_service(row) if row is not None else None
+
+    def _filters(
+        self,
+        *,
+        kind: str | None,
+        env: str | None,
+        q: str | None,
+        include_archived: bool,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if env is not None:
+            clauses.append("env = ?")
+            params.append(env)
+        if q:
+            clauses.append("(name LIKE ? OR owner LIKE ?)")
+            pattern = f"%{q}%"
+            params.extend([pattern, pattern])
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        return (" AND ".join(clauses), params)
+
+    def list_page(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        kind: str | None = None,
+        env: str | None = None,
+        q: str | None = None,
+        limit: int,
+        offset: int,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
+        where, params = self._filters(
+            kind=kind, env=env, q=q, include_archived=include_archived
+        )
+        sql = "SELECT " + ", ".join(self._SERVICE_COLUMNS) + " FROM services "
+        sql += "WHERE tenant_id = ?"
+        if where:
+            sql += " AND " + where
+        sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        rows = con.execute(sql, [int(tenant_id), *params, int(limit), int(offset)]).fetchall()
+        return [self._row_to_service(row) for row in rows]
+
+    def count(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        kind: str | None = None,
+        env: str | None = None,
+        q: str | None = None,
+        include_archived: bool = False,
+    ) -> int:
+        where, params = self._filters(
+            kind=kind, env=env, q=q, include_archived=include_archived
+        )
+        sql = "SELECT COUNT(*) FROM services WHERE tenant_id = ?"
+        if where:
+            sql += " AND " + where
+        row = con.execute(sql, [int(tenant_id), *params]).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    # ---- service_links ----
+
+    def _link_fields(self, link: Mapping[str, Any]) -> tuple[Any, ...]:
+        return (
+            link.get("kind"),
+            link.get("server_id"),
+            link.get("container"),
+            link.get("target_service_id"),
+            link.get("target_name"),
+            link.get("target_host"),
+            link.get("target_port"),
+            link.get("log_path"),
+            link.get("note"),
+        )
+
+    def replace_links(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        links: Sequence[Mapping[str, Any]],
+    ) -> None:
+        con.execute(
+            "DELETE FROM service_links WHERE service_id = ? AND tenant_id = ?",
+            (int(service_id), int(tenant_id)),
+        )
+        if not links:
+            return
+        rows = [
+            (int(tenant_id), int(service_id), *self._link_fields(link))
+            for link in links
+        ]
+        con.executemany(
+            "INSERT INTO service_links (tenant_id, service_id, kind, server_id, container, "
+            "target_service_id, target_name, target_host, target_port, log_path, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    def add_link(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        link: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        cur = con.execute(
+            "INSERT INTO service_links (tenant_id, service_id, kind, server_id, container, "
+            "target_service_id, target_name, target_host, target_port, log_path, note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (int(tenant_id), int(service_id), *self._link_fields(link)),
+        )
+        link_id_row = cur.fetchone()
+        assert link_id_row is not None  # RETURNING 必有一行
+        link_id = int(link_id_row[0])
+        row = con.execute(
+            "SELECT id, tenant_id, service_id, kind, server_id, container, "
+            "target_service_id, target_name, target_host, target_port, log_path, note "
+            "FROM service_links WHERE id = ?",
+            (link_id,),
+        ).fetchone()
+        assert row is not None  # 刚插入的行必然存在
+        return dict(row)
+
+    def remove_link(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+        link_id: int,
+    ) -> bool:
+        cur = con.execute(
+            "DELETE FROM service_links WHERE id = ? AND service_id = ? AND tenant_id = ?",
+            (int(link_id), int(service_id), int(tenant_id)),
+        )
+        return cur.rowcount > 0
+
+    def links_of(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT id, tenant_id, service_id, kind, server_id, container, "
+            "target_service_id, target_name, target_host, target_port, log_path, note "
+            "FROM service_links WHERE service_id = ? AND tenant_id = ? "
+            "ORDER BY id ASC",
+            (int(service_id), int(tenant_id)),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def link_counts(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_ids: Sequence[int],
+    ) -> dict[int, dict[str, int]]:
+        ids = [int(i) for i in service_ids]
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ids)
+        rows = con.execute(
+            "SELECT service_id, "
+            "SUM(CASE WHEN kind = 'server' THEN 1 ELSE 0 END) AS servers, "
+            "SUM(CASE WHEN kind = 'service' THEN 1 ELSE 0 END) AS services, "
+            "SUM(CASE WHEN kind = 'middleware' THEN 1 ELSE 0 END) AS middleware "
+            "FROM service_links WHERE tenant_id = ? AND service_id IN (" + placeholders + ") "
+            "GROUP BY service_id",
+            [int(tenant_id), *ids],
+        ).fetchall()
+        return {
+            int(row["service_id"]): {
+                "servers": int(row["servers"] or 0),
+                "services": int(row["services"] or 0),
+                "middleware": int(row["middleware"] or 0),
+            }
+            for row in rows
+        }
+
+    def link_details(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_id: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        servers = con.execute(
+            "SELECT l.server_id, s.name AS server_name, s.host, s.port, "
+            "l.container AS container_name "
+            "FROM service_links l LEFT JOIN servers s ON s.id = l.server_id "
+            "WHERE l.tenant_id = ? AND l.service_id = ? AND l.kind = 'server' "
+            "ORDER BY l.id ASC",
+            (int(tenant_id), int(service_id)),
+        ).fetchall()
+        services = con.execute(
+            "SELECT t.id, t.name, t.kind "
+            "FROM service_links l LEFT JOIN services t ON t.id = l.target_service_id "
+            "WHERE l.tenant_id = ? AND l.service_id = ? AND l.kind = 'service' "
+            "ORDER BY l.id ASC",
+            (int(tenant_id), int(service_id)),
+        ).fetchall()
+        middleware = con.execute(
+            "SELECT l.target_name AS name, l.target_host AS host, l.target_port AS port "
+            "FROM service_links l "
+            "WHERE l.tenant_id = ? AND l.service_id = ? AND l.kind = 'middleware' "
+            "ORDER BY l.id ASC",
+            (int(tenant_id), int(service_id)),
+        ).fetchall()
+        return {
+            "servers": [dict(row) for row in servers],
+            "services": [dict(row) for row in services],
+            "middleware": [
+                {"id": None, **dict(row)} for row in middleware
+            ],
+        }
+
+    def services_by_server(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_id: int,
+    ) -> list[dict[str, Any]]:
+        rows = con.execute(
+            "SELECT DISTINCT " + ", ".join("s." + col for col in self._SERVICE_COLUMNS)
+            + " FROM services s JOIN service_links l ON l.service_id = s.id "
+            "WHERE s.tenant_id = ? AND l.kind = 'server' AND l.server_id = ? "
+            "AND s.archived_at IS NULL ORDER BY s.created_at DESC, s.id DESC",
+            (int(tenant_id), int(server_id)),
+        ).fetchall()
+        return [self._row_to_service(row) for row in rows]
+
+    def own_servers(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        server_ids: Sequence[int],
+    ) -> set[int]:
+        ids = [int(i) for i in server_ids]
+        if not ids:
+            return set()
+        placeholders = ", ".join("?" for _ in ids)
+        rows = con.execute(
+            "SELECT id FROM servers WHERE tenant_id = ? AND id IN (" + placeholders + ")",
+            [int(tenant_id), *ids],
+        ).fetchall()
+        return {int(row["id"]) for row in rows}
+
+    def own_services(
+        self,
+        con: StoreConnection,
+        *,
+        tenant_id: int,
+        service_ids: Sequence[int],
+    ) -> set[int]:
+        ids = [int(i) for i in service_ids]
+        if not ids:
+            return set()
+        placeholders = ", ".join("?" for _ in ids)
+        rows = con.execute(
+            "SELECT id FROM services WHERE tenant_id = ? AND id IN (" + placeholders + ")",
+            [int(tenant_id), *ids],
+        ).fetchall()
+        return {int(row["id"]) for row in rows}
 
 
 # ================================================================ 向量（pgvector）

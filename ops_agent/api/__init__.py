@@ -32,6 +32,7 @@ from .overview import router as overview_router
 from .patrol import router as patrol_router
 from .roles import router as roles_router
 from .servers import router as servers_router
+from .services import router as services_router
 from .session import router as session_router
 from .setup import router as setup_router
 from .tasks import router as tasks_router
@@ -39,6 +40,7 @@ from .tenants import router as tenants_router
 from .users import router as users_router
 from .version import PUBLIC_PATHS as VERSION_PUBLIC_PATHS
 from .version import router as version_router
+from .write_policy import router as write_policy_router
 
 #: 只有 server 版才注册的管理路由：单机版没有用户/角色，装进去就等于给运维电脑开了
 #: 一个无人管理的建号入口（单机版唯一的账号是内置账号，不该能通过接口再造一个）。
@@ -89,6 +91,13 @@ def build_router(mode: str | None = None) -> APIRouter:
 
     # 服务器管理：增 / 删 / 改 / 查（租户隔离 + 删除时的凭证处理）
     router.include_router(servers_router)
+
+    # 服务 / 业务资产：/apps 页数据源（看板卡 t_8aee534e；租户隔离 + 软删 + 依赖）
+    router.include_router(services_router)
+
+    # 写操作开关（卡 t_50c8155c / t_b3feacf9）：按客户开关「批准后是否真执行」；admin only。
+    # 两种 mode 都注册：单机版也有租户（客户分组），开关语义与 server 版一致。
+    router.include_router(write_policy_router)
 
     # 环境管理：租户→环境→服务器三层（看板卡 t_188945d0），两个 mode 都注册——
     # 环境是客户机器分组标签，单机版「客户」视图也需要

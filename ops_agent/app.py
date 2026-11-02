@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
@@ -52,6 +53,17 @@ def _ensure_engine_checkpoint_table() -> None:
 async def _lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """启动时挂上定时采集线程，退出时干净停掉（daemon 线程，超时不等）。"""
     _ensure_engine_checkpoint_table()
+    # 启动日志口径（卡 t_50c8155c / t_b3feacf9）：OPS_AGENT_EXEC_ALLOW_WRITES 只约束本地
+    # 执行器（diagnose.LocalExecutor），为 0/缺省时本地执行器进入只读保护模式。
+    # 远端 SSH 执行器不受此变量影响——远端真修走租户写策略开关 + 审批卡，是两条独立路径。
+    _allow_writes = (
+        os.environ.get("OPS_AGENT_EXEC_ALLOW_WRITES", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    logger.info(
+        "OPS_AGENT_EXEC_ALLOW_WRITES=%s（仅约束本地执行器；远端 SSH 真修走租户写策略开关 + 审批）",
+        "开启（本地执行器允许真写）" if _allow_writes else "未开启（本地执行器只读保护，批准后不真写）",
+    )
     scheduler = metrics.CollectionScheduler()
     application.state.collect_scheduler = scheduler
     if scheduler.start():

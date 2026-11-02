@@ -49,11 +49,12 @@ def init_db(path: str | Path | None = None) -> Path:
     # 单独走一次幂等建表，与 kb_chunks 由 ops_agent.kb 补建是同一套口径。
     # 只建表、不写任何授权行：admin 隐含全部服务器，member 默认一台都看不到。
     # 延迟导入：本模块是 store 后端的入口，别在顶层拉业务模块。
-    from . import kb, roles
+    from . import kb, roles, write_policy
 
     con = connect_writable(target)
     try:
         roles.ensure_schema(con)
+        write_policy.ensure_schema(con)  # 租户写操作开关（卡 t_50c8155c / t_b3feacf9）
     finally:
         con.close()
     # 知识库共享化迁移（看板卡 t_2c93395a）：知识库改为共享后，老库里按租户存的

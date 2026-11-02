@@ -52,7 +52,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .. import auth, diagnose, model_config, roles, servers, store
+from .. import audit, auth, diagnose, model_config, remediation, roles, servers, store, write_policy
 from .tenant_scope import scope_connection
 
 logger = logging.getLogger(__name__)
@@ -64,6 +64,7 @@ from ..diagnose import (
     STEP_DECISION,
     STEP_FIX,
     has_exception_note,
+    TASK_DONE,
     TASK_FAILED,
     TASK_PENDING_APPROVAL,
     TASK_REJECTED,
@@ -996,6 +997,120 @@ def _sse(event: str, data: dict[str, Any], *, event_id: int | None = None) -> st
     return f"{prefix}event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _handle_blocked_approval(
+    *,
+    task_id: int,
+    tenant_id: int,
+    user_id: int | None,
+    username: str,
+    command: str,
+    note_text: str,
+    blocked_note: str,
+    plan_text: str = "",
+) -> bool:
+    """审批通过但写策略闸门拦下：记录审批决策 + 每台落一条 fix（只给方案不执行）+ 审计 + 任务落 done。
+
+    卡 t_50c8155c / t_b3feacf9：与 :func:`diagnose.decide_approval` 同一口径（``BEGIN IMMEDIATE``
+    抢锁、条件 UPDATE 认领、decision 步骤 + 审计），区别是批准后**不调** ``run_approved``，
+    而是每台落一条 ``protected=True`` 的 fix 步骤（note 写「该客户未开启真修」等 + plan_text），
+    任务落 ``done``（审批已处理、方案已给出，不算失败）。
+    """
+    con = _connect_rw()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        task = diagnose.load_task(con, task_id, tenant_id=tenant_id)
+        if task is None or task["status"] != TASK_PENDING_APPROVAL:
+            con.rollback()
+            return False
+        claimed = con.execute(
+            "UPDATE tasks SET status = ? WHERE id = ? AND tenant_id = ? AND status = ?",
+            (TASK_RUNNING, int(task_id), int(tenant_id), TASK_PENDING_APPROVAL),
+        ).rowcount
+        if claimed != 1:
+            con.rollback()
+            return False
+        # 决策记录（与 decide_approval 同口径：decision 步骤 + 审计）
+        lines = [
+            f"审批结果：{diagnose.APPROVAL_DECISION_LABELS['approve']}",
+            f"审批人：{username}",
+            f"时间：{diagnose._now()}",
+        ]
+        if note_text:
+            lines.append(f"备注：{note_text}")
+        diagnose._insert_step(
+            con,
+            task_id=task_id,
+            action=STEP_DECISION,
+            command=command,
+            output="\n".join(lines),
+            server_id=task["server_id"],
+        )
+        diagnose._audit(
+            con,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            server_id=task["server_id"],
+            command=f"审批通过：{command}",
+            result="\n".join(lines),
+        )
+        con.commit()
+        # 每台落一条 blocked fix 步骤（protected=True，任务落 done）
+        full_note = blocked_note
+        if plan_text:
+            full_note = (full_note + "\n" + plan_text) if full_note else plan_text
+        blocked = diagnose.ExecResult(command, exit_code=None, note=full_note, protected=True)
+        servers = diagnose.load_task_servers(con, task_id, tenant_id=tenant_id)
+        targets = servers if servers else [
+            {"id": task["server_id"], "name": task.get("server_name") or ""}
+        ]
+        for srv in targets:
+            sid = int(srv["id"])
+            diagnose._insert_step(
+                con,
+                task_id=task_id,
+                action=STEP_FIX,
+                command=command,
+                output=blocked.as_output(),
+                server_id=sid,
+            )
+            diagnose._audit(
+                con,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                server_id=sid,
+                command=command,
+                result=blocked.as_output(),
+            )
+        if len(targets) > 1:
+            diagnose._finish_multi(
+                con,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                description=task["title"],
+                status=TASK_DONE,
+                ok_count=len(targets),
+                fail_count=0,
+            )
+        else:
+            diagnose._finish(
+                con,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                description=task["title"],
+                status=TASK_DONE,
+            )
+        return True
+    except Exception:
+        logger.exception("_handle_blocked_approval 失败：task_id=%s", task_id)
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        con.close()
+
+
 @router.post("/{task_id}/approval", summary="审批危险操作：approve 才执行，reject 终止该步骤并记录原因")
 async def approve_task(
     task_id: int,
@@ -1003,7 +1118,7 @@ async def approve_task(
     user: auth.SessionUser = Depends(auth.current_user),
 ) -> dict[str, Any]:
     tenant_id = _tenant(user)
-    task, _ = await run_in_threadpool(
+    task, steps = await run_in_threadpool(
         _load, task_id, tenant_id, roles.server_scope_for(user), user=user
     )
     if task["status"] != TASK_PENDING_APPROVAL:
@@ -1011,6 +1126,38 @@ async def approve_task(
             status_code=409,
             detail=f"任务当前状态是「{TASK_STATUS_LABELS.get(task['status'], task['status'])}」，没有待审批的危险操作",
         )
+    # 卡 t_50c8155c / t_b3feacf9：批准后是否真执行——先查客户开关 + 可逆性白名单。
+    # 不应执行时不走 diagnose.decide_approval（它会真的调 run_approved），而是走
+    # _handle_blocked_approval：记录审批决策 + 每台落一条 fix（只给方案不执行）+ 审计 + 任务落 done。
+    if payload.decision == "approve":
+        approval_step = next(
+            (s for s in reversed(steps) if s["action"] == STEP_APPROVAL), None
+        )
+        command = (approval_step or {}).get("command") or ""
+        policy_con = _connect_ro()
+        try:
+            policy = write_policy.get_policy(policy_con, tenant_id=tenant_id)
+        finally:
+            policy_con.close()
+        exec_decision = remediation.decide_execution(command, policy=policy)
+        if not exec_decision.should_execute:
+            handled = await run_in_threadpool(
+                _handle_blocked_approval,
+                task_id=task_id,
+                tenant_id=tenant_id,
+                user_id=int(user.user_id),
+                username=user.username,
+                command=command,
+                note_text=(payload.note or "").strip(),
+                blocked_note=exec_decision.note,
+                plan_text=exec_decision.plan_text,
+            )
+            if not handled:
+                raise HTTPException(status_code=409, detail="审批状态已变化（可能已被处理），请刷新任务")
+            task, steps = await run_in_threadpool(
+                _load, task_id, tenant_id, roles.server_scope_for(user), user=user
+            )
+            return {"task": _task_payload(task, steps)}
     handled = await run_in_threadpool(
         diagnose.decide_approval,
         task_id=task_id,
