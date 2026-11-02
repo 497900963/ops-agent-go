@@ -31,6 +31,15 @@ FORBIDDEN_SQL = (
     r"\bALTER\s+TABLE\s+audit_logs\b",
 )
 
+#: 唯一的例外（看板卡 t_5b50a996）：SQLite 就地不能把 tenant_id 的 NOT NULL 去掉，唯一
+#: 办法是重建表（建新表 → 拷贝 → DROP 旧表 → RENAME）。这一步**必须** DROP TABLE audit_logs，
+#: 但它是 init-db 对**老库**的一次性 schema 升级，不是运行期对审计数据的修改/删除路径——
+#: append-only（运行期只插不改）不变量不受影响。按文件名 + 模式豁免，其余任何针对
+#: audit_logs 的修改/删除 SQL 依旧一票否决。
+ALLOWED_MIGRATION_SQL: dict[str, tuple[str, ...]] = {
+    "sqlite.py": (r"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?audit_logs\b",),
+}
+
 # 修改类 API 名（函数/方法级）
 FORBIDDEN_API = re.compile(r"^(update|delete|remove|purge|truncate|drop|modify|rewrite)", re.IGNORECASE)
 
@@ -42,8 +51,11 @@ def test_package_source_has_no_modify_or_delete_sql():
     offenders = []
     for path in sorted(PACKAGE_DIR.rglob("*.py")):
         text = path.read_text(encoding="utf-8")
+        allowed = ALLOWED_MIGRATION_SQL.get(path.name, ())
         for pattern in FORBIDDEN_SQL:
             for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                if pattern in allowed:
+                    continue  # 唯一例外：t_5b50a996 的老库重建迁移（见 ALLOWED_MIGRATION_SQL）
                 line = text[: match.start()].count("\n") + 1
                 offenders.append(f"{path.name}:{line}: {match.group(0)}")
     assert offenders == [], f"audit_logs 出现修改/删除 SQL：{offenders}"

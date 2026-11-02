@@ -37,7 +37,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from ops_agent import audit, auth, credentials, crypto, db
+from ops_agent import audit, auth, config, credentials, crypto, db
 from ops_agent.app import create_app
 
 # ------------------------------------------------------------------ 数据
@@ -687,3 +687,109 @@ def test_routes_are_registered(env, make_client):
     assert schema["additionalProperties"] is False
     assert schema["required"] == ["server_id", "kind"]
     assert schema["properties"]["kind"]["enum"] == ["ssh_key", "password"]
+
+
+# -------------------------------------- 单机版凭证保存：按服务器实际归属（卡 t_bf751b80）
+#
+# t_09a5f9f6 让单机版服务器能按所选客户归属（请求体带 tenant_id），但 credentials
+# 接口没跟上：保存时仍按**会话租户**查服务器，给非会话租户（刚新建的客户）建的服务器
+# 必然查不到，被误判「服务器不存在」。本卡把保存改为按服务器的实际归属校验：
+# - single：机器真实存在即可存，归属租户取服务器自身（可以是任一客户）；
+# - server：保持会话隔离不变（跨租户仍 404，不因 single 例外放宽）。
+
+
+@pytest.fixture()
+def single_mode(monkeypatch):
+    """把本卡用例切到 single 模式（覆盖 conftest 的 session 级 server 固定）。"""
+    monkeypatch.setenv(config.MODE_ENV, config.MODE_SINGLE)
+    yield
+
+
+def test_single_mode_saves_to_non_session_tenant_server(single_mode, env, make_client):
+    """single：给「其它客户」的服务器存凭证 → 201，落库归属 = 服务器归属（不是会话租户）。
+
+    这正是「新建客户 → 选该客户建服务器 → 同弹窗填凭证」的复现：会话租户是登录账号的
+    租户（1），服务器挂在客户 2 名下，改动前按会话租户查必然 404「服务器不存在」。
+    """
+    client = make_client()  # alice，会话租户 = 1
+    resp = client.post(
+        "/opsapi/credentials", json={"server_id": 3, "kind": "password", "password": PASSWORD}
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["credential"]["server_id"] == 3
+    assert_no_secret(resp.text)
+
+    con = open_db(env)
+    try:
+        # 凭证落库租户口径 = 服务器归属（客户 2），不是会话租户 1
+        rows = credentials.list_credentials(con, tenant_id=2)
+        assert [row["server_id"] for row in rows] == [3]
+        assert credentials.list_credentials(con, tenant_id=1) == []
+        assert credentials.decrypt_secret(con, tenant_id=2, server_id=3) == {
+            "kind": "password",
+            "password": PASSWORD,
+        }
+        # 审计同样落在服务器归属租户名下（数据作用域口径，与凭证一致）
+        logs = audit.list_logs(con, tenant_id=2)
+        assert [row["command"] for row in logs] == ["credential.set"]
+        assert all(row["tenant_id"] == 2 for row in logs)
+        assert audit.list_logs(con, tenant_id=1) == []
+    finally:
+        con.close()
+
+
+def test_single_mode_saves_to_session_tenant_server_no_regression(single_mode, env, make_client):
+    """single：给会话租户自己的服务器存凭证 → 201（行为与改动前一致，不回归）。"""
+    client = make_client()
+    resp = client.post(
+        "/opsapi/credentials", json={"server_id": 1, "kind": "password", "password": PASSWORD}
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["credential"]["server_id"] == 1
+
+    con = open_db(env)
+    try:
+        assert credentials.decrypt_secret(con, tenant_id=1, server_id=1) == {
+            "kind": "password",
+            "password": PASSWORD,
+        }
+    finally:
+        con.close()
+
+
+def test_single_mode_absent_server_is_404_not_500(single_mode, env, make_client):
+    """single：server_id 真不存在 → 404（既有文案与状态码，不许 500）。"""
+    client = make_client()
+    resp = client.post(
+        "/opsapi/credentials", json={"server_id": 999, "kind": "password", "password": PASSWORD}
+    )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "服务器不存在或没有凭证：id=999"}
+    assert_no_secret(resp.text)
+
+    con = open_db(env)
+    try:
+        assert credentials.list_credentials(con, tenant_id=1) == []
+        assert credentials.list_credentials(con, tenant_id=2) == []
+    finally:
+        con.close()
+
+
+def test_server_mode_cross_tenant_still_rejected(env, make_client):
+    """server：A 租户会话给 B 租户的服务器存凭证 → 仍 404（隔离不因 single 例外放宽）。
+
+    conftest 已把既有用例固定在 server 模式；本用例显式验「跨租户服务器仍查不到/被拒」，
+    与 :func:`test_cross_tenant_cannot_write_or_touch` 同一口径，单独列出便于验收对账。
+    """
+    client = make_client("alice")  # 会话租户 = 1；server 3 属租户 2
+    resp = client.post(
+        "/opsapi/credentials", json={"server_id": 3, "kind": "password", "password": PASSWORD}
+    )
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "服务器不存在或没有凭证：id=3"}
+
+    con = open_db(env)
+    try:
+        assert credentials.list_credentials(con, tenant_id=2) == []  # 没写成
+    finally:
+        con.close()
