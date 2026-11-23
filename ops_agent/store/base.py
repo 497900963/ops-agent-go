@@ -1544,7 +1544,8 @@ def get_store(
       ``--db`` 参数都是这个口径），此时忽略 URL；
     - 否则 ``url`` > :func:`resolve_db_url`（``OPS_AGENT_DB_URL`` > ``OPS_AGENT_DB``）。
 
-    ``postgresql://`` 抛 :class:`BackendNotImplemented`——**启动即失败，不静默降级**。
+    ``postgresql://`` 走 :class:`~ops_agent.store.postgres.PostgresStore`（延迟导入 psycopg）；
+    无法识别的 scheme 抛 :class:`BackendNotImplemented`——**启动即失败，不静默降级**。
     """
     if path is not None:
         return _make_sqlite_store(Path(path).expanduser())
