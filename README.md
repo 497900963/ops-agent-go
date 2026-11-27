@@ -844,3 +844,5 @@ uv pip install -e ".[dev]"
 .venv/bin/python -m pytest -q
 ops-agent serve --reload          # 开发态自动重载
 ```
+
+<!-- omp-web diff 测试行：这行是故意不提交的，验证面板显示用 -->
